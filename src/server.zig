@@ -1844,7 +1844,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     if (st.cfg.enable_prefix_cache and sys_end > cached_tokens and sys_end < prompt_ids.len and sys_end >= 16) {
         const sys_chunk = prompt_ids[cached_tokens..sys_end];
         var sys_off: usize = 0;
-        const sys_step: usize = if (st.engine == .amd) 64 else sys_chunk.len;
+        const sys_step: usize = if (st.engine == .amd) qwen4_amd.MAX_BATCH else sys_chunk.len;
         while (sys_off < sys_chunk.len) {
             if (g_stop_requested.load(.acquire)) {
                 sendJsonError(fd, allocator, "503 Service Unavailable", "Server shutting down", cors);
@@ -1881,8 +1881,8 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
 
     const suffix = prompt_ids[cached_tokens..];
     const first_res: qwen4.StepResult = blk_pre: {
-        // On AMD, chunk in 64-token WMMA batches so SIGTERM can interrupt long prompts cleanly!
-        if (st.engine == .amd and suffix.len > 64) {
+        // On AMD, chunk in MAX_BATCH WMMA batches so SIGTERM can interrupt long prompts cleanly!
+        if (st.engine == .amd and suffix.len > qwen4_amd.MAX_BATCH) {
             var off: usize = 0;
             var last_r: qwen4.StepResult = .{ .next_tok = 0, .max_logit = 0.0, .dispatches = 0 };
             while (off < suffix.len) {
@@ -1891,7 +1891,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     return;
                 }
                 if (clientSocketClosed(fd)) return;
-                const take = @min(suffix.len - off, 64);
+                const take = @min(suffix.len - off, qwen4_amd.MAX_BATCH);
                 const chunk_r = if (observe_mtp)
                     st.engine.prefillForMtp(suffix[off .. off + take])
                 else

@@ -6,18 +6,19 @@
 
 One static binary talks directly via Linux syscalls to:
 - **NVIDIA RTX (`sm_86`, `sm_120`)** via `/dev/nvidiactl`, `/dev/nvidiaN`, and `/dev/nvidia-uvm` (RM + UVM, TSG/GPFIFO/USERD, QMDv3/QMDv5, `DMA_COPY`, VRAM-resident replay graphs, AOT `cubin` kernels).
-- **AMD RDNA 4 (`gfx1200`)** via `/dev/kfd` and `/dev/dri/renderDN` (KFD VM, ReBAR VRAM + GPU-cached GTT, HSA 1.2 AQL user-mode queues, RDNA 4 `v_wmma_f32_16x16x16_bf16` Tensor-Core prefill, 1-doorbell `AmdReplayGraph`, AOT `.hsaco` kernels).
+- **AMD RDNA 4 (`gfx1200`)** via `/dev/kfd` and `/dev/dri/renderDN` (KFD VM, balanced ReBAR VRAM hot-slot pool + GPU-cached GTT, HSA 1.2 AQL user-mode queues, RDNA 4 `v_wmma_f32_16x16x16_bf16` Tensor-Core dense + grouped MoE prefill, `S=2` weight-sharing MTP verify, 1-doorbell `AmdReplayGraph`, AOT `.hsaco` kernels).
 - **CPU SIMD Hybrid MoE (x86_64 AVX2/FMA)** via a zero-libc persistent Linux futex thread pool executing RAM-resident cold experts concurrently with GPU VRAM-resident hot experts.
 
-## Highlights (`v0.1.0`)
+## Highlights (`v0.2.0`)
 
 - **Full Qwen4-35B-A3B inference (up to 128K+ context)**: Gated DeltaNet (GDN) + Full Attention + Routed MoE + Shared Expert + Hyper-Connections + 6-bit LM head, `Q8_0` (default) and `BF16` KV cache.
+- **AMD RDNA 4 (`gfx1200`) High-Throughput Prefill & Balanced LFU MoE (`v0.2.0`)**: `MAX_BATCH=512` prefill with `TILE_T=32` grouped WMMA MoE (128-byte coalesced wave-private LDS Q4 panels eliminating PCIe stride amplification, 0 stack spills), WMMA HC up-mix & router, `S=2` weight-sharing MTP verify kernels, cached dynamic-position MTP draft graphs, ReBAR VRAM expert pointer tables, and a fixed per-layer balanced ReBAR VRAM hot-slot pool with prefill-seeded + hysteresis LFU promotion (**`448-560 tok/s` cold prefill** up to 8K ctx, **6.9x-8.6x** vs `v0.1.1`; **`57.4 tok/s` MTP / `50.2 tok/s` plain decode**, **2.80x** MTP speedup; hard 2 GiB desktop VRAM cushion; 0 kernel faults).
 - **FlashAttention-2 BF16 Tensor-Core prefill SDPA (`sm_86` + `sm_120`)**: Tiled `mma.sync.aligned.m16n8k16` (`Br=64` = 8 tokens x 8 GQA heads, `Bc=32`, 48 KiB static SMEM, zero stack spills, convex-corrected `Q8_0` scale folding, 4-way KV split for `pos >= 2048`) delivering **`5,753 tok/s` (`7.83 s`) cold prefill at 45K context** and **`7,007 tok/s` (`3.44 s`) at 24K context** on RTX 5090.
 - **1-submit fused speculative MTP (`gamma=1`)** on both NVIDIA and AMD (`S=2` verify + draft1, O(1) fast accept, single-submit GPU rollback, MTP `PrefixSnapshot`).
 - **Multi-slot compact KV+GDN session archive (`--kv-archive-slots`, default 4)**: Keeps active GPU KV slab addresses fixed (zero replay-graph re-recording), archives divergent sessions into spare VRAM via batched `copyAsync` on NVIDIA (with automatic Host-RAM fallback) and Host RAM on AMD, uses lineage-aware prefix matching + cost-weighted LRU so side/compaction requests never evict deep coding sessions (**`15.8 ms`** 24K VRAM archive restore), validates monotonic `kv_gen`, and cryptographically scrubs all slots on owner switch or shutdown.
 - **`.tako` pre-packed binary weight cache (`TAKO0001`)**: 4096 B aligned, SHA-256 content-sampled source fingerprint (`TAKO_FP_V2`), header CRC32 + directory SHA-256 + slice-by-8 IEEE `FastCrc32` payload verification, contiguous `1.6875 MiB` per-expert blocks, and explicit norm-fold tagging.
 - **8 GB Hybrid MoE**: Runs the full 40-layer 20.05 GiB Qwen4-35B-A3B inside ~5.7 GiB VRAM with live hardware `DMA_COPY` hot-expert promotion and overlapped AVX2/FMA CPU SIMD cold-expert execution (**`88.24 tok/s`**, 2.89x vs direct UVM PCIe).
-- **Unified HTTP/SSE server (`tako serve`)**: OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) and Ollama (`/api/tags`, `/api/ps`, `/api/chat`, `/api/generate`, `/api/show`, `/api/version`) APIs, reasoning & tool-call streaming, API-key auth with per-owner prefix isolation, `X-Tako-Session` prefix pinning, fast client-abort detection, tail-only prefix tokenization fast path, dead-zone-safe `context_length_exceeded` overflow responses, and zero-retention session memory scrub.
+- **Unified HTTP/SSE server (`tako serve`)**: OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) and Ollama (`/api/tags`, `/api/ps`, `/api/chat`, `/api/generate`, `/api/show`, `/api/version`) APIs, reasoning & tool-call streaming, API-key auth with per-owner prefix isolation, `X-Tako-Session` prefix pinning, fast client-abort detection, tail-only prefix tokenization fast path, dead-zone-safe `context_length_exceeded` overflow responses, clean `SIGTERM` interruption without bogus `finish_reason: "length"`, and zero-retention session memory scrub.
 - **First-class Pi 1.10+ integration**: Drop-in [integrations/pi/tako-provider.ts](integrations/pi/tako-provider.ts) supporting `~/.pi/agent/tako.json` multi-endpoint routing, live `/health` `max_ctx` discovery/sync, footer tok/s + cache % telemetry, and `/tako` inspection.
 
 ## Build & Test
@@ -120,8 +121,10 @@ Then run `pi --list-models` to confirm discovery, switch endpoints with `/model`
 | **RTX 5090 (`sm_120`)** | Qwen4-35B-A3B **45,056-tok** cold prefill (`Q8_0`) | **`5,753 tok/s` (`7.83 s`)** | 4-way split FlashAttention-2 (2.75x vs scalar `21.84 s`) |
 | **RTX 5090 (`sm_120`)** | Live 24K prompt resume after divergent side requests | **`15.8 ms` archive restore** | `105.3 ms` total prefill, `296.6 tok/s` decode, needle 100% exact |
 | **RTX 5090 + 5.7 GiB VRAM cap** | Full 40L Qwen4 (`20.05 GiB`) Hybrid MoE | **`88.24 tok/s`** | 2.89x vs direct PCIe (`30.53 tok/s`), `0 MiB` leak |
-| **RX 9060 XT (`gfx1200`)** | RDNA 4 WMMA `S=64` prefill + 1-submit MTP | `812.0 tok/s` (`12.24x` vs `S=1`) | `0.0000` diff, `32/32` MTP parity, `active_allocs=0` |
-| **RX 9060 XT (`gfx1200`)** | Full 40L Qwen4 server (`--vram-mb 10752`, 64K ctx) | `5.89 s` load, `25-27 tok/s` | `2.5 GiB` desktop headroom, `0` kernel faults across restarts |
+| **RX 9060 XT (`gfx1200`)** | Full 40L Qwen4 (`--vram-mb 10752`) 800-tok cold prefill (`S=512`) | **`447.7 tok/s` (`1.79 s`)** | **6.89x** vs `v0.1.1` (`12.32 s`), `0` kernel faults |
+| **RX 9060 XT (`gfx1200`)** | Full 40L Qwen4 (`--vram-mb 10752`) **7,775-tok** cold prefill | **`559.5 tok/s` (`13.90 s`)** | **~8.6x** vs `v0.1.1`, `TILE_T=32` coalesced LDS WMMA MoE |
+| **RX 9060 XT (`gfx1200`)** | Full 40L Qwen4 (`--vram-mb 10752`) `S=1` / `S=2` fused MTP decode | **`50.2` / `57.4 tok/s`** | **2.80x** MTP speedup (`20.5 -> 57.4 tok/s`), 69-75% VRAM hit, exact parity |
+| **RX 9060 XT (`gfx1200`)** | Live 64K desktop server (`--vram-mb 10752`, `archive=4`) | **`4.55 s` cold 1.4K, `39.6 tok/s` warm** | **5.56x** cold prefill (`25.3 s -> 4.55 s`), hard `2 GiB` desktop cushion, `0` faults |
 | **RTX 3070 Ti (`sm_86`)** | `membw` / `affine8` (`QMDv3`) | `541.3` / `544.4 GB/s` | Direct RM/UVM, `0 MiB` leak |
 | **x86_64 AVX2/FMA CPU** | `cpu-moe-bench` (108 MiB cold DRAM pool) | `46-68 GB/s` RAM | 1.9x-2.8x faster than PCIe Gen4 |
 

@@ -478,6 +478,55 @@ pub const AmdShGateUpWmmaArgs = extern struct {
     _pad0: u32 = 0,
 };
 
+pub const AmdMoeGateUpWmmaTierArgs = extern struct {
+    x_addr: u64,
+    table_addr: u64,
+    tile_expert_addr: u64,
+    tile_count_addr: u64,
+    tile_sk_addr: u64,
+    num_tiles_addr: u64,
+    out_addr: u64,
+    H: u32,
+    K: u32,
+    num_experts: u32,
+    _pad0: u32 = 0,
+};
+
+pub const AmdMoeDownWmmaTierArgs = extern struct {
+    mid_addr: u64,
+    table_addr: u64,
+    tile_expert_addr: u64,
+    tile_count_addr: u64,
+    tile_sk_addr: u64,
+    num_tiles_addr: u64,
+    out_addr: u64,
+    M: u32,
+    K: u32,
+    num_experts: u32,
+    _pad0: u32 = 0,
+};
+
+pub const AmdMoeRouterWmmaArgs = extern struct {
+    x_addr: u64,
+    w_addr: u64,
+    out_addr: u64,
+    dim: u32,
+    num_experts: u32,
+    S: u32,
+    _pad0: u32 = 0,
+};
+
+pub const AmdMoeGroupArgs = extern struct {
+    idx_addr: u64,
+    tile_expert_addr: u64,
+    tile_count_addr: u64,
+    tile_sk_addr: u64,
+    num_tiles_addr: u64,
+    total_pairs: u32,
+    max_tiles: u32,
+    hist_addr: u64 = 0,
+};
+
 pub const NvExpertTierEntry = AmdExpertTierEntry;
 
 pub const NvMoeGateUpTierArgs = extern struct {
@@ -519,6 +568,12 @@ test "Kernel ABI struct layouts" {
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(AmdExpertTierEntry, "dw"));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(AmdMoeGateUpTierArgs));
     try std.testing.expectEqual(@as(usize, 80), @sizeOf(AmdMoeDownFusedTierArgs));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(AmdMoeGateUpWmmaTierArgs));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(AmdMoeDownWmmaTierArgs));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(AmdMoeRouterWmmaArgs));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(AmdMoeGroupArgs));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(Qwen4MoeGroupArgs));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(Qwen4MoeCombineArgs));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(NvMoeGateUpTierArgs));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(NvMoeDownFusedTierArgs));
 }

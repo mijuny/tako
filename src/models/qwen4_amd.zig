@@ -54,7 +54,8 @@ pub const EOS_TOKEN_ID: u32 = 248044;
 pub const RMS_EPS: f32 = 1e-6;
 pub const ROPE_THETA: f32 = 10_000_000.0;
 pub const MAX_SPLIT_SLOTS: u32 = 128;
-pub const MAX_BATCH: u32 = 64;
+pub const MAX_BATCH: u32 = 512;
+pub const MAX_MOE_TILES: u32 = NUM_EXPERTS + (MAX_BATCH * TOP_K) / 32; // 384 (mathematical upper bound for TILE_T=32)
 pub const MAX_CANDS: u32 = 512;
 pub const MAX_SUPPORTED_CTX: u32 = 131_072;
 
@@ -214,6 +215,48 @@ fn copyWithOptionalFold(dst: [*]u8, src: []const u8, fold_one: bool) !void {
     }
 }
 
+pub const MAX_TIER_LAYERS: usize = NUM_LAYERS + 1;
+
+pub const AmdHotSlot = struct {
+    gpu_va: u64 = 0,
+    host_ptr: ?[*]u8 = null,
+    owner_expert: u16 = 0xFFFF,
+};
+
+pub const AmdHotPool = struct {
+    enabled: bool = false,
+    num_layers: usize = 0,
+    slots: []AmdHotSlot = &.{},
+    layer_slot_start: [MAX_TIER_LAYERS]u32 = [_]u32{0} ** MAX_TIER_LAYERS,
+    layer_slot_count: [MAX_TIER_LAYERS]u32 = [_]u32{0} ** MAX_TIER_LAYERS,
+    gtt_va: [MAX_TIER_LAYERS][NUM_EXPERTS]u64 = .{[_]u64{0} ** NUM_EXPERTS} ** MAX_TIER_LAYERS,
+    gtt_host: [MAX_TIER_LAYERS][NUM_EXPERTS]?[*]const u8 = .{[_]?[*]const u8{null} ** NUM_EXPERTS} ** MAX_TIER_LAYERS,
+    expert_slot: [MAX_TIER_LAYERS][NUM_EXPERTS]i32 = .{[_]i32{-1} ** NUM_EXPERTS} ** MAX_TIER_LAYERS,
+    scores: [MAX_TIER_LAYERS][NUM_EXPERTS]u32 = .{[_]u32{0} ** NUM_EXPERTS} ** MAX_TIER_LAYERS,
+    last_step: [MAX_TIER_LAYERS][NUM_EXPERTS]u32 = .{[_]u32{0} ** NUM_EXPERTS} ** MAX_TIER_LAYERS,
+    step_clock: u32 = 0,
+    vram_hits: u64 = 0,
+    gtt_hits: u64 = 0,
+    promotions: u64 = 0,
+    prefill_promotions: u64 = 0,
+    decode_promo_ns: u64 = 0,
+};
+
+fn makeExpertTierEntry(va: u64, is_vram: bool) kabi.AmdExpertTierEntry {
+    return .{
+        .gw = va + tako_cache.EXP_OFF_GW,
+        .gs = va + tako_cache.EXP_OFF_GS,
+        .gb = va + tako_cache.EXP_OFF_GB,
+        .uw = va + tako_cache.EXP_OFF_UW,
+        .us = va + tako_cache.EXP_OFF_US,
+        .ub = va + tako_cache.EXP_OFF_UB,
+        .flags = if (is_vram) 1 else 0,
+        .dw = va + tako_cache.EXP_OFF_DW,
+        .ds = va + tako_cache.EXP_OFF_DS,
+        .db = va + tako_cache.EXP_OFF_DB,
+    };
+}
+
 /// Tiered ReBAR VRAM + Pinned GTT weight store over `kfd.KfdDevice`.
 pub const AmdWeightStore = struct {
     allocator: std.mem.Allocator,
@@ -236,6 +279,7 @@ pub const AmdWeightStore = struct {
 
     vram_experts: u32 = 0,
     gtt_experts: u32 = 0,
+    hot_pool: AmdHotPool = .{},
 
     map: std.StringHashMap(AmdTensorInfo),
     owned_keys: std.ArrayListUnmanaged([]u8) = .empty,
@@ -282,6 +326,11 @@ pub const AmdWeightStore = struct {
 
         for (self.owned_keys.items) |k| self.allocator.free(k);
         self.owned_keys.clearAndFree(self.allocator);
+        if (self.hot_pool.slots.len > 0) {
+            self.allocator.free(self.hot_pool.slots);
+            self.hot_pool.slots = &.{};
+            self.hot_pool.enabled = false;
+        }
         self.map.deinit();
         self.map = std.StringHashMap(AmdTensorInfo).init(self.allocator);
         if (had_err) return error.WeightStoreTeardownFailed;
@@ -478,12 +527,104 @@ pub const AmdWeightStore = struct {
     ///           populating `[NUM_EXPERTS]AmdExpertTierEntry` GPU pointer tables!
     fn allocCoherentTable(self: *AmdWeightStore, bytes: u64) !struct { addr: u64, host_ptr: [*]u8 } {
         const aligned = std.mem.alignForward(u64, bytes, 4096);
+        // Prefer ReBAR VRAM so GPU kernels read expert pointer tables from L2/VRAM (274 GB/s)
+        // instead of uncached PCIe GTT! CPU writes become GPU-visible via sfence + AQL SYSTEM fence.
+        if (self.dev.node.vram_public and aligned <= self.vram_budget_bytes) {
+            if (try self.tryAllocVram(aligned)) |vres| {
+                return .{ .addr = vres.addr, .host_ptr = vres.host_ptr };
+            }
+        }
         var mem = try self.dev.allocHostCoherent(aligned);
         errdefer self.dev.freeMem(&mem);
         const hp = mem.host_ptr orelse return error.HostMappingMissing;
         try self.gtt_slabs.append(self.allocator, mem);
         self.gtt_bytes += aligned;
         return .{ .addr = mem.gpu_va, .host_ptr = hp };
+    }
+
+    /// Carve remaining VRAM budget into a fixed preallocated ReBAR hot-slot pool partitioned
+    /// evenly across ALL loaded layers (trunk + MTP) with zero post-init BO alloc/free!
+    fn initHotPoolBalanced(
+        self: *AmdWeightStore,
+        num_layers: usize,
+        expert_tables_host: []?[*]kabi.AmdExpertTierEntry,
+        mtp_table_host: ?[*]kabi.AmdExpertTierEntry,
+    ) !void {
+        if (!self.dev.node.vram_public or num_layers == 0 or num_layers > MAX_TIER_LAYERS) return;
+        const rem_vram = self.vram_budget_bytes -| self.vram_alloc_bytes;
+        const max_total: u64 = @as(u64, num_layers) * NUM_EXPERTS;
+        const affordable: u32 = @intCast(@min(max_total, rem_vram / EXP_TOTAL_BYTES));
+        if (affordable == 0) return;
+
+        self.hot_pool.slots = try self.allocator.alloc(AmdHotSlot, affordable);
+        @memset(self.hot_pool.slots, AmdHotSlot{});
+        errdefer {
+            self.allocator.free(self.hot_pool.slots);
+            self.hot_pool.slots = &.{};
+        }
+
+        const SLAB_EXPERTS: u32 = 32; // 54 MiB exact -> 0 stranded bytes
+        var rem = affordable;
+        var s_idx: usize = 0;
+        while (rem > 0) {
+            const take: u32 = @min(rem, SLAB_EXPERTS);
+            const slab_bytes = @as(u64, take) * EXP_TOTAL_BYTES;
+            try self.vram_slabs.ensureUnusedCapacity(self.allocator, 1);
+            var slab = self.dev.allocVram(slab_bytes, false, true) catch break;
+            const hp = slab.host_ptr orelse {
+                self.dev.freeMem(&slab);
+                break;
+            };
+            self.vram_slabs.appendAssumeCapacity(slab);
+            self.vram_alloc_bytes += slab.size;
+            self.vram_bytes += slab_bytes;
+            for (0..take) |k| {
+                const off: usize = k * @as(usize, @intCast(EXP_TOTAL_BYTES));
+                self.hot_pool.slots[s_idx] = .{
+                    .gpu_va = slab.gpu_va + @as(u64, off),
+                    .host_ptr = hp + off,
+                    .owner_expert = 0xFFFF,
+                };
+                s_idx += 1;
+            }
+            rem -= take;
+        }
+        if (s_idx == 0) {
+            self.allocator.free(self.hot_pool.slots);
+            self.hot_pool.slots = &.{};
+            return;
+        }
+        if (s_idx < affordable) {
+            self.hot_pool.slots = try self.allocator.realloc(self.hot_pool.slots, s_idx);
+        }
+
+        const total_slots: u32 = @intCast(self.hot_pool.slots.len);
+        const base_per_layer: u32 = total_slots / @as(u32, @intCast(num_layers));
+        const extra: u32 = total_slots % @as(u32, @intCast(num_layers));
+        var cursor: u32 = 0;
+        for (0..num_layers) |l| {
+            const cnt: u32 = @min(@as(u32, NUM_EXPERTS), base_per_layer + (if (l < extra) @as(u32, 1) else 0));
+            self.hot_pool.layer_slot_start[l] = cursor;
+            self.hot_pool.layer_slot_count[l] = cnt;
+            cursor += cnt;
+
+            const tbl_opt = if (l < expert_tables_host.len) expert_tables_host[l] else mtp_table_host;
+            const tbl = tbl_opt orelse continue;
+            for (0..cnt) |k| {
+                const eid: u32 = @intCast(k);
+                const slot_idx = self.hot_pool.layer_slot_start[l] + @as(u32, @intCast(k));
+                const sl = &self.hot_pool.slots[slot_idx];
+                const src = self.hot_pool.gtt_host[l][eid] orelse continue;
+                @memcpy(sl.host_ptr.?[0..EXP_TOTAL_BYTES], src[0..EXP_TOTAL_BYTES]);
+                sl.owner_expert = @intCast(eid);
+                self.hot_pool.expert_slot[l][eid] = @intCast(slot_idx);
+                tbl[eid] = makeExpertTierEntry(sl.gpu_va, true);
+                self.vram_experts += 1;
+                self.gtt_experts -|= 1;
+            }
+        }
+        self.hot_pool.num_layers = num_layers;
+        self.hot_pool.enabled = true;
     }
 
     /// Fast zero-scatter loader from a pre-packed `.tako` v1 binary cache!
@@ -543,12 +684,21 @@ pub const AmdWeightStore = struct {
             }
         }
 
-        // Pass 2: Contiguous 1.6875 MiB routed-expert blocks straight into VRAM/GTT slabs!
+        // Pass 2: Contiguous 1.6875 MiB routed-expert blocks!
+        // If all active experts fit in VRAM, place them directly in VRAM; otherwise back ALL experts
+        // in immutable GTT and carve remaining VRAM into a balanced fixed hot-slot pool across ALL layers!
+        const total_exp_layers = active_layers.len + (if (load_mtp) @as(usize, 1) else 0);
+        const rem_vram = self.vram_budget_bytes -| self.vram_alloc_bytes;
+        const all_fit_vram = self.dev.node.vram_public and
+            (@as(u64, total_exp_layers) * NUM_EXPERTS * EXP_TOTAL_BYTES + @as(u64, total_exp_layers) * 32768 <= rem_vram);
+
         const loadLayerExperts = struct {
             fn run(
                 store: *AmdWeightStore,
                 c: *const tako_cache.TakoCache,
                 layer_id: u32,
+                tier_slot: usize,
+                direct_vram: bool,
                 tbl_va_out: *u64,
                 tbl_host_out: *?[*]kabi.AmdExpertTierEntry,
             ) !void {
@@ -565,21 +715,14 @@ pub const AmdWeightStore = struct {
                 for (0..NUM_EXPERTS) |e| {
                     const src = try c.expertBytes(el, @intCast(e));
                     if (check_crc) crc.update(src);
-                    const e_alloc = try store.allocRaw(EXP_TOTAL_BYTES, true);
+                    const e_alloc = try store.allocRaw(EXP_TOTAL_BYTES, direct_vram);
                     @memcpy(e_alloc.host_ptr[0..EXP_TOTAL_BYTES], src);
                     const va = e_alloc.addr;
-                    tbl_ptr[e] = .{
-                        .gw = va + tako_cache.EXP_OFF_GW,
-                        .gs = va + tako_cache.EXP_OFF_GS,
-                        .gb = va + tako_cache.EXP_OFF_GB,
-                        .uw = va + tako_cache.EXP_OFF_UW,
-                        .us = va + tako_cache.EXP_OFF_US,
-                        .ub = va + tako_cache.EXP_OFF_UB,
-                        .flags = if (e_alloc.is_vram) 1 else 0,
-                        .dw = va + tako_cache.EXP_OFF_DW,
-                        .ds = va + tako_cache.EXP_OFF_DS,
-                        .db = va + tako_cache.EXP_OFF_DB,
-                    };
+                    tbl_ptr[e] = makeExpertTierEntry(va, e_alloc.is_vram);
+                    if (!direct_vram and tier_slot < MAX_TIER_LAYERS) {
+                        store.hot_pool.gtt_va[tier_slot][e] = va;
+                        store.hot_pool.gtt_host[tier_slot][e] = e_alloc.host_ptr;
+                    }
                     if (e_alloc.is_vram) store.vram_experts += 1 else store.gtt_experts += 1;
                 }
                 if (check_crc and crc.final() != el.layer_crc32) return error.CorruptExpertPayload;
@@ -587,10 +730,13 @@ pub const AmdWeightStore = struct {
         }.run;
 
         for (active_layers, 0..) |lidx, slot| {
-            try loadLayerExperts(self, &cache, @intCast(lidx), &expert_tables_va[slot], &expert_tables_host[slot]);
+            try loadLayerExperts(self, &cache, @intCast(lidx), slot, all_fit_vram, &expert_tables_va[slot], &expert_tables_host[slot]);
         }
         if (load_mtp) {
-            try loadLayerExperts(self, &cache, tako_cache.MTP_LAYER_ID, mtp_table_va, mtp_table_host);
+            try loadLayerExperts(self, &cache, tako_cache.MTP_LAYER_ID, active_layers.len, all_fit_vram, mtp_table_va, mtp_table_host);
+        }
+        if (!all_fit_vram) {
+            try self.initHotPoolBalanced(total_exp_layers, expert_tables_host, mtp_table_host.*);
         }
         asm volatile ("sfence" ::: .{ .memory = true });
     }
@@ -737,6 +883,11 @@ pub const AmdWeightStore = struct {
             }
         }.find;
 
+        const total_exp_layers = active_layers.len + (if (load_mtp) @as(usize, 1) else 0);
+        const rem_vram = self.vram_budget_bytes -| self.vram_alloc_bytes;
+        const all_fit_vram = self.dev.node.vram_public and
+            (@as(u64, total_exp_layers) * NUM_EXPERTS * EXP_TOTAL_BYTES + @as(u64, total_exp_layers) * 32768 <= rem_vram);
+
         const packSwitchMlpLayer = struct {
             fn run(
                 store: *AmdWeightStore,
@@ -744,12 +895,12 @@ pub const AmdWeightStore = struct {
                 sbn: *const std.StringHashMap(usize),
                 shards: []const safetensors.SafetensorsFile,
                 prefix: []const u8,
+                tier_slot: usize,
+                direct_vram: bool,
                 tbl_va_out: *u64,
                 tbl_host_out: *?[*]kabi.AmdExpertTierEntry,
             ) !void {
                 const tbl_bytes: u64 = @as(u64, NUM_EXPERTS) * @sizeOf(kabi.AmdExpertTierEntry);
-                // Always place expert pointer tables in coherent GTT so live CPU relocation
-                // writes are immediately GPU-coherent without relying on cached-GTT line invalidation!
                 const tbl_alloc = try store.allocCoherentTable(tbl_bytes);
                 const tbl_ptr: [*]kabi.AmdExpertTierEntry = @ptrCast(@alignCast(tbl_alloc.host_ptr));
                 @memset(tbl_ptr[0..NUM_EXPERTS], kabi.AmdExpertTierEntry{});
@@ -770,7 +921,7 @@ pub const AmdWeightStore = struct {
                 const db_all = try lookupRaw(wm, sbn, shards, try std.fmt.bufPrint(&nb, "{s}.mlp.switch_mlp.down_proj.biases", .{prefix}), @as(u64, NUM_EXPERTS) * EXP_SB_BYTES);
 
                 for (0..NUM_EXPERTS) |e| {
-                    const e_alloc = try store.allocRaw(EXP_TOTAL_BYTES, true);
+                    const e_alloc = try store.allocRaw(EXP_TOTAL_BYTES, direct_vram);
                     const hp = e_alloc.host_ptr;
                     const va = e_alloc.addr;
 
@@ -778,47 +929,31 @@ pub const AmdWeightStore = struct {
                     const sb_off: usize = e * @as(usize, @intCast(EXP_SB_BYTES));
 
                     var off: usize = 0;
-                    const gw_va = va + off;
                     @memcpy(hp[off .. off + EXP_W_BYTES], gw_all[w_off .. w_off + EXP_W_BYTES]);
                     off += EXP_W_BYTES;
-                    const gs_va = va + off;
                     @memcpy(hp[off .. off + EXP_SB_BYTES], gs_all[sb_off .. sb_off + EXP_SB_BYTES]);
                     off += EXP_SB_BYTES;
-                    const gb_va = va + off;
                     @memcpy(hp[off .. off + EXP_SB_BYTES], gb_all[sb_off .. sb_off + EXP_SB_BYTES]);
                     off += EXP_SB_BYTES;
 
-                    const uw_va = va + off;
                     @memcpy(hp[off .. off + EXP_W_BYTES], uw_all[w_off .. w_off + EXP_W_BYTES]);
                     off += EXP_W_BYTES;
-                    const us_va = va + off;
                     @memcpy(hp[off .. off + EXP_SB_BYTES], us_all[sb_off .. sb_off + EXP_SB_BYTES]);
                     off += EXP_SB_BYTES;
-                    const ub_va = va + off;
                     @memcpy(hp[off .. off + EXP_SB_BYTES], ub_all[sb_off .. sb_off + EXP_SB_BYTES]);
                     off += EXP_SB_BYTES;
 
-                    const dw_va = va + off;
                     @memcpy(hp[off .. off + EXP_W_BYTES], dw_all[w_off .. w_off + EXP_W_BYTES]);
                     off += EXP_W_BYTES;
-                    const ds_va = va + off;
                     @memcpy(hp[off .. off + EXP_SB_BYTES], ds_all[sb_off .. sb_off + EXP_SB_BYTES]);
                     off += EXP_SB_BYTES;
-                    const db_va = va + off;
                     @memcpy(hp[off .. off + EXP_SB_BYTES], db_all[sb_off .. sb_off + EXP_SB_BYTES]);
 
-                    tbl_ptr[e] = .{
-                        .gw = gw_va,
-                        .gs = gs_va,
-                        .gb = gb_va,
-                        .uw = uw_va,
-                        .us = us_va,
-                        .ub = ub_va,
-                        .flags = if (e_alloc.is_vram) 1 else 0,
-                        .dw = dw_va,
-                        .ds = ds_va,
-                        .db = db_va,
-                    };
+                    tbl_ptr[e] = makeExpertTierEntry(va, e_alloc.is_vram);
+                    if (!direct_vram and tier_slot < MAX_TIER_LAYERS) {
+                        store.hot_pool.gtt_va[tier_slot][e] = va;
+                        store.hot_pool.gtt_host[tier_slot][e] = hp;
+                    }
                     if (e_alloc.is_vram) {
                         store.vram_experts += 1;
                     } else {
@@ -831,10 +966,13 @@ pub const AmdWeightStore = struct {
         for (active_layers, 0..) |lidx, slot| {
             var pbuf: [64]u8 = undefined;
             const pstr = try std.fmt.bufPrint(&pbuf, "language_model.model.layers.{d}", .{lidx});
-            try packSwitchMlpLayer(self, wmap, &shard_by_name, open_shards.items, pstr, &expert_tables_va[slot], &expert_tables_host[slot]);
+            try packSwitchMlpLayer(self, wmap, &shard_by_name, open_shards.items, pstr, slot, all_fit_vram, &expert_tables_va[slot], &expert_tables_host[slot]);
         }
         if (load_mtp) {
-            try packSwitchMlpLayer(self, wmap, &shard_by_name, open_shards.items, "mtp.layers.0", mtp_table_va, mtp_table_host);
+            try packSwitchMlpLayer(self, wmap, &shard_by_name, open_shards.items, "mtp.layers.0", active_layers.len, all_fit_vram, mtp_table_va, mtp_table_host);
+        }
+        if (!all_fit_vram) {
+            try self.initHotPoolBalanced(total_exp_layers, expert_tables_host, mtp_table_host.*);
         }
         asm volatile ("sfence" ::: .{ .memory = true });
     }
@@ -1014,8 +1152,10 @@ const PleMmapTable = struct {
 const AmdQwen4Kernels = struct {
     embed_affine8: kfd.AmdKernel,
     qmm_affine8: kfd.AmdKernel,
+    qmm_affine8_s2: kfd.AmdKernel,
     qmm_affine8_wmma: kfd.AmdKernel,
     qmm_affine6: kfd.AmdKernel,
+    qmm_affine6_s2: kfd.AmdKernel,
     ple_gate: kfd.AmdKernel,
     ple_conv: kfd.AmdKernel,
     hc_fuse: kfd.AmdKernel,
@@ -1025,10 +1165,16 @@ const AmdQwen4Kernels = struct {
     attn_qk_rope_q8: kfd.AmdKernel,
     attn_sdpa_q8: kfd.AmdKernel,
     moe_router: kfd.AmdKernel,
+    moe_router_wmma: kfd.AmdKernel,
     sh_gate_up: kfd.AmdKernel,
+    sh_gate_up_s2: kfd.AmdKernel,
     sh_gate_up_wmma: kfd.AmdKernel,
     moe_gate_up_tier: kfd.AmdKernel,
     moe_down_fused_tier: kfd.AmdKernel,
+    moe_group: kfd.AmdKernel,
+    moe_gate_up_wmma_tier: kfd.AmdKernel,
+    moe_down_wmma_tier: kfd.AmdKernel,
+    moe_combine_s: kfd.AmdKernel,
     argmax_fast: kfd.AmdKernel,
     cand_compact: kfd.AmdKernel,
     mtp_prep: kfd.AmdKernel,
@@ -1037,8 +1183,10 @@ const AmdQwen4Kernels = struct {
         return .{
             .embed_affine8 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_embed_affine8"),
             .qmm_affine8 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_qmm_affine8"),
+            .qmm_affine8_s2 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_qmm_affine8_s2"),
             .qmm_affine8_wmma = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_qmm_affine8_wmma"),
             .qmm_affine6 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_qmm_affine6"),
+            .qmm_affine6_s2 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_qmm_affine6_s2"),
             .ple_gate = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_ple_gate"),
             .ple_conv = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_ple_conv"),
             .hc_fuse = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_hc_fuse"),
@@ -1048,10 +1196,16 @@ const AmdQwen4Kernels = struct {
             .attn_qk_rope_q8 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_attn_qk_rope_q8"),
             .attn_sdpa_q8 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_attn_sdpa_q8"),
             .moe_router = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_router"),
+            .moe_router_wmma = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_router_wmma"),
             .sh_gate_up = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_sh_gate_up"),
+            .sh_gate_up_s2 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_sh_gate_up_s2"),
             .sh_gate_up_wmma = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_sh_gate_up_wmma"),
             .moe_gate_up_tier = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_gate_up_tier"),
             .moe_down_fused_tier = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_down_fused_tier"),
+            .moe_group = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_group"),
+            .moe_gate_up_wmma_tier = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_gate_up_wmma_tier"),
+            .moe_down_wmma_tier = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_down_wmma_tier"),
+            .moe_combine_s = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_combine_s"),
             .argmax_fast = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_argmax_fast"),
             .cand_compact = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_cand_compact"),
             .mtp_prep = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_mtp_prep"),
@@ -1069,6 +1223,8 @@ const IoLayout = struct {
     cand_delta: u64,
     cand_ids: u64,
     cand_vals: u64,
+    layer_top8_idx: u64,
+    layer_exp_hist: u64,
     total_size: u64,
 
     fn compute() IoLayout {
@@ -1090,6 +1246,8 @@ const IoLayout = struct {
         l.cand_delta = next(&off, 64);
         l.cand_ids = next(&off, 2 * MAX_CANDS * 4);
         l.cand_vals = next(&off, 2 * MAX_CANDS * 4);
+        l.layer_top8_idx = next(&off, @as(u64, MAX_TIER_LAYERS) * 2 * TOP_K * 4);
+        l.layer_exp_hist = next(&off, @as(u64, MAX_TIER_LAYERS) * NUM_EXPERTS * 4);
         l.total_size = std.mem.alignForward(u64, @max(off, 4096), 4096);
         return l;
     }
@@ -1130,6 +1288,11 @@ const ScratchLayout = struct {
     top8_idx: u64,
     top8_w: u64,
     moe_mid: u64,
+    moe_down_out: u64,
+    moe_tile_expert: u64,
+    moe_tile_count: u64,
+    moe_tile_sk: u64,
+    moe_num_tiles: u64,
     sh_mid: u64,
     sh_out: u64,
     sh_egate: u64,
@@ -1190,6 +1353,11 @@ const ScratchLayout = struct {
         l.top8_idx = next(&off, B * TOP_K * 4);
         l.top8_w = next(&off, B * TOP_K * 4);
         l.moe_mid = next(&off, B * TOP_K * MOE_INTER * 2);
+        l.moe_down_out = next(&off, B * TOP_K * DIM * 2);
+        l.moe_tile_expert = next(&off, @as(u64, MAX_MOE_TILES) * 4);
+        l.moe_tile_count = next(&off, @as(u64, MAX_MOE_TILES) * 4);
+        l.moe_tile_sk = next(&off, @as(u64, MAX_MOE_TILES) * 32 * 4);
+        l.moe_num_tiles = next(&off, 64);
         l.sh_mid = next(&off, B * SHARED_INTER * 2);
         l.sh_out = next(&off, B * DIM * 2);
         l.sh_egate = next(&off, @max(B * 2, 64));
@@ -1297,6 +1465,8 @@ pub const Qwen4Amd = struct {
         .{ .{ null, null }, .{ null, null }, .{ null, null }, .{ null, null }, .{ null, null }, .{ null, null } },
         .{ .{ null, null }, .{ null, null }, .{ null, null }, .{ null, null }, .{ null, null }, .{ null, null } },
     },
+    mtp_draft_init_graphs: [6]?replay.AmdReplayGraph = .{ null, null, null, null, null, null },
+    mtp_redraft_graphs: [6]?replay.AmdReplayGraph = .{ null, null, null, null, null, null },
     /// Model-owned transient graph slot so failed checked frees never drop a GPU BO handle!
     scratch_graph: ?replay.AmdReplayGraph = null,
 
@@ -1403,7 +1573,7 @@ pub const Qwen4Amd = struct {
             @min(drm_mem.vram_total -| drm_mem.vram_used, kfd_avail)
         else
             0;
-        const safety_reserve: u64 = 384 * 1024 * 1024;
+        const safety_reserve: u64 = 2048 * 1024 * 1024;
         const max_safe_vram: u64 = live_free_vram -| safety_reserve;
 
         const requested_vram: u64 = if (opts.vram_budget_mb > 0) blk: {
@@ -1732,6 +1902,8 @@ pub const Qwen4Amd = struct {
                 for (bka) |*g| freeGraph(self.dev, g, &had_err);
             }
         }
+        for (&self.mtp_draft_init_graphs) |*g| freeGraph(self.dev, g, &had_err);
+        for (&self.mtp_redraft_graphs) |*g| freeGraph(self.dev, g, &had_err);
         freeGraph(self.dev, &self.scratch_graph, &had_err);
         var r_keep: usize = 0;
         var kept_vram: u64 = 0;
@@ -1894,6 +2066,8 @@ pub const Qwen4Amd = struct {
         };
         if (S >= 16 and M >= 16 and (K % group_size == 0)) {
             try g.addDispatch(self.kernels.qmm_affine8_wmma, .{ (M + 63) / 64, (S + 15) / 16, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&args));
+        } else if (S == 2) {
+            try g.addDispatch(self.kernels.qmm_affine8_s2, .{ (M + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&args));
         } else {
             try g.addDispatch(self.kernels.qmm_affine8, .{ (M + 3) / 4, S, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&args));
         }
@@ -1921,36 +2095,83 @@ pub const Qwen4Amd = struct {
         }
         g.addBarrier();
 
-        const up_args = kabi.Qwen4HcFuseArgs{
-            .a_addr = self.dAddr(self.sl.hc_down_act),
-            .b_addr = hc.up.w,
-            .c_addr = hc.up.s,
-            .d_addr = hc.up.b,
-            .e_addr = self.dAddr(self.sl.hc_normed),
-            .f_addr = self.dAddr(self.sl.mixed),
-            .dim = DIM,
-            .lowrank = HC_LOWRANK,
-            .eps = RMS_EPS,
-            .mode = 1,
-        };
-        try g.addDispatch(self.kernels.hc_fuse, .{ (DIM + 3) / 4, S, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&up_args));
-        g.addBarrier();
+        if (S >= 16) {
+            // WMMA HC up-projection into scratch `gdn_qkv` (unused during HC mix) + mode=2 sigmoid combine!
+            try self.recordQmm8(g, hc.up, self.dAddr(self.sl.hc_down_act), self.dAddr(self.sl.gdn_qkv), 0, HC_DIM, HC_LOWRANK, 64, S, 0);
+            g.addBarrier();
+            const comb_args = kabi.Qwen4HcFuseArgs{
+                .a_addr = self.dAddr(self.sl.gdn_qkv),
+                .b_addr = 0,
+                .c_addr = 0,
+                .d_addr = 0,
+                .e_addr = self.dAddr(self.sl.hc_normed),
+                .f_addr = self.dAddr(self.sl.mixed),
+                .dim = DIM,
+                .lowrank = HC_LOWRANK,
+                .eps = RMS_EPS,
+                .mode = 2,
+            };
+            try g.addDispatch(self.kernels.hc_fuse, .{ (DIM + 127) / 128, S, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&comb_args));
+            g.addBarrier();
+        } else if (S == 2) {
+            const up_args = kabi.Qwen4HcFuseArgs{
+                .a_addr = self.dAddr(self.sl.hc_down_act),
+                .b_addr = hc.up.w,
+                .c_addr = hc.up.s,
+                .d_addr = hc.up.b,
+                .e_addr = self.dAddr(self.sl.hc_normed),
+                .f_addr = self.dAddr(self.sl.mixed),
+                .dim = DIM,
+                .lowrank = HC_LOWRANK,
+                .eps = RMS_EPS,
+                .mode = 3,
+            };
+            try g.addDispatch(self.kernels.hc_fuse, .{ (DIM + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&up_args));
+            g.addBarrier();
+        } else {
+            const up_args = kabi.Qwen4HcFuseArgs{
+                .a_addr = self.dAddr(self.sl.hc_down_act),
+                .b_addr = hc.up.w,
+                .c_addr = hc.up.s,
+                .d_addr = hc.up.b,
+                .e_addr = self.dAddr(self.sl.hc_normed),
+                .f_addr = self.dAddr(self.sl.mixed),
+                .dim = DIM,
+                .lowrank = HC_LOWRANK,
+                .eps = RMS_EPS,
+                .mode = 1,
+            };
+            try g.addDispatch(self.kernels.hc_fuse, .{ (DIM + 3) / 4, S, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&up_args));
+            g.addBarrier();
+        }
     }
 
-    fn recordMoeBlock(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, lw: LayerWeights, hyper_addr: u64, S: u32) !void {
-        const rp0 = kabi.Qwen4MoeRouterArgs{
-            .x_addr = self.dAddr(self.sl.mixed),
-            .w_addr = lw.router_w,
-            .idx_out_addr = self.dAddr(self.sl.router_logits),
-            .w_out_addr = 0,
-            .dim = DIM,
-            .num_experts = NUM_EXPERTS,
-            .top_k = TOP_K,
-            .phase = 0,
-            .logits_addr = 0,
-            .sync_addr = 0,
-        };
-        try g.addDispatch(self.kernels.moe_router, .{ NUM_EXPERTS / 4, S, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&rp0));
+    fn recordMoeBlock(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, lw: LayerWeights, layer_slot: usize, hyper_addr: u64, S: u32) !void {
+        if (S >= 16) {
+            const rpw = kabi.AmdMoeRouterWmmaArgs{
+                .x_addr = self.dAddr(self.sl.mixed),
+                .w_addr = lw.router_w,
+                .out_addr = self.dAddr(self.sl.router_logits),
+                .dim = DIM,
+                .num_experts = NUM_EXPERTS,
+                .S = S,
+            };
+            try g.addDispatch(self.kernels.moe_router_wmma, .{ (NUM_EXPERTS + 63) / 64, (S + 15) / 16, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&rpw));
+        } else {
+            const rp0 = kabi.Qwen4MoeRouterArgs{
+                .x_addr = self.dAddr(self.sl.mixed),
+                .w_addr = lw.router_w,
+                .idx_out_addr = self.dAddr(self.sl.router_logits),
+                .w_out_addr = 0,
+                .dim = DIM,
+                .num_experts = NUM_EXPERTS,
+                .top_k = TOP_K,
+                .phase = 0,
+                .logits_addr = 0,
+                .sync_addr = 0,
+            };
+            try g.addDispatch(self.kernels.moe_router, .{ NUM_EXPERTS / 4, S, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&rp0));
+        }
 
         if (S >= 16) {
             const sh_gu_w = kabi.AmdShGateUpWmmaArgs{
@@ -1967,6 +2188,20 @@ pub const Qwen4Amd = struct {
                 .S = S,
             };
             try g.addDispatch(self.kernels.sh_gate_up_wmma, .{ (SHARED_INTER + 63) / 64, (S + 15) / 16, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&sh_gu_w));
+        } else if (S == 2) {
+            const sh_gu = kabi.Qwen4ShGateUpArgs{
+                .x_addr = self.dAddr(self.sl.mixed),
+                .gw_addr = lw.sh_gate.w,
+                .gs_addr = lw.sh_gate.s,
+                .gb_addr = lw.sh_gate.b,
+                .uw_addr = lw.sh_up.w,
+                .us_addr = lw.sh_up.s,
+                .ub_addr = lw.sh_up.b,
+                .out_addr = self.dAddr(self.sl.sh_mid),
+                .H = SHARED_INTER,
+                .K = DIM,
+            };
+            try g.addDispatch(self.kernels.sh_gate_up_s2, .{ SHARED_INTER / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&sh_gu));
         } else {
             const sh_gu = kabi.Qwen4ShGateUpArgs{
                 .x_addr = self.dAddr(self.sl.mixed),
@@ -1985,10 +2220,16 @@ pub const Qwen4Amd = struct {
         try self.recordQmm8(g, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 0, 1, DIM, 64, S, 0);
         g.addBarrier();
 
+        const use_io_top8 = (S <= 2 and layer_slot < MAX_TIER_LAYERS);
+        const top8_idx_addr = if (use_io_top8)
+            self.ioAddr(self.io_layout.layer_top8_idx) + @as(u64, layer_slot) * 2 * TOP_K * 4
+        else
+            self.dAddr(self.sl.top8_idx);
+
         const rp1 = kabi.Qwen4MoeRouterArgs{
             .x_addr = self.dAddr(self.sl.router_logits),
             .w_addr = 0,
-            .idx_out_addr = self.dAddr(self.sl.top8_idx),
+            .idx_out_addr = top8_idx_addr,
             .w_out_addr = self.dAddr(self.sl.top8_w),
             .dim = S,
             .num_experts = NUM_EXPERTS,
@@ -2001,10 +2242,75 @@ pub const Qwen4Amd = struct {
         try self.recordQmm8(g, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), 0, DIM, SHARED_INTER, 128, S, 0);
         g.addBarrier();
 
+        if (S >= 16) {
+            const total_pairs: u32 = S * TOP_K;
+            const max_tiles: u32 = @min(total_pairs, @min(NUM_EXPERTS + total_pairs / 32, MAX_MOE_TILES));
+            const hist_addr: u64 = if (layer_slot < MAX_TIER_LAYERS)
+                self.ioAddr(self.io_layout.layer_exp_hist) + @as(u64, layer_slot) * NUM_EXPERTS * 4
+            else
+                0;
+
+            const grp = kabi.AmdMoeGroupArgs{
+                .idx_addr = top8_idx_addr,
+                .tile_expert_addr = self.dAddr(self.sl.moe_tile_expert),
+                .tile_count_addr = self.dAddr(self.sl.moe_tile_count),
+                .tile_sk_addr = self.dAddr(self.sl.moe_tile_sk),
+                .num_tiles_addr = self.dAddr(self.sl.moe_num_tiles),
+                .total_pairs = total_pairs,
+                .max_tiles = max_tiles,
+                .hist_addr = hist_addr,
+            };
+            try g.addDispatch(self.kernels.moe_group, .{ 1, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&grp));
+            g.addBarrier();
+
+            const gu_w = kabi.AmdMoeGateUpWmmaTierArgs{
+                .x_addr = self.dAddr(self.sl.mixed),
+                .table_addr = lw.expert_table_va,
+                .tile_expert_addr = self.dAddr(self.sl.moe_tile_expert),
+                .tile_count_addr = self.dAddr(self.sl.moe_tile_count),
+                .tile_sk_addr = self.dAddr(self.sl.moe_tile_sk),
+                .num_tiles_addr = self.dAddr(self.sl.moe_num_tiles),
+                .out_addr = self.dAddr(self.sl.moe_mid),
+                .H = MOE_INTER,
+                .K = DIM,
+                .num_experts = NUM_EXPERTS,
+            };
+            try g.addDispatch(self.kernels.moe_gate_up_wmma_tier, .{ (MOE_INTER + 63) / 64, max_tiles, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&gu_w));
+            g.addBarrier();
+
+            const dn_w = kabi.AmdMoeDownWmmaTierArgs{
+                .mid_addr = self.dAddr(self.sl.moe_mid),
+                .table_addr = lw.expert_table_va,
+                .tile_expert_addr = self.dAddr(self.sl.moe_tile_expert),
+                .tile_count_addr = self.dAddr(self.sl.moe_tile_count),
+                .tile_sk_addr = self.dAddr(self.sl.moe_tile_sk),
+                .num_tiles_addr = self.dAddr(self.sl.moe_num_tiles),
+                .out_addr = self.dAddr(self.sl.moe_down_out),
+                .M = DIM,
+                .K = MOE_INTER,
+                .num_experts = NUM_EXPERTS,
+            };
+            try g.addDispatch(self.kernels.moe_down_wmma_tier, .{ (DIM + 63) / 64, max_tiles, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&dn_w));
+            g.addBarrier();
+
+            const comb = kabi.Qwen4MoeCombineArgs{
+                .moe_out_addr = self.dAddr(self.sl.moe_down_out),
+                .rw_addr = self.dAddr(self.sl.top8_w),
+                .sh_out_addr = self.dAddr(self.sl.sh_out),
+                .sh_egate_addr = self.dAddr(self.sl.sh_egate),
+                .hc_inject_addr = self.dAddr(self.sl.hc_inject),
+                .hyper_addr = hyper_addr,
+                .M = DIM,
+            };
+            try g.addDispatch(self.kernels.moe_combine_s, .{ (DIM + 255) / 256, S, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&comb));
+            g.addBarrier();
+            return;
+        }
+
         const gu_t = kabi.AmdMoeGateUpTierArgs{
             .x_addr = self.dAddr(self.sl.mixed),
             .table_addr = lw.expert_table_va,
-            .idx_addr = self.dAddr(self.sl.top8_idx),
+            .idx_addr = top8_idx_addr,
             .out_addr = self.dAddr(self.sl.moe_mid),
             .H = MOE_INTER,
             .K = DIM,
@@ -2018,7 +2324,7 @@ pub const Qwen4Amd = struct {
         const dn_t = kabi.AmdMoeDownFusedTierArgs{
             .mid_addr = self.dAddr(self.sl.moe_mid),
             .table_addr = lw.expert_table_va,
-            .idx_addr = self.dAddr(self.sl.top8_idx),
+            .idx_addr = top8_idx_addr,
             .rw_addr = self.dAddr(self.sl.top8_w),
             .sh_out_addr = self.dAddr(self.sl.sh_out),
             .sh_egate_addr = self.dAddr(self.sl.sh_egate),
@@ -2203,7 +2509,7 @@ pub const Qwen4Amd = struct {
         g.addBarrier();
 
         try self.recordHcMix(g, lw.mlp_hc, last_h_addr, 1);
-        try self.recordMoeBlock(g, lw, last_h_addr, 1);
+        try self.recordMoeBlock(g, lw, self.layers.len, last_h_addr, 1);
 
         // 6. Final HC mixer + 6-bit LM head + 2-stage Argmax -> out_tok_addr
         try self.recordHcMix(g, mtp.final_mixer, last_h_addr, 1);
@@ -2325,7 +2631,7 @@ pub const Qwen4Amd = struct {
         const alt_bank: u1 = gdn_bank ^ 1;
 
         // 2. Decoder layers (full 40 layers or active slice)
-        for (self.layers) |lw| {
+        for (self.layers, 0..) |lw, layer_slot| {
             if (lw.has_ple and self.ple_table != null) {
                 try self.recordQmm8(g, self.ple.key_proj, self.dAddr(self.sl.ple_emb_vram), self.dAddr(self.sl.ple_key), 0, HC_DIM, DIM, 64, S, 0);
                 try self.recordQmm8(g, self.ple.value_proj, self.dAddr(self.sl.ple_emb_vram), self.dAddr(self.sl.ple_val), 0, DIM, DIM, 64, S, 0);
@@ -2453,7 +2759,7 @@ pub const Qwen4Amd = struct {
             try self.recordHcMix(g, lw.mlp_hc, self.dAddr(self.sl.hyper), S);
 
             // D. Tiered Sparse MoE + Shared Expert (Zero Host Roundtrip!)
-            try self.recordMoeBlock(g, lw, self.dAddr(self.sl.hyper), S);
+            try self.recordMoeBlock(g, lw, layer_slot, self.dAddr(self.sl.hyper), S);
         }
 
         if (!compute_head) return;
@@ -2473,7 +2779,7 @@ pub const Qwen4Amd = struct {
                 .group_size = 64,
                 .S = 2,
             };
-            try g.addDispatch(self.kernels.qmm_affine6, .{ (VOCAB + 3) / 4, 2, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&lm2));
+            try g.addDispatch(self.kernels.qmm_affine6_s2, .{ (VOCAB + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&lm2));
 
             // Concurrently with LM Head, snapshot trunk hyper[0..2] -> mtp_hidden_in[0..2]
             const cp_h = kabi.Qwen4MtpPrepArgs{
@@ -2677,6 +2983,7 @@ pub const Qwen4Amd = struct {
         }
 
         asm volatile ("lfence" ::: .{ .memory = true });
+        self.updateDecodeHotPool(1, false);
         const io_base = self.io_buf.host_ptr.?;
         const out_tok_ptr: *const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.out_tok))));
         const out_val_ptr: *const f32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.out_val))));
@@ -2728,6 +3035,7 @@ pub const Qwen4Amd = struct {
         self.mtp_redraft_ready = false;
         errdefer self.poisoned = true;
         const io_base = self.io_buf.host_ptr orelse return error.HostMappingMissing;
+        self.zeroPrefillHist();
 
         var off: usize = 0;
         var res: StepResult = .{ .next_tok = 0, .max_logit = 0.0, .dispatches = 0 };
@@ -2780,7 +3088,8 @@ pub const Qwen4Amd = struct {
             } else {
                 try self.releaseScratchGraph();
                 var g = replay.AmdReplayGraph.init(self.allocator);
-                errdefer g.deinit(self.dev);
+                var g_owned = true;
+                errdefer if (g_owned) g.deinit(self.dev);
                 try self.recordForward(&g, S, bk, bank, is_last, false);
                 if (observe_mtp) {
                     try self.recordPrefillMtpObserve(&g, S, is_first, bk, self.ioAddr(self.io_layout.step_ctrl) + 64);
@@ -2788,6 +3097,7 @@ pub const Qwen4Amd = struct {
                 try g.compile(self.dev);
                 dispatches = @intCast(g.templates.len);
                 self.scratch_graph = g;
+                g_owned = false;
                 try self.scratch_graph.?.submitAndWait(&self.dev.queue, 0, STEP_TIMEOUT_NS);
                 try self.releaseScratchGraph();
             }
@@ -2812,6 +3122,7 @@ pub const Qwen4Amd = struct {
             off += take;
         }
         if (observe_mtp) self.mtp_ready = true;
+        if (tokens.len >= 16) self.applyPrefillHistPromotions(2400);
         return res;
     }
 
@@ -2829,30 +3140,35 @@ pub const Qwen4Amd = struct {
         self.mtp_redraft_ready = false;
         errdefer self.poisoned = true;
         const io_base = self.io_buf.host_ptr orelse return error.HostMappingMissing;
+        self.zeroPrefillHist();
         const tok_dst: [*]u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.tok_ids))));
+        const ctrl_dst: [*]u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.step_ctrl))));
         tok_dst[0] = anchor;
+        ctrl_dst[48] = self.mtp_pos;
         asm volatile ("sfence" ::: .{ .memory = true });
 
-        try self.releaseScratchGraph();
-        var g = replay.AmdReplayGraph.init(self.allocator);
-        errdefer g.deinit(self.dev);
-        try self.recordMtpStep(
-            &g,
-            mtp,
-            self.ioAddr(self.io_layout.tok_ids),
-            self.dAddr(self.sl.mtp_prev_tail),
-            1,
-            self.mtp_pos,
-            splitBucket(self.mtp_pos),
-            self.ioAddr(self.io_layout.mtp_draft_toks),
-            true,
-            0,
-            0,
-        );
-        try g.compile(self.dev);
-        self.scratch_graph = g;
-        try self.scratch_graph.?.submitAndWait(&self.dev.queue, 0, STEP_TIMEOUT_NS);
-        try self.releaseScratchGraph();
+        const bk = splitBucket(self.mtp_pos);
+        const pos_addr = self.ioAddr(self.io_layout.step_ctrl) + 192;
+        if (self.mtp_draft_init_graphs[bk] == null) {
+            var g = replay.AmdReplayGraph.init(self.allocator);
+            errdefer g.deinit(self.dev);
+            try self.recordMtpStep(
+                &g,
+                mtp,
+                self.ioAddr(self.io_layout.tok_ids),
+                self.dAddr(self.sl.mtp_prev_tail),
+                1,
+                0,
+                bk,
+                self.ioAddr(self.io_layout.mtp_draft_toks),
+                true,
+                pos_addr,
+                pos_addr,
+            );
+            try g.compile(self.dev);
+            self.mtp_draft_init_graphs[bk] = g;
+        }
+        try self.mtp_draft_init_graphs[bk].?.submitAndWait(&self.dev.queue, 0, STEP_TIMEOUT_NS);
 
         asm volatile ("lfence" ::: .{ .memory = true });
         const draft_ptr: *const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.mtp_draft_toks))));
@@ -2891,6 +3207,7 @@ pub const Qwen4Amd = struct {
         try g.submitAndWait(&self.dev.queue, 0, STEP_TIMEOUT_NS);
 
         asm volatile ("lfence" ::: .{ .memory = true });
+        self.updateDecodeHotPool(2, self.mtp != null);
         const io_base = self.io_buf.host_ptr orelse return error.HostMappingMissing;
         const out_tok: [*]const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.out_tok))));
         const out_val: [*]const f32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.out_val))));
@@ -3052,29 +3369,33 @@ pub const Qwen4Amd = struct {
         errdefer self.poisoned = true;
         const io_base = self.io_buf.host_ptr orelse return error.HostMappingMissing;
         const tok_dst: [*]u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.tok_ids))));
+        const ctrl_dst: [*]u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.step_ctrl))));
         tok_dst[0] = sampled_tok1;
+        ctrl_dst[48] = mtp_pos_target;
         asm volatile ("sfence" ::: .{ .memory = true });
 
-        try self.releaseScratchGraph();
-        var g = replay.AmdReplayGraph.init(self.allocator);
-        errdefer g.deinit(self.dev);
-        try self.recordMtpStep(
-            &g,
-            mtp,
-            self.ioAddr(self.io_layout.tok_ids),
-            self.dAddr(self.sl.mtp_hidden_in) + @as(u64, HC_DIM) * 2,
-            1,
-            mtp_pos_target,
-            splitBucket(mtp_pos_target),
-            self.ioAddr(self.io_layout.mtp_draft_toks),
-            true,
-            0,
-            0,
-        );
-        try g.compile(self.dev);
-        self.scratch_graph = g;
-        try self.scratch_graph.?.submitAndWait(&self.dev.queue, 0, STEP_TIMEOUT_NS);
-        try self.releaseScratchGraph();
+        const bk = splitBucket(mtp_pos_target);
+        const pos_addr = self.ioAddr(self.io_layout.step_ctrl) + 192;
+        if (self.mtp_redraft_graphs[bk] == null) {
+            var g = replay.AmdReplayGraph.init(self.allocator);
+            errdefer g.deinit(self.dev);
+            try self.recordMtpStep(
+                &g,
+                mtp,
+                self.ioAddr(self.io_layout.tok_ids),
+                self.dAddr(self.sl.mtp_hidden_in) + @as(u64, HC_DIM) * 2,
+                1,
+                0,
+                bk,
+                self.ioAddr(self.io_layout.mtp_draft_toks),
+                true,
+                pos_addr,
+                pos_addr,
+            );
+            try g.compile(self.dev);
+            self.mtp_redraft_graphs[bk] = g;
+        }
+        try self.mtp_redraft_graphs[bk].?.submitAndWait(&self.dev.queue, 0, STEP_TIMEOUT_NS);
 
         asm volatile ("lfence" ::: .{ .memory = true });
         const draft_ptr: *const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.mtp_draft_toks))));
@@ -3082,11 +3403,182 @@ pub const Qwen4Amd = struct {
         return draft_ptr.*;
     }
 
-    /// Read the last layer's top-8 routed expert indices from scratch (host-visible ReBAR/GTT).
-    pub fn readLastTop8(self: *const Qwen4Amd, out: *[TOP_K]u32) !void {
-        const hp = self.scratch_buf.host_ptr orelse return error.HostMappingMissing;
+    fn hotPoolTableHost(self: *Qwen4Amd, layer_slot: usize) ?[*]kabi.AmdExpertTierEntry {
+        if (layer_slot < self.layers.len) return self.layers[layer_slot].expert_table_host;
+        if (layer_slot == self.layers.len) {
+            if (self.mtp) |mtp| return mtp.layer.expert_table_host;
+        }
+        return null;
+    }
+
+    fn zeroPrefillHist(self: *Qwen4Amd) void {
+        if (!self.store.hot_pool.enabled) return;
+        const io_base = self.io_buf.host_ptr orelse return;
+        const hist_bytes: usize = MAX_TIER_LAYERS * NUM_EXPERTS * 4;
+        @memset(io_base[@intCast(self.io_layout.layer_exp_hist)..][0..hist_bytes], 0);
+        asm volatile ("sfence" ::: .{ .memory = true });
+    }
+
+    /// Promote cold expert `eid` into `layer_slot`'s lowest-score resident ReBAR VRAM hot slot.
+    /// Caller MUST ensure GPU queue is idle and issue `sfence` after a batch of promotions!
+    fn promoteInLayerIdle(self: *Qwen4Amd, layer_slot: usize, eid: u32, min_margin: u32) bool {
+        var hp = &self.store.hot_pool;
+        if (!hp.enabled or layer_slot >= hp.num_layers or eid >= NUM_EXPERTS) return false;
+        if (hp.expert_slot[layer_slot][eid] >= 0) return false;
+        const cnt = hp.layer_slot_count[layer_slot];
+        if (cnt == 0) return false;
+        const tbl = self.hotPoolTableHost(layer_slot) orelse return false;
+        const src_gtt = hp.gtt_host[layer_slot][eid] orelse return false;
+
+        const start = hp.layer_slot_start[layer_slot];
+        const cand_score = hp.scores[layer_slot][eid];
+        var best_slot: u32 = start;
+        var best_score: u32 = std.math.maxInt(u32);
+        var best_step: u32 = std.math.maxInt(u32);
+        var victim_eid: u16 = 0xFFFF;
+        for (start .. start + cnt) |s_idx_u| {
+            const s_idx: u32 = @intCast(s_idx_u);
+            const oe = hp.slots[s_idx].owner_expert;
+            if (oe >= NUM_EXPERTS) {
+                best_slot = s_idx;
+                best_score = 0;
+                victim_eid = 0xFFFF;
+                break;
+            }
+            const sc = hp.scores[layer_slot][oe];
+            const ls = hp.last_step[layer_slot][oe];
+            if (sc < best_score or (sc == best_score and ls < best_step)) {
+                best_score = sc;
+                best_step = ls;
+                best_slot = s_idx;
+                victim_eid = oe;
+            }
+        }
+        if (victim_eid < NUM_EXPERTS and cand_score < best_score +| min_margin) return false;
+
+        // 1. Evict victim back to its immutable GTT backing (O(1) pointer flip, zero copy!)
+        if (victim_eid < NUM_EXPERTS) {
+            const gtt_va = hp.gtt_va[layer_slot][victim_eid];
+            if (gtt_va == 0) return false;
+            tbl[victim_eid] = makeExpertTierEntry(gtt_va, false);
+            hp.expert_slot[layer_slot][victim_eid] = -1;
+        }
+        // 2. Copy promoted expert into fixed ReBAR VRAM slot & publish VRAM entry
+        const dst_sl = &hp.slots[best_slot];
+        const dst_ptr = dst_sl.host_ptr orelse return false;
+        @memcpy(dst_ptr[0..EXP_TOTAL_BYTES], src_gtt[0..EXP_TOTAL_BYTES]);
+        dst_sl.owner_expert = @intCast(eid);
+        hp.expert_slot[layer_slot][eid] = @intCast(best_slot);
+        tbl[eid] = makeExpertTierEntry(dst_sl.gpu_va, true);
+        hp.promotions += 1;
+        return true;
+    }
+
+    fn applyPrefillHistPromotions(self: *Qwen4Amd, max_promos: u32) void {
+        var hp = &self.store.hot_pool;
+        if (!hp.enabled) return;
+        const io_base = self.io_buf.host_ptr orelse return;
         asm volatile ("lfence" ::: .{ .memory = true });
-        const src: [*]const u32 = @ptrCast(@alignCast(hp + @as(usize, @intCast(self.sl.top8_idx))));
+        const hist: [*]const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.layer_exp_hist))));
+
+        hp.step_clock +%= 1;
+        const n_layers = @min(self.layers.len, hp.num_layers);
+        for (0..n_layers) |l| {
+            const row = hist + l * NUM_EXPERTS;
+            for (0..NUM_EXPERTS) |e| {
+                const c = row[e];
+                if (c > 0) {
+                    hp.scores[l][e] = @min(hp.scores[l][e] +| (c *| 4), 1_000_000);
+                    hp.last_step[l][e] = hp.step_clock;
+                }
+            }
+        }
+
+        // Round-robin top-scoring cold promotions across all layers so every layer warms evenly!
+        // Only promote experts seen >= 2 times in prefill (`score >= 8`) to avoid copying 1-hit noise.
+        var total_promos: u32 = 0;
+        const per_layer_cap: u32 = @max(1, max_promos / @as(u32, @intCast(@max(1, n_layers))));
+        for (0..n_layers) |l| {
+            var lp: u32 = 0;
+            while (lp < per_layer_cap and total_promos < max_promos) : (lp += 1) {
+                var best_e: ?u32 = null;
+                var best_sc: u32 = 7; // require score >= 8 (seen >= 2 times in prefill)
+                for (0..NUM_EXPERTS) |e| {
+                    if (hp.expert_slot[l][e] >= 0) continue;
+                    const sc = hp.scores[l][e];
+                    if (sc > best_sc) {
+                        best_sc = sc;
+                        best_e = @intCast(e);
+                    }
+                }
+                const cand = best_e orelse break;
+                if (!self.promoteInLayerIdle(l, cand, 4)) break;
+                total_promos += 1;
+            }
+        }
+        hp.prefill_promotions += total_promos;
+        if (total_promos > 0) asm volatile ("sfence" ::: .{ .memory = true });
+    }
+
+    fn updateDecodeHotPool(self: *Qwen4Amd, S: u32, include_mtp: bool) void {
+        var hp = &self.store.hot_pool;
+        if (!hp.enabled) return;
+        const io_base = self.io_buf.host_ptr orelse return;
+        const top8_base: [*]const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.layer_top8_idx))));
+
+        hp.step_clock +%= 1;
+        // Exponential decay every 64 steps so residency adapts cleanly across topic shifts!
+        if ((hp.step_clock & 63) == 0) {
+            for (0..hp.num_layers) |l| {
+                for (0..NUM_EXPERTS) |e| hp.scores[l][e] >>= 1;
+            }
+        }
+
+        const n_layers = @min(self.layers.len + (if (include_mtp and self.mtp != null) @as(usize, 1) else 0), hp.num_layers);
+        const MAX_PROMOS_PER_STEP: u32 = 2;
+        var promos: u32 = 0;
+        var ts0: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts0);
+        const t0_ns: u64 = @as(u64, @intCast(ts0.sec)) * 1_000_000_000 + @as(u64, @intCast(ts0.nsec));
+
+        for (0..n_layers) |l| {
+            const is_mtp_layer = (l == self.layers.len);
+            const n_ids: usize = if (is_mtp_layer) TOP_K else @as(usize, S) * TOP_K;
+            const row = top8_base + l * (2 * TOP_K);
+            for (0..n_ids) |k| {
+                const e = row[k];
+                if (e >= NUM_EXPERTS) continue;
+                const resident = hp.expert_slot[l][e] >= 0;
+                if (resident) {
+                    hp.vram_hits += 1;
+                } else {
+                    hp.gtt_hits += 1;
+                }
+                hp.scores[l][e] = @min(hp.scores[l][e] +| 2, 1_000_000);
+                hp.last_step[l][e] = hp.step_clock;
+                // Hysteresis: require at least 2 observations (score >= 4) and margin >= 4 over victim!
+                if (!resident and promos < MAX_PROMOS_PER_STEP and hp.scores[l][e] >= 4) {
+                    if (self.promoteInLayerIdle(l, e, 4)) {
+                        promos += 1;
+                    }
+                }
+            }
+        }
+        if (promos > 0) {
+            asm volatile ("sfence" ::: .{ .memory = true });
+            var ts1: linux.timespec = undefined;
+            _ = linux.clock_gettime(.MONOTONIC, &ts1);
+            const t1_ns: u64 = @as(u64, @intCast(ts1.sec)) * 1_000_000_000 + @as(u64, @intCast(ts1.nsec));
+            hp.decode_promo_ns += t1_ns -| t0_ns;
+        }
+    }
+
+    /// Read the last layer's top-8 routed expert indices (from coherent io_buf for S<=2 decode).
+    pub fn readLastTop8(self: *const Qwen4Amd, out: *[TOP_K]u32) !void {
+        const io_base = self.io_buf.host_ptr orelse return error.HostMappingMissing;
+        asm volatile ("lfence" ::: .{ .memory = true });
+        const last_slot: usize = if (self.layers.len > 0) self.layers.len - 1 else 0;
+        const src: [*]const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.layer_top8_idx)) + last_slot * 2 * TOP_K * 4));
         for (0..TOP_K) |k| out[k] = src[k];
     }
 
@@ -3244,6 +3736,7 @@ pub const Qwen4Amd = struct {
         if (slot == 1 and !self.mtp_verify_pending and !self.mtp_redraft_ready) return error.InvalidLogitSlot;
         if (self.isDeviceFaulted() or !self.dev.queue.isIdle()) return error.DeviceFaulted;
         asm volatile ("lfence" ::: .{ .memory = true });
+        self.updateDecodeHotPool(2, self.mtp != null);
         const io_base = self.io_buf.host_ptr orelse return error.HostMappingMissing;
         const sc_base = self.scratch_buf.host_ptr orelse return error.HostMappingMissing;
 

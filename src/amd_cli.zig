@@ -2125,11 +2125,13 @@ pub fn cmdAmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         model.deinit();
     };
     const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
-    std.debug.print("  loaded 40 layers (MTP={}) in {d:.2}s | VRAM={d} MiB ({d} experts) | GTT={d} MiB ({d} experts)\n", .{
+    const lm_vram = if (model.store.map.get("language_model.lm_head.weight")) |t| t.is_vram else false;
+    std.debug.print("  loaded 40 layers (MTP={}) in {d:.2}s | VRAM={d} MiB ({d} experts, lm_head_vram={}) | GTT={d} MiB ({d} experts)\n", .{
         use_mtp and model.mtp != null,
         load_s,
         model.store.vram_bytes / (1024 * 1024),
         model.store.vram_experts,
+        lm_vram,
         model.store.gtt_bytes / (1024 * 1024),
         model.store.gtt_experts,
     });
@@ -2147,9 +2149,17 @@ pub fn cmdAmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
     var dec_cnt: usize = 0;
     var mtp_accepts: usize = 0;
     var mtp_rounds: usize = 0;
+    var init_draft_ns: u64 = 0;
+    var verify_first_ns: u64 = 0;
+    var verify_warm_ns: u64 = 0;
+    var verify_warm_cnt: usize = 0;
+    var rollback_ns: u64 = 0;
+    var rollback_cnt: usize = 0;
     if (use_mtp and model.mtp != null) {
         if (cur_tok != qwen4_amd.EOS_TOKEN_ID and cur_tok != tokenizer.TOK_IM_END and max_tokens > 1) {
+            const td0 = nowNs();
             var cur_draft = try model.mtpDraftInitial(cur_tok);
+            init_draft_ns = nowNs() - td0;
             while (gen_toks.items.len < max_tokens) {
                 if (cur_tok == qwen4_amd.EOS_TOKEN_ID or cur_tok == tokenizer.TOK_IM_END) break;
                 if (model.pos + 2 > model.max_ctx or model.mtp_pos + 2 > model.max_ctx) {
@@ -2161,7 +2171,15 @@ pub fn cmdAmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
                     break;
                 }
                 const pos0 = model.pos;
+                const tv0 = nowNs();
                 const vr = try model.stepVerifyAndDraft(cur_tok, cur_draft);
+                const tv_dt = nowNs() - tv0;
+                if (mtp_rounds == 0) {
+                    verify_first_ns = tv_dt;
+                } else {
+                    verify_warm_ns += tv_dt;
+                    verify_warm_cnt += 1;
+                }
                 mtp_rounds += 1;
                 if (vr.tok0 == cur_draft) {
                     model.commitFastAccept(pos0);
@@ -2180,7 +2198,10 @@ pub fn cmdAmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
                     try gen_toks.append(allocator, bonus);
                     dec_cnt += 1;
                     const want_more = gen_toks.items.len < max_tokens and bonus != qwen4_amd.EOS_TOKEN_ID and bonus != tokenizer.TOK_IM_END;
+                    const tr0 = nowNs();
                     cur_draft = try model.mtpRollbackAndDraft(pos0, bonus, want_more);
+                    rollback_ns += nowNs() - tr0;
+                    rollback_cnt += 1;
                     cur_tok = bonus;
                 }
             }
@@ -2215,6 +2236,31 @@ pub fn cmdAmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         mtp_accepts,
         mtp_rounds,
     });
+    if (model.store.hot_pool.enabled) {
+        const tot_h = model.store.hot_pool.vram_hits + model.store.hot_pool.gtt_hits;
+        const pct = if (tot_h > 0) @as(f64, @floatFromInt(model.store.hot_pool.vram_hits)) * 100.0 / @as(f64, @floatFromInt(tot_h)) else 0.0;
+        std.debug.print("  hot_pool: slots={d} ({d}/layer) | decode vram_hits={d}/{d} ({d:.1}%) | promos={d} (prefill={d}, decode={d} in {d:.1}ms)\n", .{
+            model.store.hot_pool.slots.len,
+            model.store.hot_pool.layer_slot_count[0],
+            model.store.hot_pool.vram_hits,
+            tot_h,
+            pct,
+            model.store.hot_pool.promotions,
+            model.store.hot_pool.prefill_promotions,
+            model.store.hot_pool.promotions -| model.store.hot_pool.prefill_promotions,
+            @as(f64, @floatFromInt(model.store.hot_pool.decode_promo_ns)) / 1e6,
+        });
+    }
+    if (use_mtp and mtp_rounds > 0) {
+        std.debug.print("  mtp breakdown: init_draft={d:.1}ms | verify_first={d:.1}ms | verify_warm={d:.1}ms/rd ({d} rds) | rollback={d:.1}ms/rb ({d} rbs)\n", .{
+            @as(f64, @floatFromInt(init_draft_ns)) / 1e6,
+            @as(f64, @floatFromInt(verify_first_ns)) / 1e6,
+            if (verify_warm_cnt > 0) @as(f64, @floatFromInt(verify_warm_ns)) / (@as(f64, @floatFromInt(verify_warm_cnt)) * 1e6) else 0.0,
+            verify_warm_cnt,
+            if (rollback_cnt > 0) @as(f64, @floatFromInt(rollback_ns)) / (@as(f64, @floatFromInt(rollback_cnt)) * 1e6) else 0.0,
+            rollback_cnt,
+        });
+    }
 
     try model.deinitChecked();
     model_cleaned = true;
