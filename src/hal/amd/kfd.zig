@@ -758,8 +758,17 @@ pub const KfdDevice = struct {
             pkts[i].header = abi.HSA_PACKET_TYPE_INVALID;
         }
 
-        // 2. Full 256-byte `amd_queue_t` descriptor + 64-bit CWSR error payload word at +512 (host-coherent uncached GTT)
-        q.rw_mem = try self.allocHostCoherent(4096);
+        // 2. Full 256-byte `amd_queue_t` descriptor + 64-bit CWSR error payload word at +512 (host-coherent uncached GTT, EXECUTABLE for GFX12 CPF)
+        q.rw_mem = try self.allocMem(
+            4096,
+            abi.KFD_IOC_ALLOC_MEM_FLAGS_GTT |
+                abi.KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
+                abi.KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
+                abi.KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC |
+                abi.KFD_IOC_ALLOC_MEM_FLAGS_COHERENT |
+                abi.KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
+            true,
+        );
         @memset(q.rw_mem.slice().?, 0);
         const aq: *abi.AmdQueue = @ptrCast(@alignCast(q.rw_mem.host_ptr.?));
         const cu_count = self.node.cuCount();
@@ -803,7 +812,9 @@ pub const KfdDevice = struct {
                 abi.KFD_IOC_ALLOC_MEM_FLAGS_GTT |
                     abi.KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC |
                     abi.KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
-                    abi.KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE,
+                    abi.KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
+                    abi.KFD_IOC_ALLOC_MEM_FLAGS_COHERENT |
+                    abi.KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
                 true,
             );
             @memset(q.cwsr_mem.slice().?, 0);
@@ -822,8 +833,17 @@ pub const KfdDevice = struct {
             };
         }
 
-        // 5. User completion signals (64 signals x 64 B = 4 KiB) + kernarg pool (256 KiB)
-        q.sig_mem = try self.allocHostCoherent(4096);
+        // 5. User completion signals (64 signals x 64 B = 4 KiB, EXECUTABLE for GFX12 CPF) + kernarg pool (256 KiB)
+        q.sig_mem = try self.allocMem(
+            4096,
+            abi.KFD_IOC_ALLOC_MEM_FLAGS_GTT |
+                abi.KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
+                abi.KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
+                abi.KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC |
+                abi.KFD_IOC_ALLOC_MEM_FLAGS_COHERENT |
+                abi.KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
+            true,
+        );
         @memset(q.sig_mem.slice().?, 0);
         q.kernarg_mem = try self.allocHostCoherent(256 * 1024);
         @memset(q.kernarg_mem.slice().?, 0);
