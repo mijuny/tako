@@ -1726,8 +1726,18 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     // If sys_end > cached_tokens and sys_end < prompt_ids.len, prefill up to sys_end first and checkpoint slot 0!
     if (st.cfg.enable_prefix_cache and sys_end > cached_tokens and sys_end < prompt_ids.len and sys_end >= 16) {
         const sys_chunk = prompt_ids[cached_tokens..sys_end];
-        if (observe_mtp) {
-            _ = st.engine.prefillForMtp(sys_chunk) catch {
+        var sys_off: usize = 0;
+        const sys_step: usize = if (st.engine == .amd) 64 else sys_chunk.len;
+        while (sys_off < sys_chunk.len) {
+            if (g_stop_requested.load(.acquire)) {
+                sendJsonError(fd, allocator, "503 Service Unavailable", "Server shutting down", cors);
+                return;
+            }
+            if (clientSocketClosed(fd)) return;
+            const take = @min(sys_chunk.len - sys_off, sys_step);
+            const sub = sys_chunk[sys_off .. sys_off + take];
+            const res = if (observe_mtp) st.engine.prefillForMtp(sub) else st.engine.prefillPlain(sub);
+            _ = res catch {
                 if (st.engine.isDeviceFaulted()) {
                     st.unhealthy = true;
                     sendJsonError(fd, allocator, "503 Service Unavailable", "GPU fault during prefill", cors);
@@ -1737,17 +1747,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                 }
                 return;
             };
-        } else {
-            _ = st.engine.prefillPlain(sys_chunk) catch {
-                if (st.engine.isDeviceFaulted()) {
-                    st.unhealthy = true;
-                    sendJsonError(fd, allocator, "503 Service Unavailable", "GPU fault during prefill", cors);
-                    if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
-                } else {
-                    sendJsonError(fd, allocator, "500 Internal Server Error", "Prefill failed", cors);
-                }
-                return;
-            };
+            sys_off += take;
         }
         if (st.engine.capturePrefixSnapshot(st.allocator, prompt_ids[0..sys_end], observe_mtp)) |snap| {
             st.prefix_cache.saveSlot(0, snap, 0);
