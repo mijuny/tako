@@ -1,0 +1,271 @@
+/**
+ * tako Provider Extension for Pi (1.10+)
+ *
+ * Connects Pi directly to one or more bare-metal `tako serve` instances while
+ * reusing Pi's native `openai-completions` streaming, tools, compaction, and
+ * `codemode` pipeline.
+ *
+ * Configuration via environment variables (all optional):
+ *   TAKO_BASE_URL   Single server URL (default: http://127.0.0.1:8098)
+ *   TAKO_API_KEY    Bearer token / API key (default: "tako")
+ *   TAKO_ENDPOINTS  Comma-separated list of endpoints:
+ *                   "local=http://127.0.0.1:8098,gpu=http://127.0.0.1:8099"
+ *                   (optional per-endpoint key via TAKO_API_KEY_<NAME_UPPER>)
+ *
+ * Features:
+ *   - Auto-discovers real `max_ctx`, device, backend, MTP, and hybrid_moe mode from `/health`
+ *   - Injects `X-Tako-Session` on every request so `tako serve` pins the active session's KV+GDN prefix slot
+ *   - Displays live decode tok/s and prompt cache hit % in Pi's footer status bar
+ *   - Adds `/tako` command to inspect live server status and refresh discovered models
+ */
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+interface TakoHealth {
+  status?: string;
+  backend?: string;
+  device?: string;
+  isa?: string;
+  model?: string;
+  kv_cache?: string;
+  mtp?: boolean;
+  hybrid_moe?: boolean;
+  layer_slice?: boolean;
+  max_ctx?: number;
+  last_tok_s?: number;
+  last_prompt_tokens?: number;
+  last_cached_tokens?: number;
+}
+
+interface EndpointSpec {
+  tag: string;
+  baseRoot: string; // e.g. http://127.0.0.1:8098
+  apiKey: string;
+}
+
+const DEFAULT_CONTEXT_WINDOW = 32768;
+const DEFAULT_MAX_TOKENS = 16384;
+const PROBE_TIMEOUT_MS = 1500;
+
+const QWEN4_COMPAT = {
+  supportsStore: false,
+  supportsDeveloperRole: false,
+  supportsReasoningEffort: true,
+  supportsUsageInStreaming: true,
+  supportsMidConvoSystemMessages: true,
+  requiresThinkingAsText: false,
+  maxTokensField: "max_tokens" as const,
+  thinkingFormat: "openai" as const,
+};
+
+const QWEN4_THINKING_MAP = {
+  off: "none",
+  minimal: null,
+  low: "low",
+  medium: null,
+  high: "high",
+  xhigh: "xhigh",
+} as const;
+
+function stripTrailingSlash(url: string): string {
+  return url.replace(/\/+$/, "").replace(/\/v1$/, "");
+}
+
+function parseEndpoints(): EndpointSpec[] {
+  const defaultKey = process.env.TAKO_API_KEY || "tako";
+  const rawList = process.env.TAKO_ENDPOINTS?.trim();
+  if (rawList) {
+    const out: EndpointSpec[] = [];
+    for (const part of rawList.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq > 0 && !trimmed.slice(0, eq).includes("://")) {
+        const tag = trimmed.slice(0, eq).trim();
+        const url = stripTrailingSlash(trimmed.slice(eq + 1).trim());
+        const envKeyName = `TAKO_API_KEY_${tag.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+        const apiKey = process.env[envKeyName] || defaultKey;
+        if (url) out.push({ tag, baseRoot: url, apiKey });
+      } else {
+        const url = stripTrailingSlash(trimmed);
+        out.push({ tag: `ep${out.length + 1}`, baseRoot: url, apiKey: defaultKey });
+      }
+    }
+    if (out.length > 0) return out;
+  }
+
+  const baseRoot = stripTrailingSlash(process.env.TAKO_BASE_URL || "http://127.0.0.1:8098");
+  return [{ tag: "local", baseRoot, apiKey: defaultKey }];
+}
+
+async function fetchTakoHealth(ep: EndpointSpec, signal?: AbortSignal): Promise<TakoHealth | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const headers: Record<string, string> = {};
+    if (ep.apiKey) headers["Authorization"] = `Bearer ${ep.apiKey}`;
+    const res = await fetch(`${ep.baseRoot}/health`, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as TakoHealth;
+    return data && typeof data === "object" ? data : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+function buildModeLabel(h: TakoHealth | null, tag: string, multi: boolean): string {
+  const parts: string[] = [];
+  if (multi) parts.push(tag);
+  if (h?.backend) parts.push(h.backend);
+  if (h?.hybrid_moe) parts.push("hybrid");
+  else if (h?.mtp) parts.push("MTP");
+  if (h?.kv_cache) parts.push(h.kv_cache);
+  return parts.length > 0 ? parts.join(" ") : "tako";
+}
+
+function buildModelEntry(ep: EndpointSpec, h: TakoHealth | null, multi: boolean) {
+  const baseId = h?.model?.trim() || "qwen4-35b-a3b";
+  const id = multi ? `${ep.tag}/${baseId}` : baseId;
+  const ctxWin = typeof h?.max_ctx === "number" && h.max_ctx >= 1024 ? h.max_ctx : DEFAULT_CONTEXT_WINDOW;
+  const maxTokens = Math.min(DEFAULT_MAX_TOKENS, Math.max(2048, Math.floor(ctxWin / 2)));
+  const devSuffix = h?.device ? ` (${h.device})` : "";
+  const label = buildModeLabel(h, ep.tag, multi);
+
+  return {
+    type: "chat" as const,
+    id,
+    name: `Qwen4 35B-A3B [tako${devSuffix}]`,
+    label,
+    baseUrl: `${ep.baseRoot}/v1`,
+    headers: ep.apiKey ? { Authorization: `Bearer ${ep.apiKey}` } : undefined,
+    reasoning: true,
+    thinkingLevelMap: QWEN4_THINKING_MAP,
+    input: ["text" as const],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: ctxWin,
+    maxTokens,
+    compat: QWEN4_COMPAT,
+  };
+}
+
+function formatFooterStatus(h: TakoHealth): string {
+  const mode = h.hybrid_moe ? "hybrid" : h.mtp ? "MTP" : "S=1";
+  const backend = h.backend || "tako";
+  const bits: string[] = [`${backend} ${mode}`];
+  if (typeof h.last_tok_s === "number" && h.last_tok_s > 0) {
+    bits.push(`${h.last_tok_s.toFixed(1)} tok/s`);
+  }
+  if (
+    typeof h.last_prompt_tokens === "number" &&
+    h.last_prompt_tokens > 0 &&
+    typeof h.last_cached_tokens === "number"
+  ) {
+    const pct = Math.round((100 * h.last_cached_tokens) / h.last_prompt_tokens);
+    bits.push(`cache ${pct}%`);
+  }
+  return bits.join(" | ");
+}
+
+export default async function (pi: ExtensionAPI) {
+  const endpoints = parseEndpoints();
+  const multi = endpoints.length > 1;
+  const endpointByModelId = new Map<string, EndpointSpec>();
+
+  async function discoverModels(signal?: AbortSignal) {
+    const results = await Promise.all(
+      endpoints.map(async (ep) => ({ ep, health: await fetchTakoHealth(ep, signal) })),
+    );
+    endpointByModelId.clear();
+    const models = results.map(({ ep, health }) => {
+      const m = buildModelEntry(ep, health, multi);
+      endpointByModelId.set(m.id, ep);
+      return m;
+    });
+    return { models, results };
+  }
+
+  const initial = await discoverModels();
+  const primary = endpoints[0];
+
+  pi.registerProvider("tako", {
+    name: "tako (bare-metal)",
+    baseUrl: `${primary.baseRoot}/v1`,
+    apiKey: primary.apiKey,
+    api: "openai-completions",
+    models: initial.models,
+    refreshModels: async (context) => {
+      const { models } = await discoverModels(context?.signal);
+      return models;
+    },
+  });
+
+  // Pin active Pi session ID to tako's prefix cache slot on every request
+  pi.on("before_provider_headers", (event, ctx) => {
+    const model = ctx?.model;
+    if (!model || model.provider !== "tako") return;
+    const sid = ctx?.sessionManager?.getSessionId?.();
+    if (typeof sid === "string" && sid.length > 0) {
+      event.headers["X-Tako-Session"] = sid;
+    }
+  });
+
+  async function refreshFooter(ctx: any) {
+    const model = ctx?.model;
+    if (!model || model.provider !== "tako") {
+      ctx?.ui?.setStatus?.("tako", undefined);
+      return;
+    }
+    const ep = endpointByModelId.get(model.id) || primary;
+    const health = await fetchTakoHealth(ep);
+    if (health && health.status === "ok") {
+      ctx?.ui?.setStatus?.("tako", formatFooterStatus(health));
+    } else {
+      ctx?.ui?.setStatus?.("tako", "tako offline");
+    }
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    await refreshFooter(ctx);
+  });
+
+  pi.on("turn_end", async (_event, ctx) => {
+    await refreshFooter(ctx);
+  });
+
+  pi.registerCommand("tako", {
+    description: "Inspect bare-metal tako server status and refresh discovered models",
+    handler: async (_args, ctx) => {
+      const { results } = await discoverModels();
+      const lines: string[] = [];
+      for (const { ep, health } of results) {
+        if (!health) {
+          lines.push(`${ep.tag} (${ep.baseRoot}): offline`);
+        } else {
+          const mode = health.hybrid_moe ? "hybrid" : health.mtp ? "MTP" : "S=1";
+          const tokStr =
+            typeof health.last_tok_s === "number" && health.last_tok_s > 0
+              ? ` | last=${health.last_tok_s.toFixed(1)} tok/s`
+              : "";
+          const cacheStr =
+            typeof health.last_prompt_tokens === "number" && health.last_prompt_tokens > 0
+              ? ` | cache=${health.last_cached_tokens ?? 0}/${health.last_prompt_tokens}`
+              : "";
+          lines.push(
+            `${ep.tag} (${ep.baseRoot}): ${health.status ?? "unknown"} | ${health.backend ?? "tako"} | ${health.device ?? "?"} | ${mode} | KV=${health.kv_cache ?? "?"} | max_ctx=${health.max_ctx ?? "?"}${tokStr}${cacheStr}`,
+          );
+        }
+      }
+      ctx?.ui?.notify?.(lines.join("\n"), "info");
+      await refreshFooter(ctx);
+    },
+  });
+}

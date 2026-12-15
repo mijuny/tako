@@ -1,0 +1,207 @@
+.version 8.7
+.target sm_86
+.address_size 64
+
+// Bare-metal 8-bit Affine Quantized MatVec matching src/backend/shaders/qmm_affine8.comp.
+// Grid: (ceil(M / 4), S, 1), Block: (128, 1, 1) = 4 warps/block, 1 row/warp.
+// Uses 128-bit ld.global.nc.v4.u32 loads for packed uint8 weights (16 weights/vec4)
+// and bf16 activations (8 bf16/vec4), with per-group bf16 scales & biases (group_size = 64 or 128).
+.visible .entry nano_affine8(
+    .param .u64 p_x,
+    .param .u64 p_w,
+    .param .u64 p_s,
+    .param .u64 p_b,
+    .param .u64 p_y,
+    .param .u32 p_m,
+    .param .u32 p_k,
+    .param .u32 p_group_size,
+    .param .u32 p_out_f32
+)
+{
+    .reg .pred %p<5>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<44>;
+    .reg .f32 %f<32>;
+    .reg .b64 %rd<16>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ctaid.y;      // batch
+    mov.u32 %r2, %tid.x;
+    shr.u32 %r3, %r2, 5;        // warp_id (0..3)
+    and.b32 %r4, %r2, 31;       // lane (0..31)
+    shl.b32 %r5, %r0, 2;
+    add.u32 %r5, %r5, %r3;      // row = ctaid.x * 4 + warp_id
+
+    ld.param.u32 %r6, [p_m];
+    setp.ge.u32 %p1, %r5, %r6;
+    @%p1 bra DONE;
+
+    ld.param.u64 %rd0, [p_x];
+    ld.param.u64 %rd1, [p_w];
+    ld.param.u64 %rd2, [p_s];
+    ld.param.u64 %rd3, [p_b];
+    ld.param.u64 %rd4, [p_y];
+    ld.param.u32 %r7, [p_k];
+    ld.param.u32 %r8, [p_group_size];
+    ld.param.u32 %r9, [p_out_f32];
+
+    shr.u32 %r10, %r7, 4;       // v4w_per_row = K / 16
+    shr.u32 %r11, %r7, 3;       // v4x_per_row = K / 8
+    setp.eq.u32 %p2, %r8, 128;
+    selp.u32 %r12, 3, 2, %p2;   // g_shift: 3 for gs=128, 2 for gs=64
+    shr.u32 %r13, %r10, %r12;   // groups_per_row
+
+    mul.lo.u32 %r14, %r1, %r11; // x_base (in vec4)
+    mul.lo.u32 %r15, %r5, %r10; // w_base (in vec4)
+    mul.lo.u32 %r16, %r5, %r13; // g_base (in groups)
+
+    mov.f32 %f0, 0f00000000;    // acc
+    mov.u32 %r17, %r4;          // vi = lane
+
+LOOP:
+    setp.ge.u32 %p3, %r17, %r10;
+    @%p3 bra LOOP_END;
+
+    // Load 16 uint8 weights as uvec4 (w0, w1, w2, w3)
+    add.u32 %r18, %r15, %r17;
+    mul.wide.u32 %rd5, %r18, 16;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.nc.v4.u32 {%r20, %r21, %r22, %r23}, [%rd6];
+
+    // Load group scale and bias (bf16 -> f32)
+    shr.u32 %r19, %r17, %r12;   // g = vi >> g_shift
+    add.u32 %r19, %r16, %r19;
+    mul.wide.u32 %rd7, %r19, 2;
+    add.u64 %rd8, %rd2, %rd7;
+    add.u64 %rd9, %rd3, %rd7;
+    ld.global.nc.u16 %r24, [%rd8];
+    ld.global.nc.u16 %r25, [%rd9];
+    shl.b32 %r24, %r24, 16;
+    shl.b32 %r25, %r25, 16;
+    mov.b32 %f28, %r24;         // sc
+    mov.b32 %f29, %r25;         // bi
+
+    // Load first 8 bf16 activations -> x_v4[x_base + 2*vi]
+    shl.b32 %r26, %r17, 1;
+    add.u32 %r26, %r14, %r26;
+    mul.wide.u32 %rd10, %r26, 16;
+    add.u64 %rd11, %rd0, %rd10;
+    ld.global.nc.v4.u32 {%r28, %r29, %r30, %r31}, [%rd11];
+
+    // First 8 elements (ww.x, ww.y)
+    shl.b32 %r32, %r28, 16;           mov.b32 %f1, %r32;
+    and.b32 %r33, %r28, 0xffff0000;   mov.b32 %f2, %r33;
+    shl.b32 %r34, %r29, 16;           mov.b32 %f3, %r34;
+    and.b32 %r35, %r29, 0xffff0000;   mov.b32 %f4, %r35;
+    shl.b32 %r36, %r30, 16;           mov.b32 %f5, %r36;
+    and.b32 %r37, %r30, 0xffff0000;   mov.b32 %f6, %r37;
+    shl.b32 %r38, %r31, 16;           mov.b32 %f7, %r38;
+    and.b32 %r39, %r31, 0xffff0000;   mov.b32 %f8, %r39;
+
+    bfe.u32 %r40, %r20, 0, 8;   cvt.rn.f32.u32 %f10, %r40;
+    bfe.u32 %r40, %r20, 8, 8;   cvt.rn.f32.u32 %f11, %r40;
+    bfe.u32 %r40, %r20, 16, 8;  cvt.rn.f32.u32 %f12, %r40;
+    bfe.u32 %r40, %r20, 24, 8;  cvt.rn.f32.u32 %f13, %r40;
+    bfe.u32 %r40, %r21, 0, 8;   cvt.rn.f32.u32 %f14, %r40;
+    bfe.u32 %r40, %r21, 8, 8;   cvt.rn.f32.u32 %f15, %r40;
+    bfe.u32 %r40, %r21, 16, 8;  cvt.rn.f32.u32 %f16, %r40;
+    bfe.u32 %r40, %r21, 24, 8;  cvt.rn.f32.u32 %f17, %r40;
+
+    mul.f32 %f20, %f1, %f10;
+    fma.rn.f32 %f20, %f2, %f11, %f20;
+    fma.rn.f32 %f20, %f3, %f12, %f20;
+    fma.rn.f32 %f20, %f4, %f13, %f20;
+    mul.f32 %f21, %f5, %f14;
+    fma.rn.f32 %f21, %f6, %f15, %f21;
+    fma.rn.f32 %f21, %f7, %f16, %f21;
+    fma.rn.f32 %f21, %f8, %f17, %f21;
+    add.f32 %f20, %f20, %f21;
+
+    add.f32 %f22, %f1, %f2;
+    add.f32 %f23, %f3, %f4;
+    add.f32 %f22, %f22, %f23;
+    add.f32 %f24, %f5, %f6;
+    add.f32 %f25, %f7, %f8;
+    add.f32 %f24, %f24, %f25;
+    add.f32 %f22, %f22, %f24;
+
+    fma.rn.f32 %f0, %f22, %f29, %f0;
+    fma.rn.f32 %f0, %f20, %f28, %f0;
+
+    // Second 8 elements (ww.z, ww.w) -> x_v4[x_base + 2*vi + 1]
+    ld.global.nc.v4.u32 {%r28, %r29, %r30, %r31}, [%rd11 + 16];
+
+    shl.b32 %r32, %r28, 16;           mov.b32 %f1, %r32;
+    and.b32 %r33, %r28, 0xffff0000;   mov.b32 %f2, %r33;
+    shl.b32 %r34, %r29, 16;           mov.b32 %f3, %r34;
+    and.b32 %r35, %r29, 0xffff0000;   mov.b32 %f4, %r35;
+    shl.b32 %r36, %r30, 16;           mov.b32 %f5, %r36;
+    and.b32 %r37, %r30, 0xffff0000;   mov.b32 %f6, %r37;
+    shl.b32 %r38, %r31, 16;           mov.b32 %f7, %r38;
+    and.b32 %r39, %r31, 0xffff0000;   mov.b32 %f8, %r39;
+
+    bfe.u32 %r40, %r22, 0, 8;   cvt.rn.f32.u32 %f10, %r40;
+    bfe.u32 %r40, %r22, 8, 8;   cvt.rn.f32.u32 %f11, %r40;
+    bfe.u32 %r40, %r22, 16, 8;  cvt.rn.f32.u32 %f12, %r40;
+    bfe.u32 %r40, %r22, 24, 8;  cvt.rn.f32.u32 %f13, %r40;
+    bfe.u32 %r40, %r23, 0, 8;   cvt.rn.f32.u32 %f14, %r40;
+    bfe.u32 %r40, %r23, 8, 8;   cvt.rn.f32.u32 %f15, %r40;
+    bfe.u32 %r40, %r23, 16, 8;  cvt.rn.f32.u32 %f16, %r40;
+    bfe.u32 %r40, %r23, 24, 8;  cvt.rn.f32.u32 %f17, %r40;
+
+    mul.f32 %f20, %f1, %f10;
+    fma.rn.f32 %f20, %f2, %f11, %f20;
+    fma.rn.f32 %f20, %f3, %f12, %f20;
+    fma.rn.f32 %f20, %f4, %f13, %f20;
+    mul.f32 %f21, %f5, %f14;
+    fma.rn.f32 %f21, %f6, %f15, %f21;
+    fma.rn.f32 %f21, %f7, %f16, %f21;
+    fma.rn.f32 %f21, %f8, %f17, %f21;
+    add.f32 %f20, %f20, %f21;
+
+    add.f32 %f22, %f1, %f2;
+    add.f32 %f23, %f3, %f4;
+    add.f32 %f22, %f22, %f23;
+    add.f32 %f24, %f5, %f6;
+    add.f32 %f25, %f7, %f8;
+    add.f32 %f24, %f24, %f25;
+    add.f32 %f22, %f22, %f24;
+
+    fma.rn.f32 %f0, %f22, %f29, %f0;
+    fma.rn.f32 %f0, %f20, %f28, %f0;
+
+    add.u32 %r17, %r17, 32;
+    bra LOOP;
+
+LOOP_END:
+    // Warp sum reduction across 32 lanes
+    shfl.sync.bfly.b32 %f30, %f0, 16, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f30;
+    shfl.sync.bfly.b32 %f30, %f0, 8, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f30;
+    shfl.sync.bfly.b32 %f30, %f0, 4, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f30;
+    shfl.sync.bfly.b32 %f30, %f0, 2, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f30;
+    shfl.sync.bfly.b32 %f30, %f0, 1, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f30;
+
+    setp.ne.u32 %p4, %r4, 0;
+    @%p4 bra DONE;
+
+    mad.lo.u32 %r41, %r1, %r6, %r5; // out_idx = batch * M + row
+    setp.ne.u32 %p4, %r9, 0;
+    @%p4 bra OUT_F32;
+    cvt.rn.bf16.f32 %h0, %f0;
+    mul.wide.u32 %rd12, %r41, 2;
+    add.u64 %rd13, %rd4, %rd12;
+    st.global.b16 [%rd13], %h0;
+    bra DONE;
+OUT_F32:
+    mul.wide.u32 %rd12, %r41, 4;
+    add.u64 %rd13, %rd4, %rd12;
+    st.global.f32 [%rd13], %f0;
+
+DONE:
+    ret;
+}

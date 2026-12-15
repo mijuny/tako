@@ -1,0 +1,17 @@
+.{
+    .name = .tako,
+    .version = "0.1.0",
+    .fingerprint = 0xd70887659b3b9685,
+    .minimum_zig_version = "0.16.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "docs",
+        "integrations",
+        "scripts",
+        "tests",
+        "LICENSE",
+        "README.md",
+    },
+}

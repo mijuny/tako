@@ -1,0 +1,90 @@
+.version 8.7
+.target sm_86
+.address_size 64
+
+// Multi-warp (256 threads = 8 warps) f32 sum reduction using shfl.sync + shared memory.
+// Grid: (num_blocks, 1, 1), Block: (256, 1, 1). Writes one f32 partial sum per block to out[ctaid.x].
+.visible .entry nano_reduce_f32(
+    .param .u64 p_in,
+    .param .u64 p_out,
+    .param .u32 p_n,
+    .param .u32 p_pad0
+)
+{
+    .shared .align 4 .f32 smem[8];
+    .reg .pred %p<4>;
+    .reg .b32 %r<12>;
+    .reg .f32 %f<12>;
+    .reg .b64 %rd<8>;
+
+    ld.param.u64 %rd0, [p_in];
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r0, [p_n];
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %nctaid.x;
+    mov.u32 %r3, %tid.x;
+    shl.b32 %r4, %r1, 8;        // ctaid * 256
+    add.u32 %r5, %r4, %r3;      // gid
+    shl.b32 %r6, %r2, 8;        // stride = nctaid * 256
+
+    mov.f32 %f0, 0f00000000;
+LOOP:
+    setp.ge.u32 %p1, %r5, %r0;
+    @%p1 bra LOOP_END;
+    mul.wide.u32 %rd2, %r5, 4;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.nc.f32 %f1, [%rd3];
+    add.f32 %f0, %f0, %f1;
+    add.u32 %r5, %r5, %r6;
+    bra LOOP;
+LOOP_END:
+
+    // Warp butterfly sum reduction (all 32 lanes active).
+    shfl.sync.bfly.b32 %f2, %f0, 16, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f2;
+    shfl.sync.bfly.b32 %f2, %f0, 8, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f2;
+    shfl.sync.bfly.b32 %f2, %f0, 4, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f2;
+    shfl.sync.bfly.b32 %f2, %f0, 2, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f2;
+    shfl.sync.bfly.b32 %f2, %f0, 1, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f2;
+
+    and.b32 %r7, %r3, 31;       // lane
+    shr.u32 %r8, %r3, 5;        // warp_id
+    setp.ne.u32 %p2, %r7, 0;
+    @%p2 bra AFTER_SMEM_ST;
+    shl.b32 %r9, %r8, 2;
+    mov.u32 %r10, smem;
+    add.u32 %r10, %r10, %r9;
+    st.shared.f32 [%r10], %f0;
+AFTER_SMEM_ST:
+    bar.sync 0;
+
+    setp.ne.u32 %p3, %r3, 0;
+    @%p3 bra DONE;
+    ld.shared.f32 %f3, [smem + 0];
+    ld.shared.f32 %f4, [smem + 4];
+    add.f32 %f3, %f3, %f4;
+    ld.shared.f32 %f4, [smem + 8];
+    add.f32 %f3, %f3, %f4;
+    ld.shared.f32 %f4, [smem + 12];
+    add.f32 %f3, %f3, %f4;
+    ld.shared.f32 %f4, [smem + 16];
+    add.f32 %f3, %f3, %f4;
+    ld.shared.f32 %f4, [smem + 20];
+    add.f32 %f3, %f3, %f4;
+    ld.shared.f32 %f4, [smem + 24];
+    add.f32 %f3, %f3, %f4;
+    ld.shared.f32 %f4, [smem + 28];
+    add.f32 %f3, %f3, %f4;
+
+    mul.wide.u32 %rd4, %r1, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    st.global.f32 [%rd5], %f3;
+
+DONE:
+    ret;
+}

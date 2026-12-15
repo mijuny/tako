@@ -1,0 +1,6 @@
+.zig-cache/
+zig-out/
+*.tako
+*.nano
+*.tmp
+/tests/fixtures/

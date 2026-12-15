@@ -1,0 +1,164 @@
+.version 8.7
+.target sm_86
+.address_size 64
+
+// Bare-metal RMSNorm matching src/backend/shaders/rms_norm.comp.
+// Grid: (num_rows, 1, 1), Block: (256, 1, 1).
+// flags bit 0: 0=bf16 in, 1=f32 in; bit 1: 0=bf16 out, 1=f32 out; w_addr == 0 -> weightless.
+.visible .entry nano_rmsnorm(
+    .param .u64 p_x,
+    .param .u64 p_w,
+    .param .u64 p_out,
+    .param .u32 p_dim,
+    .param .f32 p_eps,
+    .param .u32 p_flags,
+    .param .u32 p_pad0
+)
+{
+    .shared .align 4 .f32 sg_sums[8];
+    .shared .align 4 .f32 s_inv_rms;
+
+    .reg .pred %p<8>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<20>;
+    .reg .f32 %f<16>;
+    .reg .b64 %rd<12>;
+
+    ld.param.u64 %rd0, [p_x];
+    ld.param.u64 %rd1, [p_w];
+    ld.param.u64 %rd2, [p_out];
+    ld.param.u32 %r0, [p_dim];
+    ld.param.f32 %f10, [p_eps];
+    ld.param.u32 %r1, [p_flags];
+
+    mov.u32 %r2, %ctaid.x;      // row
+    mov.u32 %r3, %tid.x;        // tid
+    mul.lo.u32 %r4, %r2, %r0;   // base = row * dim
+
+    and.b32 %r5, %r1, 1;
+    setp.ne.u32 %p1, %r5, 0;    // in_f32
+    and.b32 %r6, %r1, 2;
+    setp.ne.u32 %p2, %r6, 0;    // out_f32
+    setp.ne.u64 %p3, %rd1, 0;   // has_w
+
+    // Pass 1: sum of squares
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r7, %r3;
+P1_LOOP:
+    setp.ge.u32 %p4, %r7, %r0;
+    @%p4 bra P1_DONE;
+    add.u32 %r8, %r4, %r7;
+    @%p1 bra P1_F32;
+    mul.wide.u32 %rd3, %r8, 2;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.nc.u16 %r9, [%rd4];
+    shl.b32 %r9, %r9, 16;
+    mov.b32 %f1, %r9;
+    bra P1_ACC;
+P1_F32:
+    mul.wide.u32 %rd3, %r8, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.nc.f32 %f1, [%rd4];
+P1_ACC:
+    fma.rn.f32 %f0, %f1, %f1, %f0;
+    add.u32 %r7, %r7, 256;
+    bra P1_LOOP;
+P1_DONE:
+
+    // Warp + block reduction
+    shfl.sync.bfly.b32 %f2, %f0, 16, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f2;
+    shfl.sync.bfly.b32 %f2, %f0, 8, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f2;
+    shfl.sync.bfly.b32 %f2, %f0, 4, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f2;
+    shfl.sync.bfly.b32 %f2, %f0, 2, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f2;
+    shfl.sync.bfly.b32 %f2, %f0, 1, 0x1f, 0xffffffff;
+    add.f32 %f0, %f0, %f2;
+
+    and.b32 %r10, %r3, 31;
+    shr.u32 %r11, %r3, 5;
+    setp.ne.u32 %p5, %r10, 0;
+    @%p5 bra P1_SYNC;
+    shl.b32 %r12, %r11, 2;
+    mov.u32 %r14, sg_sums;
+    add.u32 %r14, %r14, %r12;
+    st.shared.f32 [%r14], %f0;
+P1_SYNC:
+    bar.sync 0;
+
+    setp.ne.u32 %p6, %r3, 0;
+    @%p6 bra P2_SYNC;
+    ld.shared.f32 %f3, [sg_sums + 0];
+    ld.shared.f32 %f4, [sg_sums + 4];
+    add.f32 %f3, %f3, %f4;
+    ld.shared.f32 %f4, [sg_sums + 8];
+    add.f32 %f3, %f3, %f4;
+    ld.shared.f32 %f4, [sg_sums + 12];
+    add.f32 %f3, %f3, %f4;
+    ld.shared.f32 %f4, [sg_sums + 16];
+    add.f32 %f3, %f3, %f4;
+    ld.shared.f32 %f4, [sg_sums + 20];
+    add.f32 %f3, %f3, %f4;
+    ld.shared.f32 %f4, [sg_sums + 24];
+    add.f32 %f3, %f3, %f4;
+    ld.shared.f32 %f4, [sg_sums + 28];
+    add.f32 %f3, %f3, %f4;
+
+    cvt.rn.f32.u32 %f5, %r0;
+    div.rn.f32 %f6, %f3, %f5;
+    add.f32 %f6, %f6, %f10;
+    sqrt.rn.f32 %f7, %f6;
+    rcp.rn.f32 %f8, %f7;
+    st.shared.f32 [s_inv_rms], %f8;
+P2_SYNC:
+    bar.sync 0;
+
+    ld.shared.f32 %f11, [s_inv_rms];
+
+    // Pass 2: normalize, scale by weight, store
+    mov.u32 %r7, %r3;
+P2_LOOP:
+    setp.ge.u32 %p7, %r7, %r0;
+    @%p7 bra DONE;
+    add.u32 %r8, %r4, %r7;
+    @%p1 bra P2_IN_F32;
+    mul.wide.u32 %rd3, %r8, 2;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.nc.u16 %r9, [%rd4];
+    shl.b32 %r9, %r9, 16;
+    mov.b32 %f1, %r9;
+    bra P2_NORM;
+P2_IN_F32:
+    mul.wide.u32 %rd3, %r8, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.nc.f32 %f1, [%rd4];
+P2_NORM:
+    mul.f32 %f1, %f1, %f11;
+    @!%p3 bra P2_STORE;
+    mul.wide.u32 %rd5, %r7, 2;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.nc.u16 %r13, [%rd6];
+    shl.b32 %r13, %r13, 16;
+    mov.b32 %f12, %r13;
+    mul.f32 %f1, %f1, %f12;
+P2_STORE:
+    @%p2 bra P2_OUT_F32;
+    // IEEE round-to-nearest-even f32 -> bf16
+    cvt.rn.bf16.f32 %h0, %f1;
+    mul.wide.u32 %rd7, %r8, 2;
+    add.u64 %rd8, %rd2, %rd7;
+    st.global.b16 [%rd8], %h0;
+    bra P2_NEXT;
+P2_OUT_F32:
+    mul.wide.u32 %rd7, %r8, 4;
+    add.u64 %rd8, %rd2, %rd7;
+    st.global.f32 [%rd8], %f1;
+P2_NEXT:
+    add.u32 %r7, %r7, 256;
+    bra P2_LOOP;
+
+DONE:
+    ret;
+}
