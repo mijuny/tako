@@ -407,6 +407,20 @@ fn exceedsEffectiveContext(prompt_tokens: usize, requested_max_tokens: u32, max_
     return false;
 }
 
+/// True when the decode loop exited early because SIGTERM/SIGINT was received, rather than
+/// hitting EOS/stop-string, requested `max_tokens`, or `max_ctx`. Prevents emitting a bogus
+/// `finish_reason: "length"` on server restart/shutdown.
+fn isShutdownInterrupted(
+    stop_hit: bool,
+    completion_tokens: u32,
+    max_tokens: u32,
+    cur_pos: u32,
+    max_ctx: u32,
+    stop_requested: bool,
+) bool {
+    return stop_requested and !stop_hit and completion_tokens < max_tokens and cur_pos < max_ctx;
+}
+
 fn sendContextLengthExceeded(fd: i32, allocator: std.mem.Allocator, prompt_tokens: usize, max_ctx: u32, cors_origin: ?[]const u8) void {
     var msg_buf: [192]u8 = undefined;
     const msg = std.fmt.bufPrint(
@@ -1962,7 +1976,12 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         break :blk d0.sample(&rng);
     };
 
-    // Prefill, checkpointing, and first-token sampling succeeded — safe to commit HTTP 200 streaming headers now!
+    // Prefill, checkpointing, and first-token sampling succeeded — check shutdown before committing HTTP 200 headers!
+    if (g_stop_requested.load(.acquire)) {
+        sendJsonError(fd, allocator, "503 Service Unavailable", "Server shutting down", cors);
+        return;
+    }
+
     if (stream) {
         sendStreamHeaders(fd, if (is_ollama) "application/x-ndjson" else "text/event-stream", cors) catch return;
     }
@@ -2302,6 +2321,25 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     }
 
     if (client_disconnected) return;
+
+    if (isShutdownInterrupted(stop_hit, completion_tokens, max_tokens, st.engine.curPos(), st.engine.maxCtx(), g_stop_requested.load(.acquire))) {
+        std.debug.print("[req #{d}] {s} INTERRUPTED by server shutdown (prompt={d}, gen={d}tok)\n", .{
+            st.req_counter,
+            @tagName(mode),
+            prompt_ids.len,
+            completion_tokens,
+        });
+        if (stream) {
+            if (is_ollama) {
+                writeAll(fd, "{\"error\":\"Server shutting down\",\"done\":true}\n") catch {};
+            } else {
+                writeAll(fd, "data: {\"error\":{\"message\":\"Server shutting down\",\"type\":\"server_error\"}}\n\n") catch {};
+            }
+        } else {
+            sendJsonError(fd, allocator, "503 Service Unavailable", "Server shutting down", cors);
+        }
+        return;
+    }
 
     // Flush any unmatched stop-string holdback suffix cleanly on completion!
     if (stream and streamed_content_len < full_content.items.len) {
@@ -2732,7 +2770,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
 
         runServeLoop(&state, listen_fd);
 
-        std.debug.print("\tako serve (amd) shutting down (unhealthy={})...\n", .{state.unhealthy});
+        std.debug.print("\ntako serve (amd) shutting down (unhealthy={})...\n", .{state.unhealthy});
         state.prefix_cache.clear();
         if (state.unhealthy or model.isDeviceFaulted()) {
             std.debug.print("tako serve exiting non-zero after AMD GPU fault\n", .{});
@@ -2830,7 +2868,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
 
     runServeLoop(&state, listen_fd);
 
-    std.debug.print("\tako serve shutting down (unhealthy={})...\n", .{state.unhealthy});
+    std.debug.print("\ntako serve shutting down (unhealthy={})...\n", .{state.unhealthy});
     state.prefix_cache.clear();
     if (state.unhealthy or model.isDeviceFaulted()) {
         std.debug.print("tako serve exiting non-zero after GPU fault (skipping unsafe buffer unmap)\n", .{});
@@ -3020,4 +3058,11 @@ test "HTTP header validation, exact JSON media type, and streaming stop holdback
     try std.testing.expect(exceedsEffectiveContext(65532, 64, 65536));
     try std.testing.expect(!exceedsEffectiveContext(500, 1, 65536));
     try std.testing.expect(!exceedsEffectiveContext(64630, 64, 65536));
+
+    // Shutdown interruption must not masquerade as finish_reason="length"
+    try std.testing.expect(isShutdownInterrupted(false, 262, 16384, 15760, 131072, true));
+    try std.testing.expect(!isShutdownInterrupted(true, 262, 16384, 15760, 131072, true));
+    try std.testing.expect(!isShutdownInterrupted(false, 16384, 16384, 31000, 131072, true));
+    try std.testing.expect(!isShutdownInterrupted(false, 262, 16384, 131072, 131072, true));
+    try std.testing.expect(!isShutdownInterrupted(false, 262, 16384, 15760, 131072, false));
 }
