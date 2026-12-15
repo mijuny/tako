@@ -398,6 +398,15 @@ fn sendJsonError(fd: i32, allocator: std.mem.Allocator, status: []const u8, msg:
     sendHttpResponse(fd, status, "application/json", buf.items, cors_origin);
 }
 
+fn exceedsEffectiveContext(prompt_tokens: usize, requested_max_tokens: u32, max_ctx: u32) bool {
+    if (prompt_tokens + 4 >= max_ctx) return true;
+    // Guard against client-side max_tokens clamping dead zone (e.g. Pi clamping max_tokens=1
+    // when prompt is within 4096 tokens of max_ctx): return 400 context_length_exceeded
+    // immediately so the client triggers automatic overflow compaction instead of stalling!
+    if (max_ctx > 4096 and prompt_tokens + 4096 >= max_ctx and requested_max_tokens <= 16) return true;
+    return false;
+}
+
 fn sendContextLengthExceeded(fd: i32, allocator: std.mem.Allocator, prompt_tokens: usize, max_ctx: u32, cors_origin: ?[]const u8) void {
     var msg_buf: [192]u8 = undefined;
     const msg = std.fmt.bufPrint(
@@ -1694,7 +1703,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         sendJsonError(fd, allocator, "400 Bad Request", "Empty prompt", cors);
         return;
     }
-    if (prompt_ids.len + 4 >= st.engine.maxCtx()) {
+    if (exceedsEffectiveContext(prompt_ids.len, max_tokens, st.engine.maxCtx())) {
         sendContextLengthExceeded(fd, allocator, prompt_ids.len, st.engine.maxCtx(), cors);
         return;
     }
@@ -3004,4 +3013,11 @@ test "HTTP header validation, exact JSON media type, and streaming stop holdback
     try std.testing.expectEqual(@as(usize, 4), longestStopPrefixSuffix("hello END_", &stops));
     try std.testing.expectEqual(@as(usize, 3), longestStopPrefixSuffix("abc\nUs", &stops));
     try std.testing.expectEqual(@as(usize, 0), longestStopPrefixSuffix("hello world", &stops));
+
+    // Dead-zone overflow guard (client clamping max_tokens <= 16 within 4096 of max_ctx)
+    try std.testing.expect(exceedsEffectiveContext(64630, 1, 65536));
+    try std.testing.expect(exceedsEffectiveContext(127000, 1, 131072));
+    try std.testing.expect(exceedsEffectiveContext(65532, 64, 65536));
+    try std.testing.expect(!exceedsEffectiveContext(500, 1, 65536));
+    try std.testing.expect(!exceedsEffectiveContext(64630, 64, 65536));
 }

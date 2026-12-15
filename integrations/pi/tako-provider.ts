@@ -265,17 +265,21 @@ export default async function (pi: ExtensionAPI) {
   const initial = await discoverModels();
   const primary = endpoints[0];
 
-  pi.registerProvider("tako", {
-    name: "tako (bare-metal)",
-    baseUrl: `${primary.baseRoot}/v1`,
-    apiKey: primary.apiKey,
-    api: "openai-completions",
-    models: initial.models,
-    refreshModels: async (context) => {
-      const { models } = await discoverModels(context?.signal);
-      return models;
-    },
-  });
+  function registerTakoProvider(models: ReturnType<typeof buildModelEntry>[]) {
+    pi.registerProvider("tako", {
+      name: "tako (bare-metal)",
+      baseUrl: `${primary.baseRoot}/v1`,
+      apiKey: primary.apiKey,
+      api: "openai-completions",
+      models,
+      refreshModels: async (context) => {
+        const { models: fresh } = await discoverModels(context?.signal);
+        return fresh;
+      },
+    });
+  }
+
+  registerTakoProvider(initial.models);
 
   // Pin active Pi session ID to tako's prefix cache slot on every request
   pi.on("before_provider_headers", (event, ctx) => {
@@ -296,6 +300,9 @@ export default async function (pi: ExtensionAPI) {
     const ep = endpointByModelId.get(model.id) || primary;
     const health = await fetchTakoHealth(ep);
     if (health && health.status === "ok") {
+      if (typeof health.max_ctx === "number" && health.max_ctx >= 1024 && model.contextWindow !== health.max_ctx) {
+        model.contextWindow = health.max_ctx;
+      }
       ctx?.ui?.setStatus?.("tako", formatFooterStatus(health));
     } else {
       ctx?.ui?.setStatus?.("tako", "tako offline");
@@ -313,7 +320,16 @@ export default async function (pi: ExtensionAPI) {
   pi.registerCommand("tako", {
     description: "Inspect bare-metal tako server status and refresh discovered models",
     handler: async (_args, ctx) => {
-      const { results } = await discoverModels();
+      const { models, results } = await discoverModels();
+      registerTakoProvider(models);
+      const activeModel = ctx?.model as any;
+      if (activeModel && activeModel.provider === "tako") {
+        const match = models.find((m) => m.id === activeModel.id);
+        if (match) {
+          activeModel.contextWindow = match.contextWindow;
+          activeModel.maxTokens = match.maxTokens;
+        }
+      }
       const lines: string[] = [];
       for (const { ep, health } of results) {
         if (!health) {
