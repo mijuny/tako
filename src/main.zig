@@ -493,4 +493,5 @@ test {
     _ = tako_cache;
     _ = cpu_moe;
     _ = @import("models/nv_expert_tier.zig");
+    _ = @import("models/kv_archive.zig");
 }

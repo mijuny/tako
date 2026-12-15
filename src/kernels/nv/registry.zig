@@ -53,6 +53,9 @@ pub const KernelId = enum {
     // NV-7B: Tiered VRAM+RAM pointer-table MoE + CPU+GPU Hybrid MoE
     qwen4_moe_gate_up_tier,
     qwen4_moe_down_fused_tier,
+    // NV-9: FlashAttention-2 BF16 Tensor-Core Prefill SDPA (Q8_0 & BF16 KV)
+    qwen4_attn_prefill_q8,
+    qwen4_attn_prefill_bf16,
 };
 
 pub const KernelArtifact = struct {
@@ -128,5 +131,7 @@ pub fn getKernel(isa: capabilities.ComputeIsa, id: KernelId) RegistryError!Kerne
         .qwen4_moe_combine_s => .{ .entry = "qwen4_moe_combine_s", .cubin = q4 },
         .qwen4_moe_gate_up_tier => .{ .entry = "qwen4_moe_gate_up_tier", .cubin = q4 },
         .qwen4_moe_down_fused_tier => .{ .entry = "qwen4_moe_down_fused_tier", .cubin = q4 },
+        .qwen4_attn_prefill_q8 => .{ .entry = "qwen4_attn_prefill_q8", .cubin = q4 },
+        .qwen4_attn_prefill_bf16 => .{ .entry = "qwen4_attn_prefill_bf16", .cubin = q4 },
     };
 }

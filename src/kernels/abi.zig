@@ -193,7 +193,7 @@ pub const Qwen4AttnSdpaArgs = extern struct {
     scale: f32,
     num_splits: u32,
     phase: u32,
-    _pad0: u32 = 0,
+    seq_len: u32 = 0,
     pos_addr: u64 = 0,
 };
 
@@ -319,7 +319,7 @@ pub const Qwen4AttnSdpaQ8Args = extern struct {
     scale: f32,
     num_splits: u32,
     phase: u32,
-    _pad0: u32 = 0,
+    seq_len: u32 = 0,
     pos_addr: u64 = 0,
 };
 

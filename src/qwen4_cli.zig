@@ -706,8 +706,19 @@ pub fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, args: []const [:0]cons
                 _ = try model.prefillForMtp(v_ids[0..500]);
                 var snap = try model.capturePrefixSnapshot(allocator, v_ids[0..500], true);
                 defer snap.deinit(allocator);
+                const archived = try model.archiveLiveSnapshot(&snap, 0x1234, null);
+                if (!archived) return error.PrefillParityMismatch;
                 try model.resetCache();
-                try model.restorePrefixSnapshot(&snap);
+                // Stale live snapshot must be rejected after resetCache() advances kv_gen!
+                if (model.restorePrefixSnapshot(&snap)) |_| {
+                    return error.PrefillParityMismatch;
+                } else |_| {}
+                const arch_hit = model.findBestArchiveMatch(v_ids[0..525], true, 0x1234) orelse return error.PrefillParityMismatch;
+                const arch_info = try model.restoreFromKvArchive(arch_hit.slot);
+                std.debug.print("    KV Archive 500-tok restore: backend={s} time={d:.2}ms\n", .{
+                    @tagName(arch_info.backend),
+                    @as(f64, @floatFromInt(arch_info.elapsed_ns)) / 1e6,
+                });
                 const snap_res = try model.prefillForMtp(v_ids[500..525]);
                 const snap_draft = try model.mtpDraftInitial(snap_res.next_tok);
 
@@ -744,10 +755,10 @@ pub fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, args: []const [:0]cons
                 const ref1024_res = try model.prefillForMtp(v1024[1012..1024]);
                 const ref1024_draft = try model.mtpDraftInitial(ref1024_res.next_tok);
                 // Assert cold miss -> warm hit on cached continued final S=512 MTP graph (`is_first=0, is_last=1`)!
-                const had_cont_final_before = (model.prefill512_mtp_graphs[0][0][1] != null);
+                const had_cont_final_before = (model.prefill512_mtp_graphs[0][0][0][1] != null);
                 for (0..2) |rep| {
                     if (rep == 0 and prompt_tokens < 1024 and had_cont_final_before) return error.UnexpectedWarmGraphCache;
-                    if (rep == 1 and model.prefill512_mtp_graphs[0][0][1] == null) return error.ExpectedWarmGraphCache;
+                    if (rep == 1 and model.prefill512_mtp_graphs[0][0][0][1] == null) return error.ExpectedWarmGraphCache;
                     try model.resetCache();
                     const c1024_res = try model.prefillForMtp(v1024[0..1024]);
                     const c1024_draft = try model.mtpDraftInitial(c1024_res.next_tok);

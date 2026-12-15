@@ -50,6 +50,7 @@ pub const ServeConfig = struct {
     use_mtp: bool = true,
     kv_q8: bool = true,
     enable_prefix_cache: bool = true,
+    kv_archive_slots: usize = qwen4.kv_archive.DEFAULT_SLOTS,
     api_key: ?[]const u8 = null,
     api_keys_file: ?[]const u8 = null,
     cors_origin: ?[]const u8 = null,
@@ -977,24 +978,39 @@ const PrefixCache = struct {
     }
 
     fn saveForSession(self: *PrefixCache, snap: qwen4.Qwen4Nv.PrefixSnapshot, session_tag: u64) void {
-        if (session_tag != 0) {
-            // Reuse existing slot owned by this session, or an empty rolling slot (1..MAX_SNAPS-1).
-            for (1..MAX_SNAPS) |i| {
-                if (self.slot_session[i] == session_tag) {
-                    self.saveSlot(i, snap, session_tag);
-                    return;
-                }
-            }
-            for (1..MAX_SNAPS) |i| {
-                if (self.snaps[i] == null) {
+        // Replace an existing rolling slot ONLY when the new prompt extends it (same lineage),
+        // or take an empty rolling slot — never overwrite a divergent prompt just because it shares X-Tako-Session!
+        for (1..MAX_SNAPS) |i| {
+            if (self.snaps[i]) |old| {
+                if (old.tokens.len <= snap.tokens.len and std.mem.eql(u32, old.tokens, snap.tokens[0..old.tokens.len])) {
                     self.saveSlot(i, snap, session_tag);
                     return;
                 }
             }
         }
+        for (1..MAX_SNAPS) |i| {
+            if (self.snaps[i] == null) {
+                self.saveSlot(i, snap, session_tag);
+                return;
+            }
+        }
         const slot = self.next_ring_slot;
         self.saveSlot(slot, snap, session_tag);
         self.next_ring_slot = if (slot + 1 >= MAX_SNAPS) 1 else (slot + 1);
+    }
+
+    /// Return the index of the deepest live snapshot currently resident in active KV cache.
+    fn findDeepest(self: *const PrefixCache) ?usize {
+        var best_idx: ?usize = null;
+        var best_len: usize = 0;
+        for (self.snaps, 0..) |s_opt, i| {
+            const sp = s_opt orelse continue;
+            if (sp.tokens.len > best_len) {
+                best_len = sp.tokens.len;
+                best_idx = i;
+            }
+        }
+        return best_idx;
     }
 
     /// Any snapshot extending past `keep_pos` will have its VRAM KV rows overwritten by the new suffix!
@@ -1110,6 +1126,41 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.capturePrefixSnapshot(allocator, toks, observe_mtp),
             .amd => |m| m.capturePrefixSnapshot(allocator, toks, observe_mtp),
+        };
+    }
+
+    fn findBestArchiveMatch(self: ServeEngine, prompt_ids: []const u32, require_mtp: bool, session_tag: u64) ?qwen4.kv_archive.ArchiveMatch {
+        return switch (self) {
+            .nv => |m| m.findBestArchiveMatch(prompt_ids, require_mtp, session_tag),
+            .amd => |m| m.findBestArchiveMatch(prompt_ids, require_mtp, session_tag),
+        };
+    }
+
+    fn archiveLiveSnapshot(self: ServeEngine, snap: *const qwen4.Qwen4Nv.PrefixSnapshot, session_tag: u64, pinned_slot: ?usize) !bool {
+        return switch (self) {
+            .nv => |m| m.archiveLiveSnapshot(snap, session_tag, pinned_slot),
+            .amd => |m| m.archiveLiveSnapshot(snap, session_tag, pinned_slot),
+        };
+    }
+
+    fn restoreFromKvArchive(self: ServeEngine, slot: usize) !qwen4.kv_archive.RestoreInfo {
+        return switch (self) {
+            .nv => |m| m.restoreFromKvArchive(slot),
+            .amd => |m| m.restoreFromKvArchive(slot),
+        };
+    }
+
+    fn cloneArchiveSnapshotForLive(self: ServeEngine, slot: usize, allocator: std.mem.Allocator) !qwen4.Qwen4Nv.ClonedLiveSnap {
+        return switch (self) {
+            .nv => |m| m.cloneArchiveSnapshotForLive(slot, allocator),
+            .amd => |m| m.cloneArchiveSnapshotForLive(slot, allocator),
+        };
+    }
+
+    fn clearKvArchive(self: ServeEngine) !void {
+        return switch (self) {
+            .nv => |m| m.clearKvArchiveChecked(),
+            .amd => |m| m.clearKvArchive(),
         };
     }
 
@@ -1689,8 +1740,51 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     const t_req0 = nowNs();
     const t_pre0 = t_req0;
     var cached_tokens: usize = 0;
+    var arch_restore = qwen4.kv_archive.RestoreInfo{ .cached_tokens = 0, .backend = .none, .elapsed_ns = 0 };
     if (st.cfg.enable_prefix_cache) {
-        if (st.prefix_cache.findBestMatch(prompt_ids, observe_mtp, session_tag)) |snap_idx| {
+        const live_idx_opt = st.prefix_cache.findBestMatch(prompt_ids, observe_mtp, session_tag);
+        const live_len: usize = if (live_idx_opt) |li| (if (st.prefix_cache.snaps[li]) |sp| sp.tokens.len else 0) else 0;
+        const arch_hit_opt = st.engine.findBestArchiveMatch(prompt_ids, observe_mtp, session_tag);
+        const arch_len: usize = if (arch_hit_opt) |ah| ah.len else 0;
+        const use_arch = (arch_hit_opt != null and arch_len > live_len);
+
+        // Before ANY destructive branch switch / reset / archive swap, preserve the deepest live checkpoint!
+        if (st.prefix_cache.findDeepest()) |deep_idx| {
+            if (st.prefix_cache.snaps[deep_idx]) |*deep_sp| {
+                const is_destructive = use_arch or live_len == 0 or live_len < deep_sp.tokens.len;
+                if (is_destructive) {
+                    const pin: ?usize = if (use_arch) arch_hit_opt.?.slot else null;
+                    _ = st.engine.archiveLiveSnapshot(deep_sp, st.prefix_cache.slot_session[deep_idx], pin) catch {
+                        if (st.engine.isDeviceFaulted()) {
+                            st.unhealthy = true;
+                            sendJsonError(fd, allocator, "503 Service Unavailable", "GPU fault during KV archive", cors);
+                            if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
+                            return;
+                        }
+                    };
+                }
+            }
+        }
+
+        if (use_arch) {
+            const slot = arch_hit_opt.?.slot;
+            st.prefix_cache.clear();
+            if (st.engine.restoreFromKvArchive(slot)) |info| {
+                arch_restore = info;
+                cached_tokens = info.cached_tokens;
+                if (st.engine.cloneArchiveSnapshotForLive(slot, st.allocator)) |cloned| {
+                    st.prefix_cache.saveForSession(cloned.snap, cloned.session_tag);
+                } else |_| {}
+            } else |_| {
+                if (st.engine.isDeviceFaulted()) {
+                    st.unhealthy = true;
+                    sendJsonError(fd, allocator, "503 Service Unavailable", "GPU fault during KV archive restore", cors);
+                    if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
+                    return;
+                }
+                cached_tokens = 0;
+            }
+        } else if (live_idx_opt) |snap_idx| {
             if (st.prefix_cache.snaps[snap_idx]) |*sp| {
                 const snap_tok_len = sp.tokens.len;
                 if (st.engine.restorePrefixSnapshot(sp)) {
@@ -1717,7 +1811,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
             return;
         };
-    } else {
+    } else if (arch_restore.backend == .none) {
         st.prefix_cache.invalidateBeyond(cached_tokens);
     }
 
@@ -2218,16 +2312,31 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     st.last_tok_s = dec_tps;
     st.last_prompt_tokens = prompt_ids.len;
     st.last_cached_tokens = reported_cached_tokens;
-    std.debug.print("[req #{d}] {s} prompt={d} (cached={d}) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}\n", .{
-        st.req_counter,
-        @tagName(mode),
-        prompt_ids.len,
-        reported_cached_tokens,
-        @as(f64, @floatFromInt(prefill_ns)) / 1e6,
-        completion_tokens,
-        dec_tps,
-        finish_reason,
-    });
+    if (arch_restore.backend != .none) {
+        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}, arch={s} {d:.1}ms) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}\n", .{
+            st.req_counter,
+            @tagName(mode),
+            prompt_ids.len,
+            reported_cached_tokens,
+            @tagName(arch_restore.backend),
+            @as(f64, @floatFromInt(arch_restore.elapsed_ns)) / 1e6,
+            @as(f64, @floatFromInt(prefill_ns)) / 1e6,
+            completion_tokens,
+            dec_tps,
+            finish_reason,
+        });
+    } else {
+        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}\n", .{
+            st.req_counter,
+            @tagName(mode),
+            prompt_ids.len,
+            reported_cached_tokens,
+            @as(f64, @floatFromInt(prefill_ns)) / 1e6,
+            completion_tokens,
+            dec_tps,
+            finish_reason,
+        });
+    }
 
     const content_slice = if (want_json_format and !stream) cleanJsonContent(full_content.items) else full_content.items;
 
@@ -2567,6 +2676,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
             .load_mtp = cfg.use_mtp,
             .cache_path = cfg.cache_path,
             .skip_ple_madvise = true,
+            .kv_archive_slots = if (cfg.enable_prefix_cache) cfg.kv_archive_slots else 0,
         });
         var model_cleaned = false;
         errdefer if (!model_cleaned) {
@@ -2594,7 +2704,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         defer state.prefix_cache.deinit();
 
         std.debug.print(
-            "tako serve listening on http://{s}:{d} | backend=tako-amd | device={s} ({s}) | KV=Q8_0 | MTP={} | max_ctx={d} | load={d:.2}s | VRAM={d} MiB ({d} exp) GTT={d} MiB ({d} exp)\n",
+            "tako serve listening on http://{s}:{d} | backend=tako-amd | device={s} ({s}) | KV=Q8_0 | MTP={} | max_ctx={d} | archive={d} | load={d:.2}s | VRAM={d} MiB ({d} exp) GTT={d} MiB ({d} exp)\n",
             .{
                 cfg.host,
                 cfg.port,
@@ -2602,6 +2712,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
                 @tagName(dev.node.isa),
                 cfg.use_mtp and model.mtp != null,
                 cfg.max_ctx,
+                model.kv_archive_slots,
                 load_s,
                 model.store.vram_bytes / (1024 * 1024),
                 model.store.vram_experts,
@@ -2666,6 +2777,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         .hybrid_moe = nv_cfg.hybrid_moe,
         .cpu_threads = nv_cfg.cpu_threads,
         .enable_dma_promote = nv_cfg.enable_dma_promote,
+        .kv_archive_slots = if (nv_cfg.enable_prefix_cache) nv_cfg.kv_archive_slots else 0,
     });
     var model_cleaned = false;
     errdefer if (!model_cleaned) model.deinit();
@@ -2690,7 +2802,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     defer state.prefix_cache.deinit();
 
     std.debug.print(
-        "tako serve listening on http://{s}:{d} | backend=tako-nv | device={s} ({s}, perf_boost={}) | KV={s} | MTP={} | max_ctx={d} | load={d:.2}s | VRAM free={d} MiB\n",
+        "tako serve listening on http://{s}:{d} | backend=tako-nv | device={s} ({s}, perf_boost={}) | KV={s} | MTP={} | max_ctx={d} | archive={d} ({d} MiB VRAM cap) | load={d:.2}s | VRAM free={d} MiB\n",
         .{
             nv_cfg.host,
             nv_cfg.port,
@@ -2700,6 +2812,8 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
             if (nv_cfg.kv_q8) "Q8_0" else "BF16",
             nv_cfg.use_mtp and model.mtp != null,
             nv_cfg.max_ctx,
+            model.kv_archive_slots,
+            model.kv_archive_vram_budget / (1024 * 1024),
             load_s,
             (try dev.queryFreeVram()) / (1024 * 1024),
         },
@@ -2808,6 +2922,10 @@ pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void 
             cfg.use_mtp = false;
         } else if (std.mem.eql(u8, a, "--no-prefix-cache")) {
             cfg.enable_prefix_cache = false;
+        } else if (std.mem.eql(u8, a, "--kv-archive-slots")) {
+            if (i + 1 >= args.len) return error.MissingFlagValue;
+            i += 1;
+            cfg.kv_archive_slots = @min(try std.fmt.parseInt(usize, args[i], 10), qwen4.kv_archive.MAX_SLOTS);
         } else if (std.mem.eql(u8, a, "--api-key")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
             i += 1;

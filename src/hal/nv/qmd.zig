@@ -148,6 +148,7 @@ pub fn buildQmdV3(d: QmdDesc) QmdError![64]u32 {
     var q: [64]u32 = .{0} ** 64;
 
     const smem_cfg = try smConfigSharedMemCode(d.shared_mem_bytes);
+    const target_smem_cfg: u32 = if (d.shared_mem_bytes > 32 * 1024) 0x1a else smem_cfg;
     const cb0_aligned = std.mem.alignForward(u32, d.cb0_size, 16);
     const prefetch_blocks: u32 = @min((d.program_size + 255) >> 8, 0x1ff);
     const prefetch_va = d.program_va >> 8;
@@ -179,7 +180,7 @@ pub fn buildQmdV3(d: QmdDesc) QmdError![64]u32 {
     try setBits(&q, 624, 639, d.block[2]); // CTA_THREAD_DIMENSION2
     try setBits(&q, 640, 640, 1); // CONSTANT_BUFFER_VALID(0)
     try setBits(&q, 648, 656, d.reg_count); // REGISTER_COUNT_V
-    try setBits(&q, 657, 662, smem_cfg); // TARGET_SM_CONFIG_SHARED_MEM_SIZE
+    try setBits(&q, 657, 662, target_smem_cfg); // TARGET_SM_CONFIG_SHARED_MEM_SIZE
     try setBits(&q, 763, 767, d.barrier_count); // BARRIER_COUNT
     try setBits(&q, 1024, 1055, d.cb0_va & 0xffff_ffff); // CONSTANT_BUFFER_ADDR_LOWER(0)
     try setBits(&q, 1056, 1072, d.cb0_va >> 32); // CONSTANT_BUFFER_ADDR_UPPER(0)
@@ -203,6 +204,7 @@ pub fn buildQmdV5(d: QmdDesc) QmdError![96]u32 {
     var q: [96]u32 = .{0} ** 96;
 
     const smem_cfg = try smConfigSharedMemCode(d.shared_mem_bytes);
+    const target_smem_cfg: u32 = if (d.shared_mem_bytes > 32 * 1024) 0x1a else smem_cfg;
     const cb0_aligned = std.mem.alignForward(u32, d.cb0_size, 16);
     const prefetch_blocks: u32 = @min((d.program_size + 255) >> 8, 0x1ff);
     const prog_shifted4 = d.program_va >> 4;
@@ -239,7 +241,7 @@ pub fn buildQmdV5(d: QmdDesc) QmdError![96]u32 {
     try setBits(&q, 1152, 1162, d.shared_mem_bytes >> 7); // SHARED_MEMORY_SIZE_SHIFTED7
     try setBits(&q, 1163, 1168, smem_cfg); // MIN_SM_CONFIG_SHARED_MEM_SIZE
     try setBits(&q, 1169, 1174, 0x1a); // MAX_SM_CONFIG_SHARED_MEM_SIZE (100 KiB)
-    try setBits(&q, 1175, 1180, smem_cfg); // TARGET_SM_CONFIG_SHARED_MEM_SIZE
+    try setBits(&q, 1175, 1180, target_smem_cfg); // TARGET_SM_CONFIG_SHARED_MEM_SIZE
     try setBits(&q, 1200, 1215, (d.local_mem_high_bytes + 15) >> 4); // SHADER_LOCAL_MEMORY_HIGH_SIZE_SHIFTED4
     try setBits(&q, 1248, 1279, d.grid[0]); // GRID_WIDTH
     try setBits(&q, 1280, 1295, d.grid[1]); // GRID_HEIGHT

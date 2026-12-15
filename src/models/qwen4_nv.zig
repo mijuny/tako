@@ -19,6 +19,7 @@ const tako_cache = @import("../pack/tako_cache.zig");
 const nv_tier = @import("nv_expert_tier.zig");
 const cpu_moe = @import("../kernels/cpu/moe_q4_simd.zig");
 const sampler = @import("../sampler.zig");
+pub const kv_archive = @import("kv_archive.zig");
 
 pub const DIM: u32 = 2048;
 pub const HC_COUNT: u32 = 4;
@@ -62,7 +63,7 @@ comptime {
 }
 pub const GEMM_S_MIN: u32 = 16;
 pub const MAX_CANDS: u32 = 512;
-pub const MAX_SPLIT_SLOTS: u32 = 512;
+pub const MAX_SPLIT_SLOTS: u32 = 2048;
 pub const MAX_SUPPORTED_CTX: u32 = 1_048_576;
 
 pub const PLE_SHARDS: usize = 128;
@@ -91,6 +92,8 @@ pub const InitOptions = struct {
     cpu_threads: usize = 0,
     /// Enable live hardware `DMA_COPY` hot-expert promotion (`Cold -> Loading -> Resident -> Retiring -> Cold`).
     enable_dma_promote: bool = true,
+    /// Number of multi-slot compact KV+GDN archive slots (`0` disables archiving).
+    kv_archive_slots: usize = kv_archive.DEFAULT_SLOTS,
 };
 
 pub const QuantLinear = struct {
@@ -202,6 +205,8 @@ const Qwen4Kernels = struct {
     moe_combine_s: hal.nv_compute.LoadedKernel = .{},
     moe_gate_up_tier: hal.nv_compute.LoadedKernel = .{},
     moe_down_fused_tier: hal.nv_compute.LoadedKernel = .{},
+    attn_prefill_q8: hal.nv_compute.LoadedKernel = .{},
+    attn_prefill_bf16: hal.nv_compute.LoadedKernel = .{},
 
     fn loadAll(dev: *hal.Device) !Qwen4Kernels {
         var k: Qwen4Kernels = .{};
@@ -777,6 +782,7 @@ pub const Qwen4Nv = struct {
     pos: u32 = 0,
     mtp_pos: u32 = 0,
     gdn_state_buf_idx: u1 = 0,
+    kv_gen: u64 = 1,
     ple_prev_toks: [2]u32 = .{ EOS_TOKEN_ID, EOS_TOKEN_ID },
     ple_tok_hist: [2 + MAX_BATCH]u32 = [_]u32{EOS_TOKEN_ID} ** (2 + MAX_BATCH),
     mtp_verify_pending: bool = false,
@@ -785,6 +791,14 @@ pub const Qwen4Nv = struct {
     mtp_pending_pos0: u32 = 0,
     mtp_pending_bank: u1 = 0,
     poisoned: bool = false,
+
+    // Multi-slot compact KV+GDN archive (VRAM-first when spare VRAM permits, Host-RAM fallback)
+    kv_archive_slots: usize = 0,
+    kv_archive_vram_budget: u64 = 0,
+    kv_archive_vram_used: u64 = 0,
+    kv_archive_host_used: u64 = 0,
+    kv_archive_seq: u64 = 0,
+    kv_archive: [kv_archive.MAX_SLOTS]?KvArchiveEntry = .{null} ** kv_archive.MAX_SLOTS,
 
     // Compiled VRAM-resident S=1 decode graphs: [mode_idx: 0=chained, 1=flat][gdn_buf_idx: 0..1][split_bucket: 0..5]
     s1_graphs: [2][2][6]?hal.nv_replay.NvReplayGraph = .{
@@ -798,18 +812,18 @@ pub const Qwen4Nv = struct {
         .{ null, null, null, null, null, null },
     },
 
-    // Compiled VRAM-resident S=MAX_BATCH prefill graphs (num_splits==1 for all buckets since MAX_BATCH>256):
-    // [gdn_buf_idx: 0..1][is_last: 0=mid, 1=last]
-    prefill512_graphs: [2][2]?hal.nv_replay.NvReplayGraph = .{
-        .{ null, null },
-        .{ null, null },
+    // Compiled VRAM-resident S=MAX_BATCH prefill graphs:
+    // [gdn_buf_idx: 0..1][split_idx: 0=(bk<3,1split), 1=(bk>=3,4splits)][is_last: 0=mid, 1=last]
+    prefill512_graphs: [2][2][2]?hal.nv_replay.NvReplayGraph = .{
+        .{ .{ null, null }, .{ null, null } },
+        .{ .{ null, null }, .{ null, null } },
     },
 
     // Compiled VRAM-resident S=MAX_BATCH MTP-observe prefill graphs:
-    // [gdn_buf_idx: 0..1][is_first: 0=cont, 1=first][is_last: 0=mid, 1=last]
-    prefill512_mtp_graphs: [2][2][2]?hal.nv_replay.NvReplayGraph = .{
-        .{ .{ null, null }, .{ null, null } },
-        .{ .{ null, null }, .{ null, null } },
+    // [gdn_buf_idx: 0..1][split_idx: 0..1][is_first: 0=cont, 1=first][is_last: 0=mid, 1=last]
+    prefill512_mtp_graphs: [2][2][2][2]?hal.nv_replay.NvReplayGraph = .{
+        .{ .{ .{ null, null }, .{ null, null } }, .{ .{ null, null }, .{ null, null } } },
+        .{ .{ .{ null, null }, .{ null, null } }, .{ .{ null, null }, .{ null, null } } },
     },
 
     // Compiled VRAM-resident MTP rollback+draft graphs: [gdn_buf_idx][bucket][draft_next: 0=obs_only, 1=draft]
@@ -1216,6 +1230,14 @@ pub const Qwen4Nv = struct {
             };
         }
 
+        const post_free_vram = dev.queryFreeVram() catch 0;
+        const arch_slots = @min(opts.kv_archive_slots, kv_archive.MAX_SLOTS);
+        const arch_vram_headroom: u64 = 2048 * 1024 * 1024;
+        const arch_vram_budget: u64 = if (arch_slots > 0 and !use_tiered and post_free_vram > arch_vram_headroom)
+            @min(post_free_vram - arch_vram_headroom, 4096 * 1024 * 1024)
+        else
+            0;
+
         return .{
             .allocator = allocator,
             .dev = dev,
@@ -1249,6 +1271,8 @@ pub const Qwen4Nv = struct {
             .mtp = mtp,
             .kv_q8 = kv_q8,
             .max_ctx = max_ctx,
+            .kv_archive_slots = arch_slots,
+            .kv_archive_vram_budget = arch_vram_budget,
         };
     }
 
@@ -1284,11 +1308,15 @@ pub const Qwen4Nv = struct {
             for (bank_arr) |*g_opt| freeGraphSlot(self.dev, g_opt, &had_err);
         }
         for (&self.prefill512_graphs) |*bank_arr| {
-            for (bank_arr) |*g_opt| freeGraphSlot(self.dev, g_opt, &had_err);
+            for (bank_arr) |*sp_arr| {
+                for (sp_arr) |*g_opt| freeGraphSlot(self.dev, g_opt, &had_err);
+            }
         }
         for (&self.prefill512_mtp_graphs) |*bank_arr| {
-            for (bank_arr) |*f_arr| {
-                for (f_arr) |*g_opt| freeGraphSlot(self.dev, g_opt, &had_err);
+            for (bank_arr) |*sp_arr| {
+                for (sp_arr) |*f_arr| {
+                    for (f_arr) |*g_opt| freeGraphSlot(self.dev, g_opt, &had_err);
+                }
             }
         }
         for (&self.rollback_graphs) |*bank_arr| {
@@ -1304,6 +1332,9 @@ pub const Qwen4Nv = struct {
         freeGraphSlot(self.dev, &self.hybrid_head_graph, &had_err);
         if (had_err) return error.ModelTeardownFailed;
 
+        self.clearKvArchiveChecked() catch {
+            had_err = true;
+        };
         if (self.mtp_kv_slab) |*b| {
             self.dev.freeBufferChecked(b) catch {
                 had_err = true;
@@ -1379,7 +1410,13 @@ pub const Qwen4Nv = struct {
         self.mtp_ready = false;
         self.mtp_redraft_ready = false;
         self.gdn_state_buf_idx = 0;
+        self.bumpKvGen();
         self.poisoned = false;
+    }
+
+    inline fn bumpKvGen(self: *Qwen4Nv) void {
+        self.kv_gen +%= 1;
+        if (self.kv_gen == 0) self.kv_gen = 1;
     }
 
     inline fn ioAddr(self: *const Qwen4Nv, off: u64) u64 {
@@ -1414,6 +1451,12 @@ pub const Qwen4Nv = struct {
         };
         const cap: u32 = @min(@as(u32, 128), MAX_SPLIT_SLOTS / @max(S, 1));
         return @max(@as(u32, 1), @min(want, cap));
+    }
+
+    fn prefillNumSplits(bk: usize, S: u32) u32 {
+        if (bk < 3) return 1;
+        const cap: u32 = @min(@as(u32, 16), MAX_SPLIT_SLOTS / @max(S, 1));
+        return @max(@as(u32, 1), cap);
     }
 
     fn validateTokens(tokens: []const u32) !void {
@@ -1612,9 +1655,64 @@ pub const Qwen4Nv = struct {
         bk: usize,
         pos_addr: u64,
     ) !void {
+        const sdpa_scale: f32 = 1.0 / @sqrt(@as(f32, ATTN_HD));
+        if (S >= GEMM_S_MIN) {
+            // NV-9 FlashAttention-2 BF16 Tensor-Core Prefill SDPA (64 query rows x 32 KV tile, 4-way split at bk>=3)
+            const num_splits = prefillNumSplits(bk, S);
+            const use_split = (num_splits > 1);
+            const grid_y = (S + 7) / 8;
+            if (self.kv_q8) {
+                var sdpa = kabi.Qwen4AttnSdpaQ8Args{
+                    .q_addr = q_addr,
+                    .qg_addr = qg_addr,
+                    .k_cache_addr = ac.k_addr,
+                    .v_cache_addr = ac.v_addr,
+                    .k_scale_addr = ac.k_scale_addr,
+                    .v_scale_addr = ac.v_scale_addr,
+                    .out_addr = out_addr,
+                    .split_addr = self.dAddr(self.sl.attn_split),
+                    .pos0 = pos0,
+                    .max_ctx = self.max_ctx,
+                    .scale = sdpa_scale,
+                    .num_splits = num_splits,
+                    .phase = if (use_split) 1 else 0,
+                    .seq_len = S,
+                    .pos_addr = pos_addr,
+                };
+                try sink.dispatch(&self.kernels.attn_prefill_q8, .{ ATTN_NKV, grid_y, num_splits }, .{ 128, 1, 1 }, &sdpa);
+                if (use_split) {
+                    sink.barrier();
+                    sdpa.phase = 2;
+                    try sink.dispatch(&self.kernels.attn_sdpa_q8, .{ ATTN_NH, S, 1 }, .{ 256, 1, 1 }, &sdpa);
+                }
+            } else {
+                var sdpa = kabi.Qwen4AttnSdpaArgs{
+                    .q_addr = q_addr,
+                    .qg_addr = qg_addr,
+                    .k_cache_addr = ac.k_addr,
+                    .v_cache_addr = ac.v_addr,
+                    .out_addr = out_addr,
+                    .split_addr = self.dAddr(self.sl.attn_split),
+                    .pos0 = pos0,
+                    .kv_stride = ac.kv_stride,
+                    .scale = sdpa_scale,
+                    .num_splits = num_splits,
+                    .phase = if (use_split) 1 else 0,
+                    .seq_len = S,
+                    .pos_addr = pos_addr,
+                };
+                try sink.dispatch(&self.kernels.attn_prefill_bf16, .{ ATTN_NKV, grid_y, num_splits }, .{ 128, 1, 1 }, &sdpa);
+                if (use_split) {
+                    sink.barrier();
+                    sdpa.phase = 2;
+                    try sink.dispatch(&self.kernels.attn_sdpa, .{ ATTN_NH, S, 1 }, .{ 256, 1, 1 }, &sdpa);
+                }
+            }
+            return;
+        }
+
         const num_splits = bucketNumSplits(bk, S);
         const use_split = (num_splits > 1);
-        const sdpa_scale: f32 = 1.0 / @sqrt(@as(f32, ATTN_HD));
         if (self.kv_q8) {
             var sdpa = kabi.Qwen4AttnSdpaQ8Args{
                 .q_addr = q_addr,
@@ -3073,34 +3171,36 @@ pub const Qwen4Nv = struct {
 
             const next_prev = self.prepareHostInputsStaged(chunk, self.pos, self.mtp_pos);
 
-            if (S == MAX_BATCH and bucketNumSplits(bk, MAX_BATCH) == 1) {
+            if (S == MAX_BATCH) {
                 const lidx: usize = if (is_last) 1 else 0;
+                const sp_idx: usize = if (bk >= 3) 1 else 0;
+                const rec_bk: usize = if (sp_idx == 1) 3 else 0;
                 if (!observe_mtp) {
-                    if (self.prefill512_graphs[bank][lidx] == null) {
+                    if (self.prefill512_graphs[bank][sp_idx][lidx] == null) {
                         var g = hal.nv_replay.NvReplayGraph.init(self.allocator);
                         errdefer g.deinit(&self.dev.nv.rm, &self.dev.nv.uvm, &self.dev.nv.mem, &self.dev.nv.compute);
                         var sink = DispatchSink{ .target = .{ .graph = &g } };
-                        try self.recordForward(&sink, MAX_BATCH, 0, bank, is_last, false);
+                        try self.recordForward(&sink, MAX_BATCH, rec_bk, bank, is_last, false);
                         try g.compileFlatVram(&self.dev.nv.rm, &self.dev.nv.uvm, &self.dev.nv.mem, &self.dev.nv.copy);
-                        self.prefill512_graphs[bank][lidx] = g;
+                        self.prefill512_graphs[bank][sp_idx][lidx] = g;
                     }
-                    const g = &self.prefill512_graphs[bank][lidx].?;
+                    const g = &self.prefill512_graphs[bank][sp_idx][lidx].?;
                     const comp = try g.submitAsync(&self.dev.nv.rm, &self.dev.nv.compute);
                     try self.dev.nv.compute.chan.wait(comp, STEP_TIMEOUT_NS);
                     g.in_flight = hal.completion.Completion.none;
                     if (is_last) res.dispatches = @intCast(g.nodes.items.len);
                 } else {
                     const fidx: usize = if (is_first) 1 else 0;
-                    if (self.prefill512_mtp_graphs[bank][fidx][lidx] == null) {
+                    if (self.prefill512_mtp_graphs[bank][sp_idx][fidx][lidx] == null) {
                         var g = hal.nv_replay.NvReplayGraph.init(self.allocator);
                         errdefer g.deinit(&self.dev.nv.rm, &self.dev.nv.uvm, &self.dev.nv.mem, &self.dev.nv.compute);
                         var sink = DispatchSink{ .target = .{ .graph = &g } };
-                        try self.recordForward(&sink, MAX_BATCH, 0, bank, is_last, false);
-                        try self.recordPrefillMtpObserve(&sink, MAX_BATCH, is_first, 0, is_last, self.ioAddr(self.io_layout.step_ctrl) + 64);
+                        try self.recordForward(&sink, MAX_BATCH, rec_bk, bank, is_last, false);
+                        try self.recordPrefillMtpObserve(&sink, MAX_BATCH, is_first, rec_bk, is_last, self.ioAddr(self.io_layout.step_ctrl) + 64);
                         try g.compileFlatVram(&self.dev.nv.rm, &self.dev.nv.uvm, &self.dev.nv.mem, &self.dev.nv.copy);
-                        self.prefill512_mtp_graphs[bank][fidx][lidx] = g;
+                        self.prefill512_mtp_graphs[bank][sp_idx][fidx][lidx] = g;
                     }
-                    const g = &self.prefill512_mtp_graphs[bank][fidx][lidx].?;
+                    const g = &self.prefill512_mtp_graphs[bank][sp_idx][fidx][lidx].?;
                     const comp = try g.submitAsync(&self.dev.nv.rm, &self.dev.nv.compute);
                     try self.dev.nv.compute.chan.wait(comp, STEP_TIMEOUT_NS);
                     g.in_flight = hal.completion.Completion.none;
@@ -3475,6 +3575,7 @@ pub const Qwen4Nv = struct {
         if (self.mtp_kv_slab) |*b| {
             try zeroVramBuf(self.dev, b, &self.zero_stg, 0, b.requested_size);
         }
+        try self.clearKvArchiveChecked();
         if (self.io_buf.hostSlice()) |s| std.crypto.secureZero(u8, s);
         if (self.logits_host_stg.hostSlice()) |s| std.crypto.secureZero(u8, s);
         if (self.cpu_pool) |*cp| cp.scrubSensitiveState();
@@ -3488,8 +3589,31 @@ pub const Qwen4Nv = struct {
         self.mtp_redraft_ready = false;
         self.gdn_state_buf_idx = 0;
         self.mtp_verify_pending = false;
+        self.bumpKvGen();
         self.poisoned = false;
     }
+
+    const KvArchiveEntry = struct {
+        snap: PrefixSnapshot,
+        session_tag: u64,
+        last_used_seq: u64,
+        trunk_pos: u32,
+        mtp_pos: u32,
+        kv_q8: bool,
+        storage: union(enum) {
+            vram: hal.buffer.Buffer,
+            host: []u8,
+        },
+    };
+
+    const KV_ARCHIVE_HOST_BUDGET: u64 = 4096 * 1024 * 1024;
+    const KV_ARCHIVE_VRAM_RESERVE: u64 = 2048 * 1024 * 1024;
+    const KV_ARCHIVE_DMA_BATCH: usize = 16;
+
+    pub const ClonedLiveSnap = struct {
+        snap: PrefixSnapshot,
+        session_tag: u64,
+    };
 
     /// Recurrent state checkpoint for instant multi-turn prefix reuse (FullAttn KV stays in VRAM!).
     pub const PrefixSnapshot = struct {
@@ -3505,6 +3629,44 @@ pub const Qwen4Nv = struct {
         mtp_prev_tail: []u8,
         kv_gen: u64 = 0,
         model_tag: usize = 0,
+
+        pub fn clone(self: *const PrefixSnapshot, allocator: std.mem.Allocator) !PrefixSnapshot {
+            const toks = try allocator.dupe(u32, self.tokens);
+            errdefer {
+                std.crypto.secureZero(u8, std.mem.sliceAsBytes(toks));
+                allocator.free(toks);
+            }
+            const ple_b = try allocator.dupe(u8, self.ple_conv_state);
+            errdefer {
+                std.crypto.secureZero(u8, ple_b);
+                allocator.free(ple_b);
+            }
+            const conv_b = try allocator.dupe(u8, self.gdn_conv_slab);
+            errdefer {
+                std.crypto.secureZero(u8, conv_b);
+                allocator.free(conv_b);
+            }
+            const st_b = try allocator.dupe(u8, self.gdn_state_bank);
+            errdefer {
+                std.crypto.secureZero(u8, st_b);
+                allocator.free(st_b);
+            }
+            const tail_b = try allocator.dupe(u8, self.mtp_prev_tail);
+            return .{
+                .tokens = toks,
+                .pos = self.pos,
+                .mtp_pos = self.mtp_pos,
+                .mtp_ready = self.mtp_ready,
+                .gdn_state_buf_idx = self.gdn_state_buf_idx,
+                .ple_prev_toks = self.ple_prev_toks,
+                .ple_conv_state = ple_b,
+                .gdn_conv_slab = conv_b,
+                .gdn_state_bank = st_b,
+                .mtp_prev_tail = tail_b,
+                .kv_gen = self.kv_gen,
+                .model_tag = self.model_tag,
+            };
+        }
 
         pub fn deinit(self: *PrefixSnapshot, allocator: std.mem.Allocator) void {
             std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.tokens));
@@ -3566,6 +3728,7 @@ pub const Qwen4Nv = struct {
         if (self.mtp_verify_pending) return error.MtpVerifyPending;
         try self.dev.drainAll(STEP_TIMEOUT_NS);
 
+        if (prefix_tokens.len != self.pos or self.pos > self.max_ctx) return error.InvalidSnapshot;
         const toks = try allocator.dupe(u32, prefix_tokens);
         errdefer {
             std.crypto.secureZero(u8, std.mem.sliceAsBytes(toks));
@@ -3616,12 +3779,32 @@ pub const Qwen4Nv = struct {
             .gdn_conv_slab = conv_buf,
             .gdn_state_bank = st_buf,
             .mtp_prev_tail = tail_buf,
+            .kv_gen = self.kv_gen,
+            .model_tag = @intFromPtr(self),
         };
     }
 
     pub fn restorePrefixSnapshot(self: *Qwen4Nv, snap: *const PrefixSnapshot) !void {
-        self.poisoned = true;
         if (self.isDeviceFaulted()) return error.DeviceFaulted;
+        const ple_len: usize = 9 * HC_DIM * 2;
+        const tail_len: usize = HC_DIM * 2;
+        const gdn_st_len: usize = @intCast(self.gdn_state_bank_stride);
+        const max_bank_idx: u1 = if (self.mtp != null) 1 else 0;
+        if (snap.model_tag != @intFromPtr(self) or
+            snap.kv_gen != self.kv_gen or
+            snap.tokens.len != snap.pos or
+            snap.pos > self.max_ctx or
+            snap.mtp_pos > self.max_ctx or
+            (snap.mtp_ready and (snap.pos == 0 or snap.mtp_pos + 1 != snap.pos)) or
+            snap.gdn_state_buf_idx > max_bank_idx or
+            snap.ple_conv_state.len != ple_len or
+            snap.gdn_conv_slab.len != self.gdn_conv_slab.requested_size or
+            snap.gdn_state_bank.len != gdn_st_len or
+            snap.mtp_prev_tail.len != tail_len)
+        {
+            return error.InvalidSnapshot;
+        }
+        self.poisoned = true;
         try self.dev.drainAll(STEP_TIMEOUT_NS);
         try self.copyHostToVram(&self.vram_scratch, self.sl.ple_conv_state, snap.ple_conv_state);
         try self.copyHostToVram(&self.gdn_conv_slab, 0, snap.gdn_conv_slab);
@@ -3632,11 +3815,287 @@ pub const Qwen4Nv = struct {
         try zeroVramBuf(self.dev, &self.vram_scratch, &self.zero_stg, self.sl.router_sync, MAX_BATCH * 128);
         self.pos = snap.pos;
         self.mtp_pos = snap.mtp_pos;
-        self.mtp_ready = snap.mtp_ready;
+        self.mtp_ready = snap.mtp_ready and self.mtp != null;
         self.mtp_redraft_ready = false;
         self.gdn_state_buf_idx = snap.gdn_state_buf_idx;
         self.ple_prev_toks = snap.ple_prev_toks;
         self.mtp_verify_pending = false;
         self.poisoned = false;
+    }
+
+    fn copySpansVramBatch(self: *Qwen4Nv, arch_buf: *hal.buffer.Buffer, spans: []const kv_archive.SpanCopy, to_archive: bool) !void {
+        if (self.isDeviceFaulted()) return error.DeviceFaulted;
+        var batch_cnt: usize = 0;
+        var last_c = hal.completion.Completion.none;
+        for (spans) |sp| {
+            const live_buf: *hal.buffer.Buffer = if (sp.is_mtp)
+                &(self.mtp_kv_slab orelse return error.InvalidArchiveBounds)
+            else
+                &self.attn_kv_slab;
+            const c = if (to_archive)
+                self.dev.copyAsync(arch_buf, sp.arch_off, live_buf, sp.slab_off, sp.len)
+            else
+                self.dev.copyAsync(live_buf, sp.slab_off, arch_buf, sp.arch_off, sp.len);
+            last_c = c catch |e| {
+                self.poisoned = true;
+                return e;
+            };
+            batch_cnt += 1;
+            if (batch_cnt >= KV_ARCHIVE_DMA_BATCH) {
+                self.dev.nv.copy.chan.wait(last_c, STEP_TIMEOUT_NS) catch |e| {
+                    self.poisoned = true;
+                    return e;
+                };
+                batch_cnt = 0;
+            }
+        }
+        if (batch_cnt > 0) {
+            self.dev.nv.copy.chan.wait(last_c, STEP_TIMEOUT_NS) catch |e| {
+                self.poisoned = true;
+                return e;
+            };
+        }
+    }
+
+    fn freeArchiveEntryChecked(self: *Qwen4Nv, entry: *KvArchiveEntry) !void {
+        switch (entry.storage) {
+            .vram => |*buf| {
+                const sz = buf.requested_size;
+                if (!self.isDeviceFaulted()) {
+                    zeroVramBuf(self.dev, buf, &self.zero_stg, 0, sz) catch {};
+                }
+                try self.dev.freeBufferChecked(buf);
+                self.kv_archive_vram_used -|= sz;
+            },
+            .host => |slice| {
+                const sz: u64 = slice.len;
+                std.crypto.secureZero(u8, slice);
+                self.allocator.free(slice);
+                self.kv_archive_host_used -|= sz;
+            },
+        }
+        entry.snap.deinit(self.allocator);
+    }
+
+    pub fn clearKvArchiveChecked(self: *Qwen4Nv) !void {
+        var had_err = false;
+        for (&self.kv_archive) |*slot_opt| {
+            if (slot_opt.*) |*entry| {
+                self.freeArchiveEntryChecked(entry) catch {
+                    had_err = true;
+                    continue;
+                };
+                slot_opt.* = null;
+            }
+        }
+        if (had_err) return error.ArchiveClearFailed;
+    }
+
+    fn archiveSlotViews(self: *const Qwen4Nv) [kv_archive.MAX_SLOTS]?kv_archive.SlotView {
+        var views: [kv_archive.MAX_SLOTS]?kv_archive.SlotView = .{null} ** kv_archive.MAX_SLOTS;
+        for (self.kv_archive, 0..) |opt, i| {
+            if (opt) |e| {
+                views[i] = .{
+                    .tokens = e.snap.tokens,
+                    .session_tag = e.session_tag,
+                    .last_used_seq = e.last_used_seq,
+                    .mtp_ready = e.snap.mtp_ready,
+                    .pos = e.snap.pos,
+                    .mtp_pos = e.snap.mtp_pos,
+                };
+            }
+        }
+        return views;
+    }
+
+    pub fn findBestArchiveMatch(
+        self: *const Qwen4Nv,
+        prompt_ids: []const u32,
+        require_mtp: bool,
+        session_tag: u64,
+    ) ?kv_archive.ArchiveMatch {
+        if (self.kv_archive_slots == 0) return null;
+        const views = self.archiveSlotViews();
+        const idx = kv_archive.findBestMatch(views[0..self.kv_archive_slots], prompt_ids, require_mtp, session_tag) orelse return null;
+        const e = self.kv_archive[idx] orelse return null;
+        return .{ .slot = idx, .len = e.snap.tokens.len };
+    }
+
+    /// Archive the live KV rows `[0..snap.pos)` (+ MTP `[0..snap.mtp_pos)`) paired with an already-captured
+    /// prompt-end `PrefixSnapshot` BEFORE destructive `resetCache()` / `invalidateBeyond()` / archive swap.
+    pub fn archiveLiveSnapshot(
+        self: *Qwen4Nv,
+        snap: *const PrefixSnapshot,
+        session_tag: u64,
+        pinned_slot: ?usize,
+    ) !bool {
+        if (self.kv_archive_slots == 0) return false;
+        if (self.poisoned or self.isDeviceFaulted()) return false;
+        if (snap.model_tag != @intFromPtr(self) or snap.kv_gen != self.kv_gen) return false;
+        if (snap.tokens.len < kv_archive.MIN_ARCHIVE_TOKENS or snap.tokens.len != snap.pos or snap.pos > self.max_ctx) return false;
+
+        const views = self.archiveSlotViews();
+        const target = kv_archive.chooseArchiveSlot(views[0..self.kv_archive_slots], self.kv_archive_slots, snap.tokens, pinned_slot) orelse return false;
+
+        const mtp_rows: u32 = if (self.mtp_kv_slab != null and snap.mtp_ready and snap.mtp_pos > 0 and snap.mtp_pos <= self.max_ctx)
+            snap.mtp_pos
+        else
+            0;
+        var spans: [kv_archive.MAX_SPANS]kv_archive.SpanCopy = undefined;
+        const layout = try kv_archive.buildCompactSpans(&spans, NUM_ATTN_LAYERS, ATTN_NKV, ATTN_HD, self.max_ctx, snap.pos, mtp_rows, self.kv_q8);
+
+        try self.dev.drainAll(STEP_TIMEOUT_NS);
+
+        var reclaim_vram: u64 = 0;
+        var reclaim_host: u64 = 0;
+        if (self.kv_archive[target]) |*old| {
+            switch (old.storage) {
+                .vram => |b| reclaim_vram = b.requested_size,
+                .host => |h| reclaim_host = h.len,
+            }
+        }
+
+        const free_vram = self.dev.queryFreeVram() catch 0;
+        const proj_vram = (self.kv_archive_vram_used -| reclaim_vram) + layout.total_bytes;
+        const want_vram = self.kv_archive_vram_budget > 0 and
+            proj_vram <= self.kv_archive_vram_budget and
+            free_vram + reclaim_vram >= layout.total_bytes + KV_ARCHIVE_VRAM_RESERVE;
+        const proj_host = (self.kv_archive_host_used -| reclaim_host) + layout.total_bytes;
+        if (!want_vram and proj_host > KV_ARCHIVE_HOST_BUDGET) return false;
+
+        var cloned_snap = try snap.clone(self.allocator);
+        errdefer cloned_snap.deinit(self.allocator);
+
+        if (self.kv_archive[target]) |*old| {
+            try self.freeArchiveEntryChecked(old);
+            self.kv_archive[target] = null;
+        }
+
+        var storage: @FieldType(KvArchiveEntry, "storage") = undefined;
+        if (want_vram) {
+            var vbuf = self.dev.allocBuffer(layout.total_bytes, .vram_local, .bulk, false) catch blk_fb: {
+                if (proj_host > KV_ARCHIVE_HOST_BUDGET) return false;
+                const hbuf = try self.allocator.alloc(u8, @intCast(layout.total_bytes));
+                errdefer {
+                    std.crypto.secureZero(u8, hbuf);
+                    self.allocator.free(hbuf);
+                }
+                for (spans[0..layout.count]) |sp| {
+                    const live_buf: *hal.buffer.Buffer = if (sp.is_mtp) &(self.mtp_kv_slab.?) else &self.attn_kv_slab;
+                    try self.copyVramToHost(live_buf, sp.slab_off, hbuf[@intCast(sp.arch_off)..][0..@intCast(sp.len)]);
+                }
+                self.kv_archive_host_used += layout.total_bytes;
+                storage = .{ .host = hbuf };
+                break :blk_fb null;
+            };
+            if (vbuf) |*vb| {
+                self.copySpansVramBatch(vb, spans[0..layout.count], true) catch |e| {
+                    if (!self.isDeviceFaulted()) {
+                        self.dev.freeBuffer(vb);
+                    }
+                    return e;
+                };
+                self.kv_archive_vram_used += vb.requested_size;
+                storage = .{ .vram = vb.* };
+            }
+        } else {
+            const hbuf = try self.allocator.alloc(u8, @intCast(layout.total_bytes));
+            errdefer {
+                std.crypto.secureZero(u8, hbuf);
+                self.allocator.free(hbuf);
+            }
+            for (spans[0..layout.count]) |sp| {
+                const live_buf: *hal.buffer.Buffer = if (sp.is_mtp) &(self.mtp_kv_slab.?) else &self.attn_kv_slab;
+                try self.copyVramToHost(live_buf, sp.slab_off, hbuf[@intCast(sp.arch_off)..][0..@intCast(sp.len)]);
+            }
+            self.kv_archive_host_used += layout.total_bytes;
+            storage = .{ .host = hbuf };
+        }
+
+        self.kv_archive_seq +%= 1;
+        self.kv_archive[target] = .{
+            .snap = cloned_snap,
+            .session_tag = session_tag,
+            .last_used_seq = self.kv_archive_seq,
+            .trunk_pos = snap.pos,
+            .mtp_pos = mtp_rows,
+            .kv_q8 = self.kv_q8,
+            .storage = storage,
+        };
+        return true;
+    }
+
+    /// Restore full KV + MTP KV + recurrent state from archive `slot`, assigning a fresh monotonic `kv_gen`.
+    pub fn restoreFromKvArchive(self: *Qwen4Nv, slot: usize) !kv_archive.RestoreInfo {
+        if (slot >= self.kv_archive_slots) return error.InvalidSnapshot;
+        if (self.isDeviceFaulted()) return error.DeviceFaulted;
+        const entry = &(self.kv_archive[slot] orelse return error.InvalidSnapshot);
+        if (entry.kv_q8 != self.kv_q8 or entry.trunk_pos != entry.snap.pos or entry.trunk_pos > self.max_ctx) {
+            return error.InvalidSnapshot;
+        }
+        var ts0: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts0);
+        const t0_ns: u64 = @as(u64, @intCast(ts0.sec)) * 1_000_000_000 + @as(u64, @intCast(ts0.nsec));
+
+        var spans: [kv_archive.MAX_SPANS]kv_archive.SpanCopy = undefined;
+        const layout = try kv_archive.buildCompactSpans(&spans, NUM_ATTN_LAYERS, ATTN_NKV, ATTN_HD, self.max_ctx, entry.trunk_pos, entry.mtp_pos, self.kv_q8);
+
+        self.poisoned = true;
+        try self.dev.drainAll(STEP_TIMEOUT_NS);
+
+        var backend: kv_archive.ArchiveBackend = .none;
+        switch (entry.storage) {
+            .vram => |*vb| {
+                try self.copySpansVramBatch(vb, spans[0..layout.count], false);
+                backend = .vram;
+            },
+            .host => |hbuf| {
+                if (hbuf.len < layout.total_bytes) return error.InvalidSnapshot;
+                for (spans[0..layout.count]) |sp| {
+                    const live_buf: *hal.buffer.Buffer = if (sp.is_mtp) &(self.mtp_kv_slab orelse return error.InvalidSnapshot) else &self.attn_kv_slab;
+                    try self.copyHostToVram(live_buf, sp.slab_off, hbuf[@intCast(sp.arch_off)..][0..@intCast(sp.len)]);
+                }
+                backend = .host;
+            },
+        }
+
+        const snap = &entry.snap;
+        try self.copyHostToVram(&self.vram_scratch, self.sl.ple_conv_state, snap.ple_conv_state);
+        try self.copyHostToVram(&self.gdn_conv_slab, 0, snap.gdn_conv_slab);
+        const bank_off = @as(u64, snap.gdn_state_buf_idx) * self.gdn_state_bank_stride;
+        try self.copyHostToVram(&self.gdn_state_slab, bank_off, snap.gdn_state_bank);
+        try self.copyHostToVram(&self.vram_scratch, self.sl.mtp_prev_tail, snap.mtp_prev_tail);
+        try zeroVramBuf(self.dev, &self.vram_scratch, &self.zero_stg, self.sl.gdn_sync, 1024);
+        try zeroVramBuf(self.dev, &self.vram_scratch, &self.zero_stg, self.sl.router_sync, MAX_BATCH * 128);
+
+        self.pos = snap.pos;
+        self.mtp_pos = snap.mtp_pos;
+        self.mtp_ready = snap.mtp_ready and self.mtp != null and entry.mtp_pos == snap.mtp_pos;
+        self.mtp_redraft_ready = false;
+        self.gdn_state_buf_idx = snap.gdn_state_buf_idx;
+        self.ple_prev_toks = snap.ple_prev_toks;
+        self.mtp_verify_pending = false;
+        self.bumpKvGen();
+        self.kv_archive_seq +%= 1;
+        entry.last_used_seq = self.kv_archive_seq;
+        self.poisoned = false;
+
+        var ts1: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts1);
+        const t1_ns: u64 = @as(u64, @intCast(ts1.sec)) * 1_000_000_000 + @as(u64, @intCast(ts1.nsec));
+        return .{
+            .cached_tokens = snap.tokens.len,
+            .backend = backend,
+            .elapsed_ns = t1_ns -| t0_ns,
+        };
+    }
+
+    pub fn cloneArchiveSnapshotForLive(self: *const Qwen4Nv, slot: usize, allocator: std.mem.Allocator) !ClonedLiveSnap {
+        if (slot >= self.kv_archive_slots) return error.InvalidSnapshot;
+        const entry = &(self.kv_archive[slot] orelse return error.InvalidSnapshot);
+        var c = try entry.snap.clone(allocator);
+        c.kv_gen = self.kv_gen;
+        c.model_tag = @intFromPtr(self);
+        return .{ .snap = c, .session_tag = entry.session_tag };
     }
 };
