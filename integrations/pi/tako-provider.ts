@@ -5,12 +5,19 @@
  * reusing Pi's native `openai-completions` streaming, tools, compaction, and
  * `codemode` pipeline.
  *
- * Configuration via environment variables (all optional):
- *   TAKO_BASE_URL   Single server URL (default: http://127.0.0.1:8098)
- *   TAKO_API_KEY    Bearer token / API key (default: "tako")
- *   TAKO_ENDPOINTS  Comma-separated list of endpoints:
- *                   "local=http://127.0.0.1:8098,gpu=http://127.0.0.1:8099"
- *                   (optional per-endpoint key via TAKO_API_KEY_<NAME_UPPER>)
+ * Configuration (checked in order):
+ *   1. Environment variables:
+ *        TAKO_ENDPOINTS  Comma-separated list: "local=http://127.0.0.1:8108,gpu=http://127.0.0.1:8109"
+ *                        (optional per-endpoint key via TAKO_API_KEY_<NAME_UPPER>)
+ *        TAKO_BASE_URL   Single server URL (default: http://127.0.0.1:8108)
+ *        TAKO_API_KEY    Bearer token / API key (default: "tako")
+ *   2. Optional user config file: `~/.pi/agent/tako.json`
+ *        {
+ *          "endpoints": [
+ *            { "tag": "gpu", "name": "Qwen4 (GPU)", "url": "http://127.0.0.1:8109", "apiKey": "tako", "contextWindow": 65536 },
+ *            { "tag": "local", "name": "Qwen4 (local)", "url": "http://127.0.0.1:8108", "apiKey": "tako", "contextWindow": 32768 }
+ *          ]
+ *        }
  *
  * Features:
  *   - Auto-discovers real `max_ctx`, device, backend, MTP, and hybrid_moe mode from `/health`
@@ -19,6 +26,9 @@
  *   - Adds `/tako` command to inspect live server status and refresh discovered models
  */
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 interface TakoHealth {
@@ -39,8 +49,20 @@ interface TakoHealth {
 
 interface EndpointSpec {
   tag: string;
-  baseRoot: string; // e.g. http://127.0.0.1:8098
+  baseRoot: string; // e.g. http://127.0.0.1:8108
   apiKey: string;
+  displayName?: string;
+  fallbackContextWindow?: number;
+}
+
+interface TakoConfigFile {
+  endpoints?: Array<{
+    tag?: string;
+    name?: string;
+    url?: string;
+    apiKey?: string;
+    contextWindow?: number;
+  }>;
 }
 
 const DEFAULT_CONTEXT_WINDOW = 32768;
@@ -71,6 +93,43 @@ function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "").replace(/\/v1$/, "");
 }
 
+function resolveKeyRef(raw: string | undefined, fallback: string): string {
+  if (!raw || !raw.trim()) return fallback;
+  const s = raw.trim();
+  if (s.startsWith("$") && s.length > 1) {
+    const name = s.startsWith("${") && s.endsWith("}") ? s.slice(2, -1) : s.slice(1);
+    return process.env[name] || fallback;
+  }
+  return s;
+}
+
+function loadConfigFileEndpoints(defaultKey: string): EndpointSpec[] {
+  const cfgPath = process.env.TAKO_CONFIG_PATH || path.join(os.homedir(), ".pi", "agent", "tako.json");
+  try {
+    if (!fs.existsSync(cfgPath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as TakoConfigFile;
+    if (!parsed || !Array.isArray(parsed.endpoints)) return [];
+    const out: EndpointSpec[] = [];
+    for (const item of parsed.endpoints) {
+      if (!item || typeof item.url !== "string" || !item.url.trim()) continue;
+      const tag = (typeof item.tag === "string" && item.tag.trim()) || `ep${out.length + 1}`;
+      out.push({
+        tag,
+        baseRoot: stripTrailingSlash(item.url.trim()),
+        apiKey: resolveKeyRef(item.apiKey, defaultKey),
+        displayName: typeof item.name === "string" && item.name.trim() ? item.name.trim() : undefined,
+        fallbackContextWindow:
+          typeof item.contextWindow === "number" && item.contextWindow >= 1024
+            ? item.contextWindow
+            : undefined,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function parseEndpoints(): EndpointSpec[] {
   const defaultKey = process.env.TAKO_API_KEY || "tako";
   const rawList = process.env.TAKO_ENDPOINTS?.trim();
@@ -94,8 +153,14 @@ function parseEndpoints(): EndpointSpec[] {
     if (out.length > 0) return out;
   }
 
-  const baseRoot = stripTrailingSlash(process.env.TAKO_BASE_URL || "http://127.0.0.1:8098");
-  return [{ tag: "local", baseRoot, apiKey: defaultKey }];
+  if (process.env.TAKO_BASE_URL?.trim()) {
+    return [{ tag: "local", baseRoot: stripTrailingSlash(process.env.TAKO_BASE_URL.trim()), apiKey: defaultKey }];
+  }
+
+  const fromFile = loadConfigFileEndpoints(defaultKey);
+  if (fromFile.length > 0) return fromFile;
+
+  return [{ tag: "local", baseRoot: "http://127.0.0.1:8108", apiKey: defaultKey }];
 }
 
 async function fetchTakoHealth(ep: EndpointSpec, signal?: AbortSignal): Promise<TakoHealth | null> {
@@ -135,15 +200,19 @@ function buildModeLabel(h: TakoHealth | null, tag: string, multi: boolean): stri
 function buildModelEntry(ep: EndpointSpec, h: TakoHealth | null, multi: boolean) {
   const baseId = h?.model?.trim() || "qwen4-35b-a3b";
   const id = multi ? `${ep.tag}/${baseId}` : baseId;
-  const ctxWin = typeof h?.max_ctx === "number" && h.max_ctx >= 1024 ? h.max_ctx : DEFAULT_CONTEXT_WINDOW;
+  const ctxWin =
+    typeof h?.max_ctx === "number" && h.max_ctx >= 1024
+      ? h.max_ctx
+      : ep.fallbackContextWindow || DEFAULT_CONTEXT_WINDOW;
   const maxTokens = Math.min(DEFAULT_MAX_TOKENS, Math.max(2048, Math.floor(ctxWin / 2)));
   const devSuffix = h?.device ? ` (${h.device})` : "";
   const label = buildModeLabel(h, ep.tag, multi);
+  const name = ep.displayName || `Qwen4 35B-A3B [tako${devSuffix}]`;
 
   return {
     type: "chat" as const,
     id,
-    name: `Qwen4 35B-A3B [tako${devSuffix}]`,
+    name,
     label,
     baseUrl: `${ep.baseRoot}/v1`,
     headers: ep.apiKey ? { Authorization: `Bearer ${ep.apiKey}` } : undefined,
