@@ -21,14 +21,15 @@
    - When a live production server is sharing a desktop GPU, stay strictly within free VRAM (`--vram-mb`) and always verify `active_allocs=0` and `0 MiB` VRAM leak on teardown.
 2. **Multi-GPU safety:**
    - Always pass explicit `--gpu <pci_dbdf>` when testing on multi-GPU systems so production GPUs are never disturbed.
-3. **CUDA exact-IEEE parity:**
+3. **CUDA exact-IEEE parity & zero-spill QMD invariant:**
    - Compile `src/kernels/nv/qwen4_kernels.cu` with `-cubin -arch=sm_86 -O3` and `-arch=sm_120 -O3` WITHOUT `--use_fast_math`.
+   - Every kernel dispatched through `NvComputeEngine` MUST have `0 bytes stack frame` (`local_mem_high_bytes = 0`). Kernels using >32 KiB SMEM automatically receive the 100 KiB SMEM carveout target in `src/hal/nv/qmd.zig`.
 
 ## Key Source Layout
 - `src/main.zig`: CLI entrypoint (`serve`, `pack`, `probe`, `amd-probe`, `qwen4-gen`, `qwen4-mtp`, `amd-qwen4-layer-test`, `cpu-moe-bench`, kernel/HAL tests).
-- `src/server.zig`: Zero-libc HTTP/1.1 + SSE server (OpenAI + Ollama APIs, session-keyed prefix cache, fast client-abort, tail-only tokenization cache).
+- `src/server.zig`: Zero-libc HTTP/1.1 + SSE server (OpenAI + Ollama APIs, lineage-aware KV+GDN archive, fast client-abort, tail-only tokenization cache, dead-zone-safe overflow protection).
 - `src/hal/nv/` & `src/hal/amd/`: Direct Linux RM/UVM and KFD/AQL bare-metal HALs.
-- `src/models/qwen4_nv.zig`, `src/models/qwen4_amd.zig`, `src/models/nv_expert_tier.zig`: Bare-metal Qwen4 engines and tiered VRAM+RAM expert manager.
+- `src/models/qwen4_nv.zig`, `src/models/qwen4_amd.zig`, `src/models/kv_archive.zig`, `src/models/nv_expert_tier.zig`: Bare-metal Qwen4 engines, multi-slot compact KV+GDN archive, and tiered VRAM+RAM expert manager.
 - `src/kernels/cpu/moe_q4_simd.zig`: Zero-libc persistent futex thread pool + AVX2/FMA Q4 MoE kernel.
 - `src/pack/tako_cache.zig`: `.tako` v1 binary weight cache (`TAKO0001`, `FastCrc32`, `TAKO_FP_V2`).
 - `integrations/pi/tako-provider.ts`: Pi 1.10+ provider extension for `tako serve`.
