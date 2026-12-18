@@ -47,6 +47,7 @@ pub const ServeConfig = struct {
     default_top_p: f32 = 0.95,
     default_top_k: u32 = 20,
     default_max_tokens: u32 = 8192,
+    default_thinking_budget: ?u32 = null,
     use_mtp: bool = true,
     kv_q8: bool = true,
     enable_prefix_cache: bool = true,
@@ -420,6 +421,76 @@ fn isShutdownInterrupted(
 ) bool {
     return stop_requested and !stop_hit and completion_tokens < max_tokens and cur_pos < max_ctx;
 }
+
+fn endsAtSentenceOrNewline(tok_bytes: []const u8) bool {
+    var end = tok_bytes.len;
+    while (end > 0 and (tok_bytes[end - 1] == ' ' or tok_bytes[end - 1] == '\t' or tok_bytes[end - 1] == '\r')) {
+        end -= 1;
+    }
+    if (end == 0) return false;
+    return switch (tok_bytes[end - 1]) {
+        '\n', '.', '?', '!' => true,
+        else => false,
+    };
+}
+
+const ThinkingBudget = struct {
+    soft_limit: u32 = 0,
+    hard_limit: u32 = 0,
+    reasoning_tokens: u32 = 0,
+    last_was_boundary: bool = false,
+    forced_closed: bool = false,
+
+    /// Compute automatic soft/hard thinking-budget limits so runaway `<think>` loops always
+    /// close cleanly with `</think>` while reserving enough tokens for the visible answer or tool call.
+    fn init(
+        starts_in_reasoning: bool,
+        effort: chat_mod.Effort,
+        effective_max: u32,
+        explicit_budget: ?u32,
+    ) ThinkingBudget {
+        if (!starts_in_reasoning or effort == .off or effective_max < 2) return .{};
+        var hard: u32 = 0;
+        if (explicit_budget) |eb| {
+            if (eb == 0) return .{};
+            hard = @min(eb, effective_max - 1);
+        } else {
+            if (effective_max < 512) return .{};
+            const reserve: u32 = switch (effort) {
+                .off => return .{},
+                .low, .high => @min(@as(u32, 4096), effective_max / 4),
+                .xhigh => @min(@as(u32, 2048), @max(@as(u32, 256), effective_max / 8)),
+            };
+            hard = effective_max -| reserve;
+            if (effort == .low) {
+                hard = @min(hard, 4096);
+            }
+            if (hard == 0) return .{};
+        }
+        const grace: u32 = if (hard > 128) 64 else hard / 4;
+        return .{
+            .soft_limit = hard - grace,
+            .hard_limit = hard,
+        };
+    }
+
+    fn observeEmitted(self: *ThinkingBudget, tok_id: u32, state_after: chat_mod.StreamState, tok_bytes: []const u8) void {
+        if (tok_id == tok_mod.TOK_THINK_END or state_after != .reasoning) {
+            self.last_was_boundary = false;
+            return;
+        }
+        self.reasoning_tokens += 1;
+        self.last_was_boundary = endsAtSentenceOrNewline(tok_bytes);
+    }
+
+    fn shouldForceClose(self: *const ThinkingBudget, parser_state: chat_mod.StreamState) bool {
+        if (self.hard_limit == 0 or self.forced_closed) return false;
+        if (parser_state != .reasoning) return false;
+        if (self.reasoning_tokens >= self.hard_limit) return true;
+        if (self.reasoning_tokens >= self.soft_limit and self.last_was_boundary) return true;
+        return false;
+    }
+};
 
 fn sendContextLengthExceeded(fd: i32, allocator: std.mem.Allocator, prompt_tokens: usize, max_ctx: u32, cors_origin: ?[]const u8) void {
     var msg_buf: [192]u8 = undefined;
@@ -1604,6 +1675,11 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     var enable_thinking: ?bool = getOptBool(obj, "enable_thinking");
     var reasoning_effort: ?[]const u8 = getOptString(obj, "reasoning_effort");
     var preserve_thinking = true;
+    var req_thinking_budget: ?u32 = st.cfg.default_thinking_budget;
+    if (opts_map) |om| {
+        if (getOptU32(om, "thinking_budget")) |tb| req_thinking_budget = tb;
+    }
+    if (getOptU32(obj, "thinking_budget")) |tb| req_thinking_budget = tb;
     if (obj.get("think")) |tv| {
         if (tv == .bool) {
             enable_thinking = tv.bool;
@@ -1616,6 +1692,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             if (getOptBool(ctk.object, "enable_thinking")) |b| enable_thinking = b;
             if (getOptString(ctk.object, "reasoning_effort")) |s| reasoning_effort = s;
             if (getOptBool(ctk.object, "preserve_thinking")) |b| preserve_thinking = b;
+            if (getOptU32(ctk.object, "thinking_budget")) |tb| req_thinking_budget = tb;
         }
     }
 
@@ -1625,6 +1702,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     var prompt_ids: []u32 = &.{};
     var sys_end: usize = 0;
     var starts_in_reasoning = false;
+    var effective_effort: chat_mod.Effort = .off;
 
     if (is_raw_completions) {
         const pv = obj.get("prompt") orelse {
@@ -1689,6 +1767,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         prompt_ids = rendered.ids;
         sys_end = rendered.sys_end;
         starts_in_reasoning = rendered.starts_in_reasoning;
+        effective_effort = rendered.effort;
     } else {
         const msgs_val = obj.get("messages") orelse {
             sendJsonError(fd, allocator, "400 Bad Request", "Missing 'messages'", cors);
@@ -1710,6 +1789,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         prompt_ids = rendered.ids;
         sys_end = rendered.sys_end;
         starts_in_reasoning = rendered.starts_in_reasoning;
+        effective_effort = rendered.effort;
     }
     defer allocator.free(prompt_ids);
 
@@ -2007,6 +2087,17 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     var parser = chat_mod.Qwen4StreamParser.init(allocator, st.tok, tools_val, starts_in_reasoning);
     defer parser.deinit();
 
+    const avail_ctx_tokens: u32 = if (prompt_ids.len < st.engine.maxCtx())
+        @intCast(st.engine.maxCtx() - prompt_ids.len)
+    else
+        0;
+    var think_budget = ThinkingBudget.init(
+        starts_in_reasoning,
+        effective_effort,
+        @min(max_tokens, avail_ctx_tokens),
+        req_thinking_budget,
+    );
+
     var finish_reason: []const u8 = "length";
     var completion_tokens: u32 = 0;
     var client_disconnected = false;
@@ -2170,6 +2261,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             &finish_reason,
             &client_disconnected,
         );
+        think_budget.observeEmitted(cur_tok, parser.state, st.tok.tokenBytes(cur_tok));
     }
 
     // 2. Decode loop: 1-submit fused MTP S=2 (greedy OR lossless Leviathan/Chen temperature) or plain S=1!
@@ -2188,13 +2280,17 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     client_disconnected = true;
                     break;
                 }
+                const force_think_end = think_budget.shouldForceClose(parser.state);
                 if (st.engine.curPos() + 2 > st.engine.maxCtx() or st.engine.curMtpPos() + 2 > st.engine.maxCtx()) {
                     if (st.engine.curPos() >= st.engine.maxCtx()) break;
                     const r = st.engine.stepOnePlain(anchor) catch {
                         decode_failed = true;
                         break;
                     };
-                    const next_t: u32 = if (s_cfg.isGreedy()) r.next_tok else blk: {
+                    const next_t: u32 = if (force_think_end) blk_ft: {
+                        think_budget.forced_closed = true;
+                        break :blk_ft tok_mod.TOK_THINK_END;
+                    } else if (s_cfg.isGreedy()) r.next_tok else blk: {
                         const d = st.engine.buildDistForSlot(0, s_cfg, null) catch {
                             decode_failed = true;
                             break;
@@ -2202,6 +2298,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                         break :blk d.sample(&rng);
                     };
                     stop_hit = emitToken(next_t, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                    think_budget.observeEmitted(next_t, parser.state, st.tok.tokenBytes(next_t));
                     break;
                 }
 
@@ -2211,18 +2308,59 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     break;
                 };
 
-                if (s_cfg.isGreedy()) {
+                if (force_think_end) {
+                    think_budget.forced_closed = true;
+                    if (cur_draft == tok_mod.TOK_THINK_END) {
+                        st.engine.commitFastAccept(pos0);
+                        stop_hit = emitToken(cur_draft, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                        think_budget.observeEmitted(cur_draft, parser.state, st.tok.tokenBytes(cur_draft));
+                        if (!stop_hit and completion_tokens < max_tokens) {
+                            const tok1: u32 = if (s_cfg.isGreedy()) vr.tok1 else blk_t1: {
+                                const p1 = st.engine.buildDistForSlot(1, s_cfg, null) catch {
+                                    decode_failed = true;
+                                    break;
+                                };
+                                break :blk_t1 p1.sample(&rng);
+                            };
+                            stop_hit = emitToken(tok1, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                            think_budget.observeEmitted(tok1, parser.state, st.tok.tokenBytes(tok1));
+                            anchor = tok1;
+                            if (!stop_hit and completion_tokens < max_tokens) {
+                                cur_draft = if (tok1 == vr.tok1)
+                                    vr.spec_next_draft
+                                else
+                                    (st.engine.mtpRedraftSlot1(pos0 + 1, tok1) catch {
+                                        decode_failed = true;
+                                        break;
+                                    });
+                            }
+                        }
+                    } else {
+                        const bonus: u32 = tok_mod.TOK_THINK_END;
+                        stop_hit = emitToken(bonus, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                        think_budget.observeEmitted(bonus, parser.state, st.tok.tokenBytes(bonus));
+                        const want_more = !stop_hit and completion_tokens < max_tokens;
+                        cur_draft = st.engine.mtpRollbackAndDraft(pos0, bonus, want_more) catch {
+                            decode_failed = true;
+                            break;
+                        };
+                        anchor = bonus;
+                    }
+                } else if (s_cfg.isGreedy()) {
                     if (vr.tok0 == cur_draft) {
                         st.engine.commitFastAccept(pos0);
                         stop_hit = emitToken(cur_draft, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                        think_budget.observeEmitted(cur_draft, parser.state, st.tok.tokenBytes(cur_draft));
                         if (!stop_hit and completion_tokens < max_tokens) {
                             stop_hit = emitToken(vr.tok1, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                            think_budget.observeEmitted(vr.tok1, parser.state, st.tok.tokenBytes(vr.tok1));
                         }
                         anchor = vr.tok1;
                         cur_draft = vr.spec_next_draft;
                     } else {
                         const bonus = vr.tok0;
                         stop_hit = emitToken(bonus, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                        think_budget.observeEmitted(bonus, parser.state, st.tok.tokenBytes(bonus));
                         const want_more = !stop_hit and completion_tokens < max_tokens;
                         cur_draft = st.engine.mtpRollbackAndDraft(pos0, bonus, want_more) catch {
                             decode_failed = true;
@@ -2242,6 +2380,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     if (accepted) {
                         st.engine.commitFastAccept(pos0);
                         stop_hit = emitToken(cur_draft, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                        think_budget.observeEmitted(cur_draft, parser.state, st.tok.tokenBytes(cur_draft));
                         if (!stop_hit and completion_tokens < max_tokens) {
                             const p1 = st.engine.buildDistForSlot(1, s_cfg, null) catch {
                                 decode_failed = true;
@@ -2249,6 +2388,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                             };
                             const tok1 = p1.sample(&rng);
                             stop_hit = emitToken(tok1, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                            think_budget.observeEmitted(tok1, parser.state, st.tok.tokenBytes(tok1));
                             anchor = tok1;
                             if (!stop_hit and completion_tokens < max_tokens) {
                                 cur_draft = if (tok1 == vr.tok1)
@@ -2263,6 +2403,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     } else {
                         const bonus = sampler.sampleExcluding(&p0, cur_draft, &rng);
                         stop_hit = emitToken(bonus, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                        think_budget.observeEmitted(bonus, parser.state, st.tok.tokenBytes(bonus));
                         const want_more = !stop_hit and completion_tokens < max_tokens;
                         cur_draft = st.engine.mtpRollbackAndDraft(pos0, bonus, want_more) catch {
                             decode_failed = true;
@@ -2279,11 +2420,15 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     break;
                 }
                 if (st.engine.curPos() >= st.engine.maxCtx()) break;
+                const force_think_end = think_budget.shouldForceClose(parser.state);
                 const r = st.engine.stepOnePlain(cur_tok) catch {
                     decode_failed = true;
                     break;
                 };
-                const next_t: u32 = if (s_cfg.isGreedy()) r.next_tok else blk: {
+                const next_t: u32 = if (force_think_end) blk_ft: {
+                    think_budget.forced_closed = true;
+                    break :blk_ft tok_mod.TOK_THINK_END;
+                } else if (s_cfg.isGreedy()) r.next_tok else blk: {
                     const d = st.engine.buildDistForSlot(0, s_cfg, if (s_cfg.hasPenalties()) &seen_counts else null) catch {
                         decode_failed = true;
                         break;
@@ -2292,6 +2437,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                 };
                 cur_tok = next_t;
                 stop_hit = emitToken(cur_tok, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, s_cfg.hasPenalties(), &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                think_budget.observeEmitted(cur_tok, parser.state, st.tok.tokenBytes(cur_tok));
             }
         }
     }
@@ -2359,8 +2505,13 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     st.last_tok_s = dec_tps;
     st.last_prompt_tokens = prompt_ids.len;
     st.last_cached_tokens = reported_cached_tokens;
+    var tc_note_buf: [32]u8 = undefined;
+    const tc_note: []const u8 = if (think_budget.forced_closed)
+        (std.fmt.bufPrint(&tc_note_buf, " think_cap={d}", .{think_budget.reasoning_tokens}) catch "")
+    else
+        "";
     if (arch_restore.backend != .none) {
-        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}, arch={s} {d:.1}ms) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}\n", .{
+        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}, arch={s} {d:.1}ms) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}{s}\n", .{
             st.req_counter,
             @tagName(mode),
             prompt_ids.len,
@@ -2371,9 +2522,10 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             completion_tokens,
             dec_tps,
             finish_reason,
+            tc_note,
         });
     } else {
-        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}\n", .{
+        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}{s}\n", .{
             st.req_counter,
             @tagName(mode),
             prompt_ids.len,
@@ -2382,6 +2534,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             completion_tokens,
             dec_tps,
             finish_reason,
+            tc_note,
         });
     }
 
@@ -2993,6 +3146,10 @@ pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void 
             if (i + 1 >= args.len) return error.MissingFlagValue;
             i += 1;
             cfg.default_temp = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, a, "--thinking-budget")) {
+            if (i + 1 >= args.len) return error.MissingFlagValue;
+            i += 1;
+            cfg.default_thinking_budget = try std.fmt.parseInt(u32, args[i], 10);
         } else {
             std.debug.print("unexpected argument: {s}\n", .{a});
             return error.UnexpectedArgument;
@@ -3065,4 +3222,45 @@ test "HTTP header validation, exact JSON media type, and streaming stop holdback
     try std.testing.expect(!isShutdownInterrupted(false, 16384, 16384, 31000, 131072, true));
     try std.testing.expect(!isShutdownInterrupted(false, 262, 16384, 131072, 131072, true));
     try std.testing.expect(!isShutdownInterrupted(false, 262, 16384, 15760, 131072, false));
+}
+
+test "ThinkingBudget reserves answer runway and closes cleanly at sentence/newline or hard limit" {
+    // Default high effort @ 16384 -> 4096 reserved for answer, 12288 hard / 12224 soft
+    var tb_hi = ThinkingBudget.init(true, .high, 16384, null);
+    try std.testing.expectEqual(@as(u32, 12288), tb_hi.hard_limit);
+    try std.testing.expectEqual(@as(u32, 12224), tb_hi.soft_limit);
+    try std.testing.expect(!tb_hi.shouldForceClose(.reasoning));
+
+    // Default low effort @ 16384 -> capped at 4096
+    const tb_lo = ThinkingBudget.init(true, .low, 16384, null);
+    try std.testing.expectEqual(@as(u32, 4096), tb_lo.hard_limit);
+
+    // Default xhigh effort @ 16384 -> 2048 reserved for answer, 14336 hard
+    const tb_xhi = ThinkingBudget.init(true, .xhigh, 16384, null);
+    try std.testing.expectEqual(@as(u32, 14336), tb_xhi.hard_limit);
+
+    // Disabled for tiny smoke tests (< 512) unless explicitly requested, or when effort == .off, or explicit 0
+    try std.testing.expectEqual(@as(u32, 0), ThinkingBudget.init(true, .high, 128, null).hard_limit);
+    try std.testing.expectEqual(@as(u32, 0), ThinkingBudget.init(false, .high, 16384, null).hard_limit);
+    try std.testing.expectEqual(@as(u32, 0), ThinkingBudget.init(true, .off, 16384, null).hard_limit);
+    try std.testing.expectEqual(@as(u32, 0), ThinkingBudget.init(true, .high, 16384, 0).hard_limit);
+
+    // Explicit small budget closes at sentence boundary within soft grace window, or hard limit otherwise
+    var tb_exp = ThinkingBudget.init(true, .high, 200, 16);
+    try std.testing.expectEqual(@as(u32, 16), tb_exp.hard_limit);
+    try std.testing.expectEqual(@as(u32, 12), tb_exp.soft_limit);
+    for (0..11) |_| tb_exp.observeEmitted(100, .reasoning, "word ");
+    try std.testing.expect(!tb_exp.shouldForceClose(.reasoning));
+    tb_exp.observeEmitted(101, .reasoning, "done. ");
+    try std.testing.expect(tb_exp.shouldForceClose(.reasoning));
+    try std.testing.expect(!tb_exp.shouldForceClose(.normal));
+    tb_exp.forced_closed = true;
+    try std.testing.expect(!tb_exp.shouldForceClose(.reasoning));
+
+    // Without punctuation/newline, triggers at hard limit
+    var tb_hard = ThinkingBudget.init(true, .high, 200, 16);
+    for (0..15) |_| tb_hard.observeEmitted(100, .reasoning, "abc");
+    try std.testing.expect(!tb_hard.shouldForceClose(.reasoning));
+    tb_hard.observeEmitted(100, .reasoning, "abc");
+    try std.testing.expect(tb_hard.shouldForceClose(.reasoning));
 }
