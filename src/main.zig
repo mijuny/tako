@@ -12,6 +12,7 @@ const nv_memory = hal.nv_memory;
 const nv3 = @import("nv3_cli.zig");
 const nv4 = @import("nv4_cli.zig");
 const nv5_qwen4 = @import("qwen4_cli.zig");
+const mistral5_cli = @import("mistral5_cli.zig");
 const server = @import("server.zig");
 const amd_cli = @import("amd_cli.zig");
 const tako_cache = @import("pack/tako_cache.zig");
@@ -387,6 +388,10 @@ pub fn main(init: std.process.Init) !void {
         try nv5_qwen4.cmdQwen4Gen(allocator, args[2..]);
         return;
     }
+    if (std.mem.eql(u8, cmd, "mistral5-gen")) {
+        try mistral5_cli.cmdMistral5Gen(allocator, args[2..]);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "qwen4-mtp")) {
         try nv5_qwen4.cmdQwen4Mtp(allocator, args[2..]);
         return;
@@ -488,10 +493,16 @@ test {
     _ = hal;
     _ = nv_abi;
     _ = server;
+    _ = @import("tokenizer.zig");
+    _ = @import("mistral_chat_template.zig");
     _ = @import("sampler.zig");
     _ = amd_cli;
     _ = tako_cache;
+    _ = @import("weights.zig");
     _ = cpu_moe;
+    _ = @import("kernels/cpu/moe_mxfp4_simd.zig");
+    _ = @import("models/mistral5_nv.zig");
+    _ = @import("kernels/nv/registry.zig");
     _ = @import("models/nv_expert_tier.zig");
     _ = @import("models/kv_archive.zig");
 }

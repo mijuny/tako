@@ -25,6 +25,7 @@ pub const TensorGpu = struct {
     is_vram: bool = false,
     folded_one: bool = false,
     slab_off: u64 = 0,
+    scale_addr: u64 = 0, // Non-zero when quantized on-load to block-32 FP8 E4M3FN + UE8M0
 };
 
 pub fn bf16ToF32(b: u16) f32 {
@@ -36,6 +37,92 @@ pub fn f32ToBf16(v: f32) u16 {
     const lsb = (bits >> 16) & 1;
     const rounded = bits +% (0x7FFF +% lsb);
     return @truncate(rounded >> 16);
+}
+
+/// Exact OCP FP8 E4M3FN -> IEEE-754 float32 (mirrors GPU `fp8_e4m3_to_f32`).
+pub fn fp8E4m3ToF32(b: u8) f32 {
+    const u: u32 = b;
+    const sign = (u & 0x80) << 24;
+    const exp = (u >> 3) & 0xF;
+    const mant = u & 7;
+    if (exp != 0) {
+        return @bitCast(sign | ((exp + 120) << 23) | (mant << 20));
+    }
+    const sub: f32 = @as(f32, @floatFromInt(mant)) * 0.001953125;
+    return @bitCast(sign | @as(u32, @bitCast(sub)));
+}
+
+/// Exact IEEE-754 float32 -> OCP FP8 E4M3FN (round-to-nearest-even, never emits NaN 0x7F/0xFF).
+pub inline fn f32ToFp8E4m3Fn(v: f32) u8 {
+    const bits: u32 = @bitCast(v);
+    const sign: u8 = @intCast((bits >> 24) & 0x80);
+    const abs_bits: u32 = bits & 0x7FFF_FFFF;
+    const abs_v: f32 = @bitCast(abs_bits);
+    if (abs_v == 0.0 or std.math.isNan(abs_v)) return sign;
+    if (abs_v >= 448.0) return sign | 0x7E;
+    if (abs_v < 0.015625) {
+        // Subnormal: multiples of 2^-9 with round-to-nearest-even
+        const scaled = abs_v * 512.0;
+        const fl = @floor(scaled);
+        const frac = scaled - fl;
+        var qi: u32 = @intFromFloat(fl);
+        if (frac > 0.5 or (frac == 0.5 and (qi & 1) == 1)) qi += 1;
+        if (qi >= 8) return sign | 0x08;
+        return sign | @as(u8, @intCast(qi));
+    }
+    const f_exp: i32 = @intCast((abs_bits >> 23) & 0xFF);
+    const f_mant: u32 = abs_bits & 0x7F_FFFF;
+    const lsb: u32 = (f_mant >> 20) & 1;
+    const rounded: u32 = f_mant + (0x7_FFFF + lsb);
+    var e4: u32 = @intCast(f_exp - 120);
+    var m3: u32 = rounded >> 20;
+    if (m3 == 8) {
+        m3 = 0;
+        e4 += 1;
+    }
+    if (e4 > 15 or (e4 == 15 and m3 > 6)) return sign | 0x7E;
+    return sign | @as(u8, @intCast((e4 << 3) | m3));
+}
+
+/// Quantize a row-major BF16 `[M, K]` matrix (`K % 32 == 0`) into contiguous block-32 OCP FP8 E4M3FN
+/// weights (`dst_fp8[M * K]`) and `UE8M0` scales (`dst_scales[M * (K/32)]`).
+/// Rejects non-finite (NaN/Inf) source weights and reads BF16 bytes safely without alignment assumptions.
+pub fn quantizeBf16ToFp8Block32(src_bf16_bytes: []const u8, dst_fp8: []u8, dst_scales: []u8) !void {
+    if ((src_bf16_bytes.len & 63) != 0) return error.InvalidBlockSize;
+    const n_elems = src_bf16_bytes.len >> 1;
+    const n_blocks = n_elems >> 5;
+    if (dst_fp8.len != n_elems or dst_scales.len != n_blocks) return error.BufferLengthMismatch;
+
+    for (0..n_blocks) |blk| {
+        const base = blk << 5;
+        var vals: [32]f32 = undefined;
+        var amax: f32 = 0.0;
+        for (0..32) |i| {
+            const byte_off = (base + i) << 1;
+            const raw_u16 = std.mem.readInt(u16, src_bf16_bytes[byte_off..][0..2], .little);
+            const v = bf16ToF32(raw_u16);
+            if (!std.math.isFinite(v)) return error.NonFiniteWeight;
+            vals[i] = v;
+            const av = @abs(v);
+            if (av > amax) amax = av;
+        }
+        if (amax == 0.0) {
+            dst_scales[blk] = 0;
+            @memset(dst_fp8[base .. base + 32], 0);
+            continue;
+        }
+        const need: f32 = amax * (1.0 / 448.0);
+        const nbits: u32 = @bitCast(need);
+        var s_exp: u32 = (nbits >> 23) & 0xFF;
+        if ((nbits & 0x7F_FFFF) != 0) s_exp += 1;
+        if (s_exp < 1) s_exp = 1;
+        if (s_exp > 254) s_exp = 254;
+        dst_scales[blk] = @intCast(s_exp);
+        const inv_scale: f32 = @bitCast((254 - s_exp) << 23);
+        for (0..32) |i| {
+            dst_fp8[base + i] = f32ToFp8E4m3Fn(vals[i] * inv_scale);
+        }
+    }
 }
 
 pub fn readAllFileLinux(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -314,10 +401,26 @@ pub const WeightStore = struct {
         fold_one_pred: ?FoldPredicate,
         host_only_pred: ?HostOnlyPredicate,
     ) !usize {
-        const idx_path = try std.fmt.allocPrint(self.allocator, "{s}/model.safetensors.index.json", .{model_dir});
-        defer self.allocator.free(idx_path);
+        return self.loadShardedDirEx(model_dir, skip_prefixes, skip_substrs, fold_one_pred, host_only_pred, null);
+    }
 
-        const idx_bytes = try readAllFileLinux(self.allocator, idx_path);
+    pub fn loadShardedDirEx(
+        self: *WeightStore,
+        model_dir: []const u8,
+        skip_prefixes: []const []const u8,
+        skip_substrs: []const []const u8,
+        fold_one_pred: ?FoldPredicate,
+        host_only_pred: ?HostOnlyPredicate,
+        fp8_quant_pred: ?HostOnlyPredicate,
+    ) !usize {
+        const idx_path_model = try std.fmt.allocPrint(self.allocator, "{s}/model.safetensors.index.json", .{model_dir});
+        defer self.allocator.free(idx_path_model);
+
+        const idx_bytes = readAllFileLinux(self.allocator, idx_path_model) catch blk: {
+            const idx_path_cons = try std.fmt.allocPrint(self.allocator, "{s}/consolidated.safetensors.index.json", .{model_dir});
+            defer self.allocator.free(idx_path_cons);
+            break :blk try readAllFileLinux(self.allocator, idx_path_cons);
+        };
         defer self.allocator.free(idx_bytes);
 
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, idx_bytes, .{});
@@ -400,32 +503,65 @@ pub const WeightStore = struct {
                     const src = sf.tensorBytes(t);
                     const fold_one = if (fold_one_pred) |pred| pred(t.name) else false;
                     const host_only = if (host_only_pred) |pred| pred(t.name) else false;
+                    const do_fp8 = !fold_one and !host_only and
+                        (if (fp8_quant_pred) |pred| pred(t.name) else false) and
+                        std.mem.eql(u8, t.dtype, "BF16") and t.shape.len == 2 and (t.shape[1] % 32) == 0;
 
                     var gpu_addr: u64 = 0;
+                    var scale_addr: u64 = 0;
                     var t_slab_idx: u16 = 0;
                     var t_slab_off: u64 = 0;
                     var t_is_vram: bool = false;
+                    var stored_bytes: u64 = src.len;
 
-                    if (self.vram_budget_bytes > 0 and !host_only) {
-                        if (try self.allocVramAndUpload(&staging, src, fold_one)) |vs| {
-                            gpu_addr = vs.addr;
-                            t_slab_idx = vs.slab_idx;
-                            t_slab_off = vs.slab_off;
-                            t_is_vram = true;
+                    if (do_fp8) {
+                        const n_elems: usize = src.len >> 1;
+                        const n_blocks: usize = n_elems >> 5;
+                        const s_off: usize = std.mem.alignForward(usize, n_elems, 256);
+                        const packed_len: usize = s_off + n_blocks;
+                        const tmp = try self.allocator.alloc(u8, packed_len);
+                        defer self.allocator.free(tmp);
+                        @memset(tmp[n_elems..s_off], 0);
+                        try quantizeBf16ToFp8Block32(src, tmp[0..n_elems], tmp[s_off .. s_off + n_blocks]);
+                        if (self.vram_budget_bytes > 0) {
+                            if (try self.allocVramAndUpload(&staging, tmp, false)) |vs| {
+                                gpu_addr = vs.addr;
+                                scale_addr = vs.addr + s_off;
+                                t_slab_idx = vs.slab_idx;
+                                t_slab_off = vs.slab_off;
+                                t_is_vram = true;
+                            }
                         }
-                    }
-                    if (gpu_addr == 0) {
-                        const hs = try self.allocHostAndCopy(src, fold_one);
-                        gpu_addr = hs.addr;
-                        t_slab_idx = hs.slab_idx;
-                        t_slab_off = hs.slab_off;
+                        if (gpu_addr == 0) {
+                            const hs = try self.allocHostAndCopy(tmp, false);
+                            gpu_addr = hs.addr;
+                            scale_addr = hs.addr + s_off;
+                            t_slab_idx = hs.slab_idx;
+                            t_slab_off = hs.slab_off;
+                        }
+                        stored_bytes = packed_len;
+                    } else {
+                        if (self.vram_budget_bytes > 0 and !host_only) {
+                            if (try self.allocVramAndUpload(&staging, src, fold_one)) |vs| {
+                                gpu_addr = vs.addr;
+                                t_slab_idx = vs.slab_idx;
+                                t_slab_off = vs.slab_off;
+                                t_is_vram = true;
+                            }
+                        }
+                        if (gpu_addr == 0) {
+                            const hs = try self.allocHostAndCopy(src, fold_one);
+                            gpu_addr = hs.addr;
+                            t_slab_idx = hs.slab_idx;
+                            t_slab_off = hs.slab_off;
+                        }
                     }
                     sf.releaseTensorPages(t);
 
                     try self.owned_keys.ensureUnusedCapacity(self.allocator, 2);
                     const key_copy = try self.allocator.dupe(u8, t.name);
                     self.owned_keys.appendAssumeCapacity(key_copy);
-                    const dt_copy = try self.allocator.dupe(u8, t.dtype);
+                    const dt_copy = try self.allocator.dupe(u8, if (do_fp8) "F8_E4M3" else t.dtype);
                     self.owned_keys.appendAssumeCapacity(dt_copy);
 
                     var shape: [4]u64 = .{ 0, 0, 0, 0 };
@@ -434,7 +570,7 @@ pub const WeightStore = struct {
 
                     try self.map.put(key_copy, .{
                         .addr = gpu_addr,
-                        .bytes = src.len,
+                        .bytes = stored_bytes,
                         .dtype = dt_copy,
                         .shape = shape,
                         .ndim = @intCast(nd),
@@ -442,6 +578,7 @@ pub const WeightStore = struct {
                         .is_vram = t_is_vram,
                         .folded_one = fold_one,
                         .slab_off = t_slab_off,
+                        .scale_addr = scale_addr,
                     });
                     total += 1;
                 }
@@ -646,3 +783,39 @@ pub const WeightStore = struct {
         return total;
     }
 };
+
+test "OCP FP8 E4M3FN + UE8M0 block-32 quantization exactness" {
+    try std.testing.expectEqual(@as(u8, 0x38), f32ToFp8E4m3Fn(1.0));
+    try std.testing.expectEqual(@as(f32, 1.0), fp8E4m3ToF32(0x38));
+    try std.testing.expectEqual(@as(u8, 0x7E), f32ToFp8E4m3Fn(448.0));
+    try std.testing.expectEqual(@as(f32, 448.0), fp8E4m3ToF32(0x7E));
+    try std.testing.expectEqual(@as(u8, 0xBE), f32ToFp8E4m3Fn(-1.75));
+    try std.testing.expectEqual(@as(f32, -1.75), fp8E4m3ToF32(0xBE));
+    try std.testing.expectEqual(@as(u8, 0x08), f32ToFp8E4m3Fn(0.015625));
+    try std.testing.expectEqual(@as(f32, 0.015625), fp8E4m3ToF32(0x08));
+    try std.testing.expectEqual(@as(u8, 0x01), f32ToFp8E4m3Fn(0.001953125));
+    try std.testing.expectEqual(@as(f32, 0.001953125), fp8E4m3ToF32(0x01));
+
+    var bf16_row: [32]u16 = undefined;
+    for (0..32) |i| {
+        const v: f32 = (@as(f32, @floatFromInt(i)) - 15.5) * 0.03125;
+        bf16_row[i] = f32ToBf16(v);
+    }
+    var fp8_out: [32]u8 = undefined;
+    var sc_out: [1]u8 = undefined;
+    try quantizeBf16ToFp8Block32(std.mem.sliceAsBytes(&bf16_row), &fp8_out, &sc_out);
+    const sc: f32 = @bitCast(@as(u32, sc_out[0]) << 23);
+    for (0..32) |i| {
+        const orig = bf16ToF32(bf16_row[i]);
+        const dec = fp8E4m3ToF32(fp8_out[i]) * sc;
+        try std.testing.expect(@abs(dec - orig) <= @max(@abs(orig) * 0.07, 1e-4));
+    }
+
+    // Odd-byte unaligned slice must work safely without UB, and NaN must be rejected
+    var odd_buf: [65]u8 = undefined;
+    @memcpy(odd_buf[1..65], std.mem.sliceAsBytes(&bf16_row));
+    try quantizeBf16ToFp8Block32(odd_buf[1..65], &fp8_out, &sc_out);
+    odd_buf[1] = 0xC0;
+    odd_buf[2] = 0x7F; // BF16 quiet NaN (0x7FC0 LE)
+    try std.testing.expectError(error.NonFiniteWeight, quantizeBf16ToFp8Block32(odd_buf[1..65], &fp8_out, &sc_out));
+}

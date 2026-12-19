@@ -21,6 +21,29 @@ pub const TOK_TOOL_CALL_END: u32 = 248059;
 pub const TOK_THINK: u32 = 248068;
 pub const TOK_THINK_END: u32 = 248069;
 
+// Mistral 5 / Tekken v15 control token IDs (rank < 1000)
+pub const TEKKEN_UNK: u32 = 0;
+pub const TEKKEN_BOS: u32 = 1;
+pub const TEKKEN_EOS: u32 = 2;
+pub const TEKKEN_INST: u32 = 3;
+pub const TEKKEN_INST_END: u32 = 4;
+pub const TEKKEN_AVAILABLE_TOOLS: u32 = 5;
+pub const TEKKEN_AVAILABLE_TOOLS_END: u32 = 6;
+pub const TEKKEN_TOOL_RESULTS: u32 = 7;
+pub const TEKKEN_TOOL_RESULTS_END: u32 = 8;
+pub const TEKKEN_TOOL_CALLS: u32 = 9;
+pub const TEKKEN_IMG: u32 = 10;
+pub const TEKKEN_PAD: u32 = 11;
+pub const TEKKEN_SYSTEM_PROMPT: u32 = 17;
+pub const TEKKEN_SYSTEM_PROMPT_END: u32 = 18;
+pub const TEKKEN_TOOL_CONTENT: u32 = 19;
+pub const TEKKEN_ARGS: u32 = 32;
+pub const TEKKEN_CALL_ID: u32 = 33;
+pub const TEKKEN_THINK: u32 = 34;
+pub const TEKKEN_THINK_END: u32 = 35;
+pub const TEKKEN_MODEL_SETTINGS: u32 = 36;
+pub const TEKKEN_MODEL_SETTINGS_END: u32 = 37;
+
 pub const NamedSpecial = struct {
     id: u32,
     text: []const u8,
@@ -248,12 +271,12 @@ inline fn isO200kLower(cp: u21) bool {
 fn matchO200kAlt1Core(text: []const u8, start: usize) ?usize {
     // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
     var p = start;
-    var last_b_in_a: ?usize = null;
+    var last_b_end: ?usize = null;
     while (p < text.len) {
         const ch = decodeUtf8At(text, p);
         if (!isO200kUpper(ch.cp)) break;
-        if (isO200kLower(ch.cp)) last_b_in_a = p;
         p += ch.len;
+        if (isO200kLower(ch.cp)) last_b_end = p;
     }
     if (p < text.len) {
         const ch = decodeUtf8At(text, p);
@@ -267,8 +290,8 @@ fn matchO200kAlt1Core(text: []const u8, start: usize) ?usize {
             return matchContractionEnd(text, p) orelse p;
         }
     }
-    if (last_b_in_a != null) {
-        return matchContractionEnd(text, p) orelse p;
+    if (last_b_end) |bt| {
+        return matchContractionEnd(text, bt) orelse bt;
     }
     return null;
 }
@@ -365,6 +388,131 @@ pub fn nextPretokenEndO200k(text: []const u8, pos: usize) usize {
     return pos + ch0.len;
 }
 
+fn matchTekkenAlt1Core(text: []const u8, start: usize) ?usize {
+    // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+    var p = start;
+    var last_b_end: ?usize = null;
+    while (p < text.len) {
+        const ch = decodeUtf8At(text, p);
+        if (!isO200kUpper(ch.cp)) break;
+        p += ch.len;
+        if (isO200kLower(ch.cp)) last_b_end = p;
+    }
+    if (p < text.len) {
+        const ch = decodeUtf8At(text, p);
+        if (isO200kLower(ch.cp)) {
+            p += ch.len;
+            while (p < text.len) {
+                const c2 = decodeUtf8At(text, p);
+                if (!isO200kLower(c2.cp)) break;
+                p += c2.len;
+            }
+            return p;
+        }
+    }
+    return last_b_end;
+}
+
+fn matchTekkenAlt2Core(text: []const u8, start: usize) ?usize {
+    // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+    if (start >= text.len) return null;
+    const ch0 = decodeUtf8At(text, start);
+    if (!isO200kUpper(ch0.cp)) return null;
+    var p = start + ch0.len;
+    while (p < text.len) {
+        const ch = decodeUtf8At(text, p);
+        if (!isO200kUpper(ch.cp)) break;
+        p += ch.len;
+    }
+    while (p < text.len) {
+        const ch = decodeUtf8At(text, p);
+        if (!isO200kLower(ch.cp)) break;
+        p += ch.len;
+    }
+    return p;
+}
+
+/// Exact pure-Zig scanner for Mistral 5 Tekken v15 pre-tokenizer regex:
+/// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+/// |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+/// |\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
+/// | ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+pub fn nextPretokenEndTekken(text: []const u8, pos: usize) usize {
+    if (pos >= text.len) return text.len;
+    const ch0 = decodeUtf8At(text, pos);
+    const can_prefix = (ch0.cp != '\r' and ch0.cp != '\n' and !utbl.isLetter(ch0.cp) and !utbl.isNumber(ch0.cp));
+
+    // Branch 1: optional non-\r\n\p{L}\p{N} prefix + A* B+
+    if (can_prefix) {
+        if (matchTekkenAlt1Core(text, pos + ch0.len)) |end| return end;
+    }
+    if (matchTekkenAlt1Core(text, pos)) |end| return end;
+
+    // Branch 2: optional non-\r\n\p{L}\p{N} prefix + A+ B*
+    if (can_prefix) {
+        if (matchTekkenAlt2Core(text, pos + ch0.len)) |end| return end;
+    }
+    if (matchTekkenAlt2Core(text, pos)) |end| return end;
+
+    // Branch 3: right-to-left 3-digit grouping: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
+    if (utbl.isNumber(ch0.cp)) {
+        var scan = pos;
+        var total_digits: usize = 0;
+        while (scan < text.len) {
+            const ch = decodeUtf8At(text, scan);
+            if (!utbl.isNumber(ch.cp)) break;
+            scan += ch.len;
+            total_digits += 1;
+        }
+        const take = ((total_digits - 1) % 3) + 1;
+        var p = pos;
+        for (0..take) |_| {
+            const ch = decodeUtf8At(text, p);
+            p += ch.len;
+        }
+        return p;
+    }
+
+    // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    {
+        var p = pos;
+        if (text[p] == ' ') p += 1;
+        if (p < text.len) {
+            const c_start = decodeUtf8At(text, p);
+            if (!utbl.isSpace(c_start.cp) and !utbl.isLetter(c_start.cp) and !utbl.isNumber(c_start.cp)) {
+                p += c_start.len;
+                while (p < text.len) {
+                    const ch = decodeUtf8At(text, p);
+                    if (utbl.isSpace(ch.cp) or utbl.isLetter(ch.cp) or utbl.isNumber(ch.cp)) break;
+                    p += ch.len;
+                }
+                while (p < text.len and (text[p] == '\r' or text[p] == '\n' or text[p] == '/')) : (p += 1) {}
+                return p;
+            }
+        }
+    }
+
+    // Branches 5, 6, 7: whitespace runs (\s*[\r\n]+ | \s+(?!\S) | \s+)
+    if (utbl.isSpace(ch0.cp)) {
+        var ws_end = pos;
+        var last_ws_start = pos;
+        var last_nl_end: ?usize = null;
+        while (ws_end < text.len) {
+            const ch = decodeUtf8At(text, ws_end);
+            if (!utbl.isSpace(ch.cp)) break;
+            last_ws_start = ws_end;
+            ws_end += ch.len;
+            if (ch.cp == '\r' or ch.cp == '\n') last_nl_end = ws_end;
+        }
+        if (last_nl_end) |nl_end| return nl_end;
+        if (ws_end == text.len) return ws_end;
+        if (last_ws_start > pos) return last_ws_start;
+        return ws_end;
+    }
+
+    return pos + ch0.len;
+}
+
 /// Build the inverse GPT-2 ByteLevel Unicode-to-byte table (codepoints 0..0x143 -> raw byte).
 fn buildByteLevelInvLut() [0x144]u8 {
     var inv = [_]u8{0} ** 0x144;
@@ -413,6 +561,7 @@ fn decodeByteLevel(dst: []u8, utf8_tok: []const u8) ![]u8 {
 pub const PreTokKind = enum {
     qwen4,
     o200k,
+    tekken,
 };
 
 pub const Tokenizer = struct {
@@ -420,7 +569,7 @@ pub const Tokenizer = struct {
     arena: std.heap.ArenaAllocator,
     /// Raw byte slices for all vocab tokens (base BPE bytes + special UTF-8)
     id_to_bytes: [][]const u8,
-    /// Base BPE byte sequence -> token id (for tiktoken: also the merge rank)
+    /// Base BPE byte sequence -> token id (for tiktoken/tekken: monotonically tracks merge rank)
     ranks: std.StringHashMapUnmanaged(u32),
     /// Optional HF BPE explicit merge pair ranks: (left_id << 32 | right_id) -> merge_rank
     pair_ranks: ?std.AutoHashMapUnmanaged(u64, u32) = null,
@@ -430,6 +579,8 @@ pub const Tokenizer = struct {
     byte_rank: [256]u32,
     vocab_size: usize = VOCAB_SIZE,
     base_vocab_size: usize = BASE_VOCAB_SIZE,
+    /// Number of leading special tokens (0 for Qwen4/HF, 1000 for Tekken v15)
+    special_prefix_count: u32 = 0,
     pretok: PreTokKind = .qwen4,
 
     pub fn initFromDir(allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
@@ -438,9 +589,244 @@ pub const Tokenizer = struct {
         return initFromTiktokenFile(allocator, tik_path) catch |err| {
             if (err == error.FileOpenFailed) {
                 const hf_path = try std.fmt.bufPrint(&path_buf, "{s}/tokenizer.json", .{model_dir});
-                return initFromHfJsonFile(allocator, hf_path);
+                return initFromHfJsonFile(allocator, hf_path) catch |err2| {
+                    if (err2 == error.FileOpenFailed) {
+                        const tk_path = try std.fmt.bufPrint(&path_buf, "{s}/tekken.json", .{model_dir});
+                        return initFromTekkenFile(allocator, tk_path);
+                    }
+                    return err2;
+                };
             }
             return err;
+        };
+    }
+
+    pub fn initFromTekkenFile(allocator: std.mem.Allocator, json_path: []const u8) !Tokenizer {
+        const raw = try readFileAll(allocator, json_path);
+        defer allocator.free(raw);
+        return initFromTekkenBytes(allocator, raw);
+    }
+
+    pub fn initFromTekkenBytes(allocator: std.mem.Allocator, raw: []const u8) !Tokenizer {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+
+        var scanner = std.json.Scanner.initCompleteInput(allocator, raw);
+        defer scanner.deinit();
+
+        var default_vocab_size: ?usize = null;
+        var num_vocab_tokens: ?usize = null;
+        var num_specials: u32 = 1000;
+
+        const ParsedSpec = struct { rank: u32, text: []const u8 };
+        var spec_list: std.ArrayList(ParsedSpec) = .empty;
+        defer spec_list.deinit(allocator);
+
+        const ParsedVocab = struct { rank: u32, bytes: []const u8 };
+        var vocab_list: std.ArrayList(ParsedVocab) = .empty;
+        defer vocab_list.deinit(allocator);
+        try vocab_list.ensureTotalCapacity(allocator, 262144);
+
+        var dec_tmp: [4096]u8 = undefined;
+
+        if ((try scanner.next()) != .object_begin) return error.InvalidTekkenJson;
+        while (true) {
+            const kt = try scanner.nextAlloc(allocator, .alloc_if_needed);
+            switch (kt) {
+                .object_end => break,
+                .string, .allocated_string => |key| {
+                    defer if (kt == .allocated_string) allocator.free(key);
+                    if (std.mem.eql(u8, key, "config")) {
+                        if ((try scanner.next()) != .object_begin) return error.InvalidTekkenJson;
+                        while (true) {
+                            const ck = try scanner.nextAlloc(allocator, .alloc_if_needed);
+                            switch (ck) {
+                                .object_end => break,
+                                .string, .allocated_string => |cname| {
+                                    defer if (ck == .allocated_string) allocator.free(cname);
+                                    if (std.mem.eql(u8, cname, "default_vocab_size")) {
+                                        const vt = try scanner.next();
+                                        if (vt == .number) default_vocab_size = try std.fmt.parseInt(usize, vt.number, 10);
+                                    } else if (std.mem.eql(u8, cname, "num_vocab_tokens")) {
+                                        const vt = try scanner.next();
+                                        if (vt == .number) num_vocab_tokens = try std.fmt.parseInt(usize, vt.number, 10);
+                                    } else if (std.mem.eql(u8, cname, "default_num_special_tokens")) {
+                                        const vt = try scanner.next();
+                                        if (vt == .number) num_specials = try std.fmt.parseInt(u32, vt.number, 10);
+                                    } else {
+                                        try scanner.skipValue();
+                                    }
+                                },
+                                else => return error.InvalidTekkenJson,
+                            }
+                        }
+                    } else if (std.mem.eql(u8, key, "special_tokens")) {
+                        if ((try scanner.next()) != .array_begin) return error.InvalidTekkenJson;
+                        while (true) {
+                            const elem = try scanner.next();
+                            if (elem == .array_end) break;
+                            if (elem != .object_begin) return error.InvalidTekkenJson;
+                            var rank_opt: ?u32 = null;
+                            var str_opt: ?[]const u8 = null;
+                            while (true) {
+                                const fk = try scanner.nextAlloc(allocator, .alloc_if_needed);
+                                switch (fk) {
+                                    .object_end => break,
+                                    .string, .allocated_string => |fname| {
+                                        defer if (fk == .allocated_string) allocator.free(fname);
+                                        if (std.mem.eql(u8, fname, "rank")) {
+                                            const vt = try scanner.next();
+                                            if (vt == .number) rank_opt = try std.fmt.parseInt(u32, vt.number, 10);
+                                        } else if (std.mem.eql(u8, fname, "token_str")) {
+                                            const vt = try scanner.nextAlloc(allocator, .alloc_if_needed);
+                                            switch (vt) {
+                                                .string => |s| str_opt = try aa.dupe(u8, s),
+                                                .allocated_string => |s| {
+                                                    defer allocator.free(s);
+                                                    str_opt = try aa.dupe(u8, s);
+                                                },
+                                                else => {},
+                                            }
+                                        } else {
+                                            try scanner.skipValue();
+                                        }
+                                    },
+                                    else => return error.InvalidTekkenJson,
+                                }
+                            }
+                            if (rank_opt != null and str_opt != null) {
+                                try spec_list.append(allocator, .{ .rank = rank_opt.?, .text = str_opt.? });
+                            }
+                        }
+                    } else if (std.mem.eql(u8, key, "vocab")) {
+                        if ((try scanner.next()) != .array_begin) return error.InvalidTekkenJson;
+                        while (true) {
+                            const elem = try scanner.next();
+                            if (elem == .array_end) break;
+                            if (elem != .object_begin) return error.InvalidTekkenJson;
+                            var rank_opt: ?u32 = null;
+                            var bytes_opt: ?[]const u8 = null;
+                            while (true) {
+                                const fk = try scanner.nextAlloc(allocator, .alloc_if_needed);
+                                switch (fk) {
+                                    .object_end => break,
+                                    .string, .allocated_string => |fname| {
+                                        defer if (fk == .allocated_string) allocator.free(fname);
+                                        if (std.mem.eql(u8, fname, "rank")) {
+                                            const vt = try scanner.next();
+                                            if (vt == .number) rank_opt = try std.fmt.parseInt(u32, vt.number, 10);
+                                        } else if (std.mem.eql(u8, fname, "token_bytes")) {
+                                            const vt = try scanner.nextAlloc(allocator, .alloc_if_needed);
+                                            const b64: []const u8 = switch (vt) {
+                                                .string => |s| s,
+                                                .allocated_string => |s| s,
+                                                else => return error.InvalidTekkenJson,
+                                            };
+                                            defer if (vt == .allocated_string) allocator.free(b64);
+                                            const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(b64);
+                                            if (dec_len <= dec_tmp.len) {
+                                                try std.base64.standard.Decoder.decode(dec_tmp[0..dec_len], b64);
+                                                bytes_opt = try aa.dupe(u8, dec_tmp[0..dec_len]);
+                                            } else {
+                                                const big = try aa.alloc(u8, dec_len);
+                                                try std.base64.standard.Decoder.decode(big, b64);
+                                                bytes_opt = big;
+                                            }
+                                        } else {
+                                            try scanner.skipValue();
+                                        }
+                                    },
+                                    else => return error.InvalidTekkenJson,
+                                }
+                            }
+                            if (rank_opt != null and bytes_opt != null) {
+                                try vocab_list.append(allocator, .{ .rank = rank_opt.?, .bytes = bytes_opt.? });
+                            }
+                        }
+                    } else {
+                        try scanner.skipValue();
+                    }
+                },
+                else => return error.InvalidTekkenJson,
+            }
+        }
+
+        // Match mistral-common Tekkenizer: default_vocab_size is authoritative and truncates
+        // surplus vocab entries to inner_vocab_size = default_vocab_size - default_num_special_tokens.
+        const vocab_size: usize = default_vocab_size orelse blk: {
+            if (num_vocab_tokens) |nvt| break :blk @as(usize, num_specials) + nvt;
+            break :blk 262144;
+        };
+        if (vocab_size < num_specials) return error.InvalidTekkenJson;
+        const inner_vocab_size: usize = vocab_size - num_specials;
+
+        const id_to_bytes = try aa.alloc([]const u8, vocab_size);
+        @memset(id_to_bytes, "");
+
+        var specials: std.StringHashMapUnmanaged(u32) = .{};
+        try specials.ensureTotalCapacity(aa, @intCast(@max(spec_list.items.len + 16, 64)));
+        for (spec_list.items) |sp| {
+            if (sp.rank >= num_specials or sp.rank >= vocab_size) continue;
+            id_to_bytes[sp.rank] = sp.text;
+            try specials.put(aa, sp.text, sp.rank);
+        }
+
+        // Verify any loaded Mistral 5 control token strings match our pinned TEKKEN_* IDs
+        const expected_specials = [_]NamedSpecial{
+            .{ .id = TEKKEN_BOS, .text = "<s>" },
+            .{ .id = TEKKEN_EOS, .text = "</s>" },
+            .{ .id = TEKKEN_INST, .text = "[INST]" },
+            .{ .id = TEKKEN_INST_END, .text = "[/INST]" },
+            .{ .id = TEKKEN_AVAILABLE_TOOLS, .text = "[AVAILABLE_TOOLS]" },
+            .{ .id = TEKKEN_AVAILABLE_TOOLS_END, .text = "[/AVAILABLE_TOOLS]" },
+            .{ .id = TEKKEN_TOOL_RESULTS, .text = "[TOOL_RESULTS]" },
+            .{ .id = TEKKEN_TOOL_RESULTS_END, .text = "[/TOOL_RESULTS]" },
+            .{ .id = TEKKEN_TOOL_CALLS, .text = "[TOOL_CALLS]" },
+            .{ .id = TEKKEN_SYSTEM_PROMPT, .text = "[SYSTEM_PROMPT]" },
+            .{ .id = TEKKEN_SYSTEM_PROMPT_END, .text = "[/SYSTEM_PROMPT]" },
+            .{ .id = TEKKEN_ARGS, .text = "[ARGS]" },
+            .{ .id = TEKKEN_CALL_ID, .text = "[CALL_ID]" },
+            .{ .id = TEKKEN_THINK, .text = "[THINK]" },
+            .{ .id = TEKKEN_THINK_END, .text = "[/THINK]" },
+            .{ .id = TEKKEN_MODEL_SETTINGS, .text = "[MODEL_SETTINGS]" },
+            .{ .id = TEKKEN_MODEL_SETTINGS_END, .text = "[/MODEL_SETTINGS]" },
+        };
+        for (expected_specials) |es| {
+            if (specials.get(es.text)) |loaded_id| {
+                if (loaded_id != es.id) return error.UnexpectedTekkenSpecialId;
+            }
+        }
+
+        var ranks: std.StringHashMapUnmanaged(u32) = .{};
+        try ranks.ensureTotalCapacity(aa, @intCast(@max(@min(vocab_list.items.len, inner_vocab_size) + 16, 256)));
+        var byte_rank: [256]u32 = [_]u32{0} ** 256;
+
+        for (vocab_list.items) |ve| {
+            if (@as(usize, ve.rank) >= inner_vocab_size) continue;
+            const tid: u32 = num_specials + ve.rank;
+            id_to_bytes[tid] = ve.bytes;
+            const gop = try ranks.getOrPut(aa, ve.bytes);
+            if (!gop.found_existing or tid < gop.value_ptr.*) {
+                gop.value_ptr.* = tid;
+            }
+            if (ve.bytes.len == 1) {
+                byte_rank[ve.bytes[0]] = tid;
+            }
+        }
+
+        return Tokenizer{
+            .allocator = allocator,
+            .arena = arena,
+            .id_to_bytes = id_to_bytes,
+            .ranks = ranks,
+            .pair_ranks = null,
+            .specials = specials,
+            .byte_rank = byte_rank,
+            .vocab_size = vocab_size,
+            .base_vocab_size = vocab_size,
+            .special_prefix_count = num_specials,
+            .pretok = .tekken,
         };
     }
 
@@ -738,13 +1124,18 @@ pub const Tokenizer = struct {
         self.arena.deinit();
     }
 
-    /// Look up special token at exact prefix `text[pos..]`. Only called when `text[pos] == '<'`.
+    /// Look up special token at exact prefix `text[pos..]`.
     fn matchSpecialAt(self: *const Tokenizer, text: []const u8, pos: usize) ?struct { id: u32, len: usize } {
-        if (text[pos] != '<') return null;
-        // All special tokens start with '<' and end with '>' with length <= 38 bytes.
+        const ch = text[pos];
+        const close_ch: u8 = if (ch == '<')
+            '>'
+        else if (self.pretok == .tekken and ch == '[')
+            ']'
+        else
+            return null;
         const max_end = @min(text.len, pos + 40);
-        const rel_gt = std.mem.indexOfScalar(u8, text[pos..max_end], '>') orelse return null;
-        const cand = text[pos .. pos + rel_gt + 1];
+        const rel_end = std.mem.indexOfScalar(u8, text[pos..max_end], close_ch) orelse return null;
+        const cand = text[pos .. pos + rel_end + 1];
         if (self.specials.get(cand)) |id| {
             return .{ .id = id, .len = cand.len };
         }
@@ -872,16 +1263,49 @@ pub const Tokenizer = struct {
     fn encodeOrdinary(self: *const Tokenizer, text: []const u8, out: *std.ArrayList(u32), allocator: std.mem.Allocator) !void {
         var pos: usize = 0;
         while (pos < text.len) {
+            // O(N) right-to-left 3-digit grouping for Tekken digit runs (avoids O(N^2) rescanning)
+            if (self.pretok == .tekken) {
+                const ch0 = decodeUtf8At(text, pos);
+                if (utbl.isNumber(ch0.cp)) {
+                    var scan = pos;
+                    var total_digits: usize = 0;
+                    while (scan < text.len) {
+                        const ch = decodeUtf8At(text, scan);
+                        if (!utbl.isNumber(ch.cp)) break;
+                        scan += ch.len;
+                        total_digits += 1;
+                    }
+                    var rem = total_digits;
+                    var first_take = ((total_digits - 1) % 3) + 1;
+                    while (pos < scan) {
+                        const take = if (first_take > 0) blk: {
+                            const t = first_take;
+                            first_take = 0;
+                            break :blk t;
+                        } else @min(@as(usize, 3), rem);
+                        var end_p = pos;
+                        for (0..take) |_| {
+                            const ch = decodeUtf8At(text, end_p);
+                            end_p += ch.len;
+                        }
+                        try self.encodePiece(text[pos..end_p], out, allocator);
+                        pos = end_p;
+                        rem -= take;
+                    }
+                    continue;
+                }
+            }
             const end = switch (self.pretok) {
                 .qwen4 => nextPretokenEnd(text, pos),
                 .o200k => nextPretokenEndO200k(text, pos),
+                .tekken => nextPretokenEndTekken(text, pos),
             };
             try self.encodePiece(text[pos..end], out, allocator);
             pos = end;
         }
     }
 
-    /// Encode text into `out`. When `allow_special == true`, control tokens in 248044..248319
+    /// Encode text into `out`. When `allow_special == true`, control tokens
     /// are matched literally and split out; when `false`, all bytes are BPE-encoded safely.
     pub fn encodeAppend(
         self: *const Tokenizer,
@@ -899,7 +1323,7 @@ pub const Tokenizer = struct {
         var seg_start: usize = 0;
         var pos: usize = 0;
         while (pos < text.len) {
-            if (text[pos] == '<') {
+            if (text[pos] == '<' or (self.pretok == .tekken and text[pos] == '[')) {
                 if (self.matchSpecialAt(text, pos)) |m| {
                     if (pos > seg_start) {
                         try self.encodeOrdinary(text[seg_start..pos], out, allocator);
@@ -929,11 +1353,15 @@ pub const Tokenizer = struct {
         return self.id_to_bytes[id];
     }
 
+    pub fn isSpecialId(self: *const Tokenizer, id: u32) bool {
+        return id < self.special_prefix_count or id >= self.base_vocab_size;
+    }
+
     pub fn decode(self: *const Tokenizer, allocator: std.mem.Allocator, ids: []const u32, skip_special: bool) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         for (ids) |id| {
-            if (skip_special and id >= self.base_vocab_size) continue;
+            if (skip_special and self.isSpecialId(id)) continue;
             try out.appendSlice(allocator, self.tokenBytes(id));
         }
         return out.toOwnedSlice(allocator);
@@ -1101,3 +1529,61 @@ pub const StreamDecoder = struct {
         }
     }
 };
+
+test "Tekken v15 pretokenizer right-to-left digit grouping and Finnish UTF-8" {
+    const num_s = "12345";
+    const e0 = nextPretokenEndTekken(num_s, 0);
+    try std.testing.expectEqualStrings("12", num_s[0..e0]);
+    const e1 = nextPretokenEndTekken(num_s, e0);
+    try std.testing.expectEqualStrings("345", num_s[e0..e1]);
+
+    const num_4 = "2026";
+    const f0 = nextPretokenEndTekken(num_4, 0);
+    try std.testing.expectEqualStrings("2", num_4[0..f0]);
+    try std.testing.expectEqualStrings("026", num_4[f0..nextPretokenEndTekken(num_4, f0)]);
+
+    const fi = "Hyvää päivää!";
+    const w0 = nextPretokenEndTekken(fi, 0);
+    try std.testing.expectEqualStrings("Hyvää", fi[0..w0]);
+    const w1 = nextPretokenEndTekken(fi, w0);
+    try std.testing.expectEqualStrings(" päivää", fi[w0..w1]);
+    const w2 = nextPretokenEndTekken(fi, w1);
+    try std.testing.expectEqualStrings("!", fi[w1..w2]);
+
+    // A*B+ backtracking on CJK/Lo followed by uppercase Latin (both Tekken and o200k!)
+    const mix = "日本ABC。";
+    const m0 = nextPretokenEndTekken(mix, 0);
+    try std.testing.expectEqualStrings("日本", mix[0..m0]);
+    const m1 = nextPretokenEndTekken(mix, m0);
+    try std.testing.expectEqualStrings("ABC", mix[m0..m1]);
+    const om0 = nextPretokenEndO200k(mix, 0);
+    try std.testing.expectEqualStrings("日本", mix[0..om0]);
+    const om1 = nextPretokenEndO200k(mix, om0);
+    try std.testing.expectEqualStrings("ABC", mix[om0..om1]);
+}
+
+test "Tekken loader truncates vocab to default_vocab_size and rejects special ID mismatch" {
+    const alloc = std.testing.allocator;
+    // default_vocab_size=1256, num_specials=1000 -> inner_vocab_size=256.
+    // Surplus ranks 256 ("ab") and 257 ("abc") MUST be ignored!
+    const json_ok =
+        \\{"config":{"default_vocab_size":1256,"default_num_special_tokens":1000,"num_vocab_tokens":258},
+        \\"special_tokens":[{"rank":1,"token_str":"<s>"},{"rank":2,"token_str":"</s>"},{"rank":34,"token_str":"[THINK]"}],
+        \\"vocab":[{"rank":97,"token_bytes":"YQ=="},{"rank":98,"token_bytes":"Yg=="},{"rank":99,"token_bytes":"Yw=="},
+        \\{"rank":256,"token_bytes":"YWI="},{"rank":257,"token_bytes":"YWJj"}]}
+    ;
+    var tok = try Tokenizer.initFromTekkenBytes(alloc, json_ok);
+    defer tok.deinit();
+    try std.testing.expectEqual(@as(usize, 1256), tok.vocab_size);
+    var out: std.ArrayList(u32) = .empty;
+    defer out.deinit(alloc);
+    try tok.encodeAppend("abc", false, &out, alloc);
+    try std.testing.expectEqualSlices(u32, &.{ 1097, 1098, 1099 }, out.items);
+
+    const json_bad_spec =
+        \\{"config":{"default_vocab_size":1256,"default_num_special_tokens":1000},
+        \\"special_tokens":[{"rank":99,"token_str":"[THINK]"}],
+        \\"vocab":[{"rank":97,"token_bytes":"YQ=="}]}
+    ;
+    try std.testing.expectError(error.UnexpectedTekkenSpecialId, Tokenizer.initFromTekkenBytes(alloc, json_bad_spec));
+}

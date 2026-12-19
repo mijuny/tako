@@ -18,8 +18,10 @@ const amd_kfd = @import("hal/amd/kfd.zig");
 const amd_topo = @import("hal/amd/topology.zig");
 const qwen4 = @import("models/qwen4_nv.zig");
 const qwen4_amd = @import("models/qwen4_amd.zig");
+const mistral5 = @import("models/mistral5_nv.zig");
 const tok_mod = @import("tokenizer.zig");
 const chat_mod = @import("chat_template.zig");
+const m5_tpl = @import("mistral_chat_template.zig");
 const sampler = @import("sampler.zig");
 
 pub const BackendKind = enum {
@@ -39,6 +41,7 @@ pub const ServeConfig = struct {
     hybrid_moe: bool = false,
     cpu_threads: usize = 0,
     enable_dma_promote: bool = true,
+    fp8_dense: bool = true,
     amd_layer_slice: bool = false,
     host: []const u8 = "127.0.0.1",
     port: u16 = 8098,
@@ -440,6 +443,8 @@ const ThinkingBudget = struct {
     reasoning_tokens: u32 = 0,
     last_was_boundary: bool = false,
     forced_closed: bool = false,
+    think_end_tok: u32 = tok_mod.TOK_THINK_END,
+    think_start_tok: u32 = tok_mod.TOK_THINK,
 
     /// Compute automatic soft/hard thinking-budget limits so runaway `<think>` loops always
     /// close cleanly with `</think>` while reserving enough tokens for the visible answer or tool call.
@@ -475,7 +480,7 @@ const ThinkingBudget = struct {
     }
 
     fn observeEmitted(self: *ThinkingBudget, tok_id: u32, state_after: chat_mod.StreamState, tok_bytes: []const u8) void {
-        if (tok_id == tok_mod.TOK_THINK_END or state_after != .reasoning) {
+        if (tok_id == self.think_end_tok or tok_id == self.think_start_tok or state_after != .reasoning) {
             self.last_was_boundary = false;
             return;
         }
@@ -1017,10 +1022,37 @@ const EmittedTc = struct {
     args: []u8,
 };
 
+const AnyPrefixSnapshot = union(enum) {
+    qwen4: qwen4.Qwen4Nv.PrefixSnapshot,
+    mistral5: mistral5.PrefixSnapshot,
+
+    fn deinit(self: *AnyPrefixSnapshot, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .qwen4 => |*s| s.deinit(allocator),
+            .mistral5 => |*s| s.deinit(allocator),
+        }
+    }
+
+    fn tokensSlice(self: *const AnyPrefixSnapshot) []const u32 {
+        return switch (self.*) {
+            .qwen4 => |*s| s.tokens,
+            .mistral5 => |*s| s.tokens,
+        };
+    }
+
+    fn matchesMtpReq(self: *const AnyPrefixSnapshot, require_mtp: bool) bool {
+        if (!require_mtp) return true;
+        return switch (self.*) {
+            .qwen4 => |*s| s.mtp_ready and s.pos == s.tokens.len and s.mtp_pos + 1 == s.pos,
+            .mistral5 => false,
+        };
+    }
+};
+
 const PrefixCache = struct {
     const MAX_SNAPS: usize = 4;
     allocator: std.mem.Allocator,
-    snaps: [MAX_SNAPS]?qwen4.Qwen4Nv.PrefixSnapshot = .{null} ** MAX_SNAPS,
+    snaps: [MAX_SNAPS]?AnyPrefixSnapshot = .{null} ** MAX_SNAPS,
     slot_session: [MAX_SNAPS]u64 = .{0} ** MAX_SNAPS,
     next_ring_slot: usize = 1,
 
@@ -1049,13 +1081,14 @@ const PrefixCache = struct {
         var best_same_session: bool = false;
         for (self.snaps, 0..) |s_opt, i| {
             const sp = s_opt orelse continue;
+            const toks = sp.tokensSlice();
             // Must leave at least 1 suffix token to compute next-token logits!
-            if (sp.tokens.len == 0 or sp.tokens.len >= prompt_ids.len) continue;
-            if (require_mtp and (!sp.mtp_ready or sp.pos != sp.tokens.len or sp.mtp_pos + 1 != sp.pos)) continue;
-            if (std.mem.eql(u32, sp.tokens, prompt_ids[0..sp.tokens.len])) {
+            if (toks.len == 0 or toks.len >= prompt_ids.len) continue;
+            if (!sp.matchesMtpReq(require_mtp)) continue;
+            if (std.mem.eql(u32, toks, prompt_ids[0..toks.len])) {
                 const same_sess = (session_tag != 0 and self.slot_session[i] == session_tag);
-                if (sp.tokens.len > best_len or (sp.tokens.len == best_len and same_sess and !best_same_session)) {
-                    best_len = sp.tokens.len;
+                if (toks.len > best_len or (toks.len == best_len and same_sess and !best_same_session)) {
+                    best_len = toks.len;
                     best_idx = i;
                     best_same_session = same_sess;
                 }
@@ -1064,19 +1097,21 @@ const PrefixCache = struct {
         return best_idx;
     }
 
-    fn saveSlot(self: *PrefixCache, slot: usize, snap: qwen4.Qwen4Nv.PrefixSnapshot, session_tag: u64) void {
+    fn saveSlot(self: *PrefixCache, slot: usize, snap: AnyPrefixSnapshot, session_tag: u64) void {
         if (slot >= MAX_SNAPS) return;
         if (self.snaps[slot]) |*old| old.deinit(self.allocator);
         self.snaps[slot] = snap;
         self.slot_session[slot] = session_tag;
     }
 
-    fn saveForSession(self: *PrefixCache, snap: qwen4.Qwen4Nv.PrefixSnapshot, session_tag: u64) void {
+    fn saveForSession(self: *PrefixCache, snap: AnyPrefixSnapshot, session_tag: u64) void {
+        const snap_toks = snap.tokensSlice();
         // Replace an existing rolling slot ONLY when the new prompt extends it (same lineage),
         // or take an empty rolling slot — never overwrite a divergent prompt just because it shares X-Tako-Session!
         for (1..MAX_SNAPS) |i| {
             if (self.snaps[i]) |old| {
-                if (old.tokens.len <= snap.tokens.len and std.mem.eql(u32, old.tokens, snap.tokens[0..old.tokens.len])) {
+                const old_toks = old.tokensSlice();
+                if (old_toks.len <= snap_toks.len and std.mem.eql(u32, old_toks, snap_toks[0..old_toks.len])) {
                     self.saveSlot(i, snap, session_tag);
                     return;
                 }
@@ -1099,8 +1134,9 @@ const PrefixCache = struct {
         var best_len: usize = 0;
         for (self.snaps, 0..) |s_opt, i| {
             const sp = s_opt orelse continue;
-            if (sp.tokens.len > best_len) {
-                best_len = sp.tokens.len;
+            const len = sp.tokensSlice().len;
+            if (len > best_len) {
+                best_len = len;
                 best_idx = i;
             }
         }
@@ -1111,7 +1147,7 @@ const PrefixCache = struct {
     fn invalidateBeyond(self: *PrefixCache, keep_pos: usize) void {
         for (&self.snaps, 0..) |*s, i| {
             if (s.*) |*sp| {
-                if (sp.tokens.len > keep_pos) {
+                if (sp.tokensSlice().len > keep_pos) {
                     sp.deinit(self.allocator);
                     s.* = null;
                     self.slot_session[i] = 0;
@@ -1124,11 +1160,21 @@ const PrefixCache = struct {
 const ServeEngine = union(enum) {
     nv: *qwen4.Qwen4Nv,
     amd: *qwen4_amd.Qwen4Amd,
+    m5_nv: *mistral5.Mistral5Nv,
+
+    fn isMistral5(self: ServeEngine) bool {
+        return self == .m5_nv;
+    }
+
+    fn vocabSize(self: ServeEngine) u32 {
+        return if (self == .m5_nv) mistral5.VOCAB else qwen4.VOCAB;
+    }
 
     fn isDeviceFaulted(self: ServeEngine) bool {
         return switch (self) {
             .nv => |m| m.isDeviceFaulted(),
             .amd => |m| m.isDeviceFaulted(),
+            .m5_nv => |m| m.isDeviceFaulted(),
         };
     }
 
@@ -1136,6 +1182,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.kv_q8,
             .amd => true,
+            .m5_nv => false,
         };
     }
 
@@ -1143,6 +1190,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.mtp != null,
             .amd => |m| m.mtp != null,
+            .m5_nv => false,
         };
     }
 
@@ -1150,6 +1198,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.max_ctx,
             .amd => |m| m.max_ctx,
+            .m5_nv => |m| m.max_ctx,
         };
     }
 
@@ -1157,6 +1206,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.pos,
             .amd => |m| m.pos,
+            .m5_nv => |m| m.pos,
         };
     }
 
@@ -1164,6 +1214,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.mtp_pos,
             .amd => |m| m.mtp_pos,
+            .m5_nv => 0,
         };
     }
 
@@ -1171,6 +1222,7 @@ const ServeEngine = union(enum) {
         switch (self) {
             .nv => |m| m.poisoned = true,
             .amd => |m| m.poisoned = true,
+            .m5_nv => |m| m.poisoned = true,
         }
     }
 
@@ -1178,6 +1230,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.store.total_bytes + (if (m.tier_mgr) |tm| tm.stats.vram_bytes + tm.stats.host_bytes else 0),
             .amd => |m| m.store.vram_bytes + m.store.gtt_bytes,
+            .m5_nv => |m| m.ws.total_bytes + m.tier.stats.vram_bytes + m.tier.stats.host_bytes,
         };
     }
 
@@ -1185,6 +1238,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.store.vram_bytes + (if (m.tier_mgr) |tm| tm.stats.vram_bytes else 0),
             .amd => |m| m.store.vram_bytes,
+            .m5_nv => |m| m.ws.vram_bytes + m.tier.stats.vram_bytes,
         };
     }
 
@@ -1192,6 +1246,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.scrubSessionMemoryChecked(),
             .amd => |m| m.scrubSessionMemoryChecked(),
+            .m5_nv => |m| m.scrubSessionMemoryChecked(),
         };
     }
 
@@ -1199,6 +1254,7 @@ const ServeEngine = union(enum) {
         switch (self) {
             .nv => |m| m.setCandDelta(delta),
             .amd => |m| m.setCandDelta(delta),
+            .m5_nv => |m| m.setCandDelta(delta),
         }
     }
 
@@ -1206,20 +1262,32 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.resetCache(),
             .amd => |m| m.resetCache(),
+            .m5_nv => |m| m.resetCache(),
         };
     }
 
-    fn restorePrefixSnapshot(self: ServeEngine, snap: *const qwen4.Qwen4Nv.PrefixSnapshot) !void {
+    fn restorePrefixSnapshot(self: ServeEngine, snap: *const AnyPrefixSnapshot) !void {
         return switch (self) {
-            .nv => |m| m.restorePrefixSnapshot(snap),
-            .amd => |m| m.restorePrefixSnapshot(snap),
+            .nv => |m| switch (snap.*) {
+                .qwen4 => |*s| m.restorePrefixSnapshot(s),
+                else => error.UnsupportedOperation,
+            },
+            .amd => |m| switch (snap.*) {
+                .qwen4 => |*s| m.restorePrefixSnapshot(s),
+                else => error.UnsupportedOperation,
+            },
+            .m5_nv => |m| switch (snap.*) {
+                .mistral5 => |*s| m.restorePrefixSnapshot(s),
+                else => error.UnsupportedOperation,
+            },
         };
     }
 
-    fn capturePrefixSnapshot(self: ServeEngine, allocator: std.mem.Allocator, toks: []const u32, observe_mtp: bool) !qwen4.Qwen4Nv.PrefixSnapshot {
+    fn capturePrefixSnapshot(self: ServeEngine, allocator: std.mem.Allocator, toks: []const u32, observe_mtp: bool) !AnyPrefixSnapshot {
         return switch (self) {
-            .nv => |m| m.capturePrefixSnapshot(allocator, toks, observe_mtp),
-            .amd => |m| m.capturePrefixSnapshot(allocator, toks, observe_mtp),
+            .nv => |m| .{ .qwen4 = try m.capturePrefixSnapshot(allocator, toks, observe_mtp) },
+            .amd => |m| .{ .qwen4 = try m.capturePrefixSnapshot(allocator, toks, observe_mtp) },
+            .m5_nv => |m| .{ .mistral5 = try m.capturePrefixSnapshot(allocator, toks) },
         };
     }
 
@@ -1227,13 +1295,21 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.findBestArchiveMatch(prompt_ids, require_mtp, session_tag),
             .amd => |m| m.findBestArchiveMatch(prompt_ids, require_mtp, session_tag),
+            .m5_nv => null,
         };
     }
 
-    fn archiveLiveSnapshot(self: ServeEngine, snap: *const qwen4.Qwen4Nv.PrefixSnapshot, session_tag: u64, pinned_slot: ?usize) !bool {
+    fn archiveLiveSnapshot(self: ServeEngine, snap: *const AnyPrefixSnapshot, session_tag: u64, pinned_slot: ?usize) !bool {
         return switch (self) {
-            .nv => |m| m.archiveLiveSnapshot(snap, session_tag, pinned_slot),
-            .amd => |m| m.archiveLiveSnapshot(snap, session_tag, pinned_slot),
+            .nv => |m| switch (snap.*) {
+                .qwen4 => |*s| m.archiveLiveSnapshot(s, session_tag, pinned_slot),
+                else => false,
+            },
+            .amd => |m| switch (snap.*) {
+                .qwen4 => |*s| m.archiveLiveSnapshot(s, session_tag, pinned_slot),
+                else => false,
+            },
+            .m5_nv => false,
         };
     }
 
@@ -1241,6 +1317,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.restoreFromKvArchive(slot),
             .amd => |m| m.restoreFromKvArchive(slot),
+            .m5_nv => error.UnsupportedOperation,
         };
     }
 
@@ -1248,6 +1325,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.cloneArchiveSnapshotForLive(slot, allocator),
             .amd => |m| m.cloneArchiveSnapshotForLive(slot, allocator),
+            .m5_nv => error.UnsupportedOperation,
         };
     }
 
@@ -1255,6 +1333,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.clearKvArchiveChecked(),
             .amd => |m| m.clearKvArchive(),
+            .m5_nv => {},
         };
     }
 
@@ -1265,6 +1344,7 @@ const ServeEngine = union(enum) {
                 const r = try m.prefillForMtp(toks);
                 break :blk .{ .next_tok = r.next_tok, .max_logit = r.max_logit, .dispatches = r.dispatches };
             },
+            .m5_nv => error.UnsupportedOperation,
         };
     }
 
@@ -1272,6 +1352,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.mtpDraftInitial(anchor),
             .amd => |m| m.mtpDraftInitial(anchor),
+            .m5_nv => error.UnsupportedOperation,
         };
     }
 
@@ -1289,6 +1370,7 @@ const ServeEngine = union(enum) {
                     .dispatches = r.dispatches,
                 };
             },
+            .m5_nv => error.UnsupportedOperation,
         };
     }
 
@@ -1296,6 +1378,7 @@ const ServeEngine = union(enum) {
         switch (self) {
             .nv => |m| m.commitFastAccept(pos0),
             .amd => |m| m.commitFastAccept(pos0),
+            .m5_nv => {},
         }
     }
 
@@ -1303,6 +1386,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.mtpRollbackAndDraft(pos0, bonus_tok, draft_next),
             .amd => |m| m.mtpRollbackAndDraft(pos0, bonus_tok, draft_next),
+            .m5_nv => error.UnsupportedOperation,
         };
     }
 
@@ -1310,6 +1394,17 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.mtpRedraftSlot1(mtp_pos_target, sampled_tok1),
             .amd => |m| m.mtpRedraftSlot1(mtp_pos_target, sampled_tok1),
+            .m5_nv => error.UnsupportedOperation,
+        };
+    }
+
+    fn prefillChunkPlain(self: ServeEngine, toks: []const u32, compute_logits: bool) !qwen4.StepResult {
+        return switch (self) {
+            .m5_nv => |m| blk: {
+                const r = try m.forwardBatch(toks, compute_logits, null, null, null);
+                break :blk .{ .next_tok = r.token_id, .max_logit = if (compute_logits) m.lastMaxLogit() else 0.0, .dispatches = 0 };
+            },
+            else => self.prefillPlain(toks),
         };
     }
 
@@ -1319,6 +1414,10 @@ const ServeEngine = union(enum) {
             .amd => |m| blk: {
                 const r = try m.prefill(toks);
                 break :blk .{ .next_tok = r.next_tok, .max_logit = r.max_logit, .dispatches = r.dispatches };
+            },
+            .m5_nv => |m| blk: {
+                const r = try m.prefillTokens(toks, null, null, null);
+                break :blk .{ .next_tok = r.token_id, .max_logit = m.lastMaxLogit(), .dispatches = 0 };
             },
         };
     }
@@ -1330,6 +1429,10 @@ const ServeEngine = union(enum) {
                 const r = try m.stepOne(tok);
                 break :blk .{ .next_tok = r.next_tok, .max_logit = r.max_logit, .dispatches = r.dispatches };
             },
+            .m5_nv => |m| blk: {
+                const r = try m.decodeOne(tok, null, null, null);
+                break :blk .{ .next_tok = r.token_id, .max_logit = m.lastMaxLogit(), .dispatches = 0 };
+            },
         };
     }
 
@@ -1337,6 +1440,37 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.buildDistForSlot(slot, cfg, seen),
             .amd => |m| m.buildDistForSlot(slot, cfg, seen),
+            .m5_nv => |m| m.buildDistForSlot(slot, cfg, seen),
+        };
+    }
+};
+
+const UnifiedStreamParser = union(enum) {
+    qwen4: chat_mod.Qwen4StreamParser,
+    mistral5: m5_tpl.Mistral5StreamParser,
+
+    fn deinit(self: *UnifiedStreamParser) void {
+        switch (self.*) {
+            .qwen4 => |*p| p.deinit(),
+            .mistral5 => |*p| p.deinit(),
+        }
+    }
+
+    fn feed(self: *UnifiedStreamParser, tok_id: u32) !chat_mod.StreamEvent {
+        return switch (self.*) {
+            .qwen4 => |*p| p.feed(tok_id),
+            .mistral5 => |*p| p.feed(tok_id),
+        };
+    }
+
+    fn curState(self: *const UnifiedStreamParser) chat_mod.StreamState {
+        return switch (self.*) {
+            .qwen4 => |*p| p.state,
+            .mistral5 => |*p| switch (p.state) {
+                .reasoning => .reasoning,
+                .normal => .normal,
+                .tool_name, .tool_call_id, .tool_args => .tool_call,
+            },
         };
     }
 };
@@ -1718,7 +1852,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             var list: std.ArrayList(u32) = .empty;
             defer list.deinit(allocator);
             for (pv.array.items) |it| {
-                if (it != .integer or it.integer < 0 or it.integer >= qwen4.VOCAB) {
+                if (it != .integer or it.integer < 0 or it.integer >= st.engine.vocabSize()) {
                     sendJsonError(fd, allocator, "400 Bad Request", "Invalid token ID in 'prompt' array", cors);
                     return;
                 }
@@ -1751,45 +1885,77 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         usr_obj.put(allocator, "content", .{ .string = pv }) catch return;
         synth_arr.append(.{ .object = usr_obj }) catch return;
 
-        const rendered = chat_mod.renderChatPrompt(
-            allocator,
-            st.tok,
-            .{ .array = synth_arr },
-            null,
-            enable_thinking,
-            reasoning_effort,
-            preserve_thinking,
-            true,
-        ) catch {
-            sendJsonError(fd, allocator, "400 Bad Request", "Chat template error", cors);
-            return;
-        };
-        prompt_ids = rendered.ids;
-        sys_end = rendered.sys_end;
-        starts_in_reasoning = rendered.starts_in_reasoning;
-        effective_effort = rendered.effort;
+        if (st.engine.isMistral5()) {
+            const m5_eff_str: ?[]const u8 = if (reasoning_effort) |re| re else if (enable_thinking == false) "low" else null;
+            const rendered = m5_tpl.renderMistral5Prompt(allocator, st.tok, .{ .array = synth_arr }, null, m5_eff_str) catch {
+                sendJsonError(fd, allocator, "400 Bad Request", "Mistral 5 chat template error", cors);
+                return;
+            };
+            prompt_ids = rendered.ids;
+            sys_end = rendered.sys_end;
+            starts_in_reasoning = true; // activates ThinkingBudget if model emits [THINK]
+            effective_effort = switch (rendered.effort) {
+                .low => .low,
+                .high => .high,
+                .max => .xhigh,
+            };
+        } else {
+            const rendered = chat_mod.renderChatPrompt(
+                allocator,
+                st.tok,
+                .{ .array = synth_arr },
+                null,
+                enable_thinking,
+                reasoning_effort,
+                preserve_thinking,
+                true,
+            ) catch {
+                sendJsonError(fd, allocator, "400 Bad Request", "Chat template error", cors);
+                return;
+            };
+            prompt_ids = rendered.ids;
+            sys_end = rendered.sys_end;
+            starts_in_reasoning = rendered.starts_in_reasoning;
+            effective_effort = rendered.effort;
+        }
     } else {
         const msgs_val = obj.get("messages") orelse {
             sendJsonError(fd, allocator, "400 Bad Request", "Missing 'messages'", cors);
             return;
         };
-        const rendered = chat_mod.renderChatPrompt(
-            allocator,
-            st.tok,
-            msgs_val,
-            tools_val,
-            enable_thinking,
-            reasoning_effort,
-            preserve_thinking,
-            true,
-        ) catch {
-            sendJsonError(fd, allocator, "400 Bad Request", "Chat template error", cors);
-            return;
-        };
-        prompt_ids = rendered.ids;
-        sys_end = rendered.sys_end;
-        starts_in_reasoning = rendered.starts_in_reasoning;
-        effective_effort = rendered.effort;
+        if (st.engine.isMistral5()) {
+            const m5_eff_str: ?[]const u8 = if (reasoning_effort) |re| re else if (enable_thinking == false) "low" else null;
+            const rendered = m5_tpl.renderMistral5Prompt(allocator, st.tok, msgs_val, tools_val, m5_eff_str) catch {
+                sendJsonError(fd, allocator, "400 Bad Request", "Mistral 5 chat template error", cors);
+                return;
+            };
+            prompt_ids = rendered.ids;
+            sys_end = rendered.sys_end;
+            starts_in_reasoning = true;
+            effective_effort = switch (rendered.effort) {
+                .low => .low,
+                .high => .high,
+                .max => .xhigh,
+            };
+        } else {
+            const rendered = chat_mod.renderChatPrompt(
+                allocator,
+                st.tok,
+                msgs_val,
+                tools_val,
+                enable_thinking,
+                reasoning_effort,
+                preserve_thinking,
+                true,
+            ) catch {
+                sendJsonError(fd, allocator, "400 Bad Request", "Chat template error", cors);
+                return;
+            };
+            prompt_ids = rendered.ids;
+            sys_end = rendered.sys_end;
+            starts_in_reasoning = rendered.starts_in_reasoning;
+            effective_effort = rendered.effort;
+        }
     }
     defer allocator.free(prompt_ids);
 
@@ -1846,7 +2012,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     var arch_restore = qwen4.kv_archive.RestoreInfo{ .cached_tokens = 0, .backend = .none, .elapsed_ns = 0 };
     if (st.cfg.enable_prefix_cache) {
         const live_idx_opt = st.prefix_cache.findBestMatch(prompt_ids, observe_mtp, session_tag);
-        const live_len: usize = if (live_idx_opt) |li| (if (st.prefix_cache.snaps[li]) |sp| sp.tokens.len else 0) else 0;
+        const live_len: usize = if (live_idx_opt) |li| (if (st.prefix_cache.snaps[li]) |sp| sp.tokensSlice().len else 0) else 0;
         const arch_hit_opt = st.engine.findBestArchiveMatch(prompt_ids, observe_mtp, session_tag);
         const arch_len: usize = if (arch_hit_opt) |ah| ah.len else 0;
         const use_arch = (arch_hit_opt != null and arch_len > live_len);
@@ -1854,7 +2020,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         // Before ANY destructive branch switch / reset / archive swap, preserve the deepest live checkpoint!
         if (st.prefix_cache.findDeepest()) |deep_idx| {
             if (st.prefix_cache.snaps[deep_idx]) |*deep_sp| {
-                const is_destructive = use_arch or live_len == 0 or live_len < deep_sp.tokens.len;
+                const is_destructive = use_arch or live_len == 0 or live_len < deep_sp.tokensSlice().len;
                 if (is_destructive) {
                     const pin: ?usize = if (use_arch) arch_hit_opt.?.slot else null;
                     _ = st.engine.archiveLiveSnapshot(deep_sp, st.prefix_cache.slot_session[deep_idx], pin) catch {
@@ -1876,7 +2042,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                 arch_restore = info;
                 cached_tokens = info.cached_tokens;
                 if (st.engine.cloneArchiveSnapshotForLive(slot, st.allocator)) |cloned| {
-                    st.prefix_cache.saveForSession(cloned.snap, cloned.session_tag);
+                    st.prefix_cache.saveForSession(.{ .qwen4 = cloned.snap }, cloned.session_tag);
                 } else |_| {}
             } else |_| {
                 if (st.engine.isDeviceFaulted()) {
@@ -1889,7 +2055,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             }
         } else if (live_idx_opt) |snap_idx| {
             if (st.prefix_cache.snaps[snap_idx]) |*sp| {
-                const snap_tok_len = sp.tokens.len;
+                const snap_tok_len = sp.tokensSlice().len;
                 if (st.engine.restorePrefixSnapshot(sp)) {
                     cached_tokens = snap_tok_len;
                 } else |_| {
@@ -1907,14 +2073,15 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         }
     }
     if (cached_tokens == 0) {
-        st.prefix_cache.clear();
+        // Mistral 5 snapshots are self-contained (GDP + MQA KV/indexer): preserve other conversations' slots on miss!
+        if (!st.engine.isMistral5()) st.prefix_cache.clear();
         st.engine.resetCache() catch {
             st.unhealthy = true;
             sendJsonError(fd, allocator, "503 Service Unavailable", "Cache reset failed", cors);
             if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
             return;
         };
-    } else if (arch_restore.backend == .none) {
+    } else if (arch_restore.backend == .none and !st.engine.isMistral5()) {
         st.prefix_cache.invalidateBeyond(cached_tokens);
     }
 
@@ -1924,7 +2091,11 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     if (st.cfg.enable_prefix_cache and sys_end > cached_tokens and sys_end < prompt_ids.len and sys_end >= 16) {
         const sys_chunk = prompt_ids[cached_tokens..sys_end];
         var sys_off: usize = 0;
-        const sys_step: usize = if (st.engine == .amd) qwen4_amd.MAX_BATCH else sys_chunk.len;
+        const sys_step: usize = switch (st.engine) {
+            .amd => qwen4_amd.MAX_BATCH,
+            .m5_nv => mistral5.MAX_BATCH,
+            .nv => sys_chunk.len,
+        };
         while (sys_off < sys_chunk.len) {
             if (g_stop_requested.load(.acquire)) {
                 sendJsonError(fd, allocator, "503 Service Unavailable", "Server shutting down", cors);
@@ -1933,7 +2104,12 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             if (clientSocketClosed(fd)) return;
             const take = @min(sys_chunk.len - sys_off, sys_step);
             const sub = sys_chunk[sys_off .. sys_off + take];
-            const res = if (observe_mtp) st.engine.prefillForMtp(sub) else st.engine.prefillPlain(sub);
+            const res = if (observe_mtp)
+                st.engine.prefillForMtp(sub)
+            else if (st.engine == .m5_nv)
+                st.engine.prefillChunkPlain(sub, false)
+            else
+                st.engine.prefillPlain(sub);
             _ = res catch {
                 if (st.engine.isDeviceFaulted()) {
                     st.unhealthy = true;
@@ -1961,8 +2137,9 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
 
     const suffix = prompt_ids[cached_tokens..];
     const first_res: qwen4.StepResult = blk_pre: {
-        // On AMD, chunk in MAX_BATCH WMMA batches so SIGTERM can interrupt long prompts cleanly!
-        if (st.engine == .amd and suffix.len > qwen4_amd.MAX_BATCH) {
+        // Chunk in MAX_BATCH batches on AMD and Mistral 5 NV so client abort & SIGTERM interrupt long prompts cleanly!
+        if ((st.engine == .amd and suffix.len > qwen4_amd.MAX_BATCH) or (st.engine == .m5_nv and suffix.len > mistral5.MAX_BATCH)) {
+            const batch_step: usize = if (st.engine == .amd) qwen4_amd.MAX_BATCH else mistral5.MAX_BATCH;
             var off: usize = 0;
             var last_r: qwen4.StepResult = .{ .next_tok = 0, .max_logit = 0.0, .dispatches = 0 };
             while (off < suffix.len) {
@@ -1971,9 +2148,12 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     return;
                 }
                 if (clientSocketClosed(fd)) return;
-                const take = @min(suffix.len - off, qwen4_amd.MAX_BATCH);
+                const take = @min(suffix.len - off, batch_step);
+                const is_last_chunk = (off + take == suffix.len);
                 const chunk_r = if (observe_mtp)
                     st.engine.prefillForMtp(suffix[off .. off + take])
+                else if (st.engine == .m5_nv)
+                    st.engine.prefillChunkPlain(suffix[off .. off + take], is_last_chunk)
                 else
                     st.engine.prefillPlain(suffix[off .. off + take]);
                 last_r = chunk_r catch {
@@ -2084,8 +2264,12 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         full_tcs.deinit(allocator);
     }
 
-    var parser = chat_mod.Qwen4StreamParser.init(allocator, st.tok, tools_val, starts_in_reasoning);
+    var parser: UnifiedStreamParser = if (st.engine.isMistral5())
+        .{ .mistral5 = m5_tpl.Mistral5StreamParser.init(allocator, st.tok) }
+    else
+        .{ .qwen4 = chat_mod.Qwen4StreamParser.init(allocator, st.tok, tools_val, starts_in_reasoning) };
     defer parser.deinit();
+    const think_end_tok: u32 = if (st.engine.isMistral5()) tok_mod.TEKKEN_THINK_END else tok_mod.TOK_THINK_END;
 
     const avail_ctx_tokens: u32 = if (prompt_ids.len < st.engine.maxCtx())
         @intCast(st.engine.maxCtx() - prompt_ids.len)
@@ -2097,6 +2281,8 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         @min(max_tokens, avail_ctx_tokens),
         req_thinking_budget,
     );
+    think_budget.think_end_tok = think_end_tok;
+    think_budget.think_start_tok = if (st.engine.isMistral5()) tok_mod.TEKKEN_THINK else tok_mod.TOK_THINK;
 
     var finish_reason: []const u8 = "length";
     var completion_tokens: u32 = 0;
@@ -2114,7 +2300,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             p_cmpl_id: []const u8,
             p_created: i64,
             p_model_name: []const u8,
-            p_parser: *chat_mod.Qwen4StreamParser,
+            p_parser: *UnifiedStreamParser,
             p_all_toks: *std.ArrayList(u32),
             p_seen: *std.AutoHashMapUnmanaged(u32, u32),
             p_has_pen: bool,
@@ -2231,6 +2417,10 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                             };
                         }
                     }
+                    if (p_parser.* == .mistral5 and tok_id == tok_mod.TEKKEN_EOS) {
+                        p_finish.* = "tool_calls";
+                        return true;
+                    }
                     return false;
                 },
             }
@@ -2261,7 +2451,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             &finish_reason,
             &client_disconnected,
         );
-        think_budget.observeEmitted(cur_tok, parser.state, st.tok.tokenBytes(cur_tok));
+        think_budget.observeEmitted(cur_tok, parser.curState(), st.tok.tokenBytes(cur_tok));
     }
 
     // 2. Decode loop: 1-submit fused MTP S=2 (greedy OR lossless Leviathan/Chen temperature) or plain S=1!
@@ -2280,7 +2470,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     client_disconnected = true;
                     break;
                 }
-                const force_think_end = think_budget.shouldForceClose(parser.state);
+                const force_think_end = think_budget.shouldForceClose(parser.curState());
                 if (st.engine.curPos() + 2 > st.engine.maxCtx() or st.engine.curMtpPos() + 2 > st.engine.maxCtx()) {
                     if (st.engine.curPos() >= st.engine.maxCtx()) break;
                     const r = st.engine.stepOnePlain(anchor) catch {
@@ -2298,7 +2488,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                         break :blk d.sample(&rng);
                     };
                     stop_hit = emitToken(next_t, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
-                    think_budget.observeEmitted(next_t, parser.state, st.tok.tokenBytes(next_t));
+                    think_budget.observeEmitted(next_t, parser.curState(), st.tok.tokenBytes(next_t));
                     break;
                 }
 
@@ -2313,7 +2503,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     if (cur_draft == tok_mod.TOK_THINK_END) {
                         st.engine.commitFastAccept(pos0);
                         stop_hit = emitToken(cur_draft, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
-                        think_budget.observeEmitted(cur_draft, parser.state, st.tok.tokenBytes(cur_draft));
+                        think_budget.observeEmitted(cur_draft, parser.curState(), st.tok.tokenBytes(cur_draft));
                         if (!stop_hit and completion_tokens < max_tokens) {
                             const tok1: u32 = if (s_cfg.isGreedy()) vr.tok1 else blk_t1: {
                                 const p1 = st.engine.buildDistForSlot(1, s_cfg, null) catch {
@@ -2323,7 +2513,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                                 break :blk_t1 p1.sample(&rng);
                             };
                             stop_hit = emitToken(tok1, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
-                            think_budget.observeEmitted(tok1, parser.state, st.tok.tokenBytes(tok1));
+                            think_budget.observeEmitted(tok1, parser.curState(), st.tok.tokenBytes(tok1));
                             anchor = tok1;
                             if (!stop_hit and completion_tokens < max_tokens) {
                                 cur_draft = if (tok1 == vr.tok1)
@@ -2338,7 +2528,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     } else {
                         const bonus: u32 = tok_mod.TOK_THINK_END;
                         stop_hit = emitToken(bonus, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
-                        think_budget.observeEmitted(bonus, parser.state, st.tok.tokenBytes(bonus));
+                        think_budget.observeEmitted(bonus, parser.curState(), st.tok.tokenBytes(bonus));
                         const want_more = !stop_hit and completion_tokens < max_tokens;
                         cur_draft = st.engine.mtpRollbackAndDraft(pos0, bonus, want_more) catch {
                             decode_failed = true;
@@ -2350,17 +2540,17 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     if (vr.tok0 == cur_draft) {
                         st.engine.commitFastAccept(pos0);
                         stop_hit = emitToken(cur_draft, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
-                        think_budget.observeEmitted(cur_draft, parser.state, st.tok.tokenBytes(cur_draft));
+                        think_budget.observeEmitted(cur_draft, parser.curState(), st.tok.tokenBytes(cur_draft));
                         if (!stop_hit and completion_tokens < max_tokens) {
                             stop_hit = emitToken(vr.tok1, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
-                            think_budget.observeEmitted(vr.tok1, parser.state, st.tok.tokenBytes(vr.tok1));
+                            think_budget.observeEmitted(vr.tok1, parser.curState(), st.tok.tokenBytes(vr.tok1));
                         }
                         anchor = vr.tok1;
                         cur_draft = vr.spec_next_draft;
                     } else {
                         const bonus = vr.tok0;
                         stop_hit = emitToken(bonus, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
-                        think_budget.observeEmitted(bonus, parser.state, st.tok.tokenBytes(bonus));
+                        think_budget.observeEmitted(bonus, parser.curState(), st.tok.tokenBytes(bonus));
                         const want_more = !stop_hit and completion_tokens < max_tokens;
                         cur_draft = st.engine.mtpRollbackAndDraft(pos0, bonus, want_more) catch {
                             decode_failed = true;
@@ -2380,7 +2570,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     if (accepted) {
                         st.engine.commitFastAccept(pos0);
                         stop_hit = emitToken(cur_draft, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
-                        think_budget.observeEmitted(cur_draft, parser.state, st.tok.tokenBytes(cur_draft));
+                        think_budget.observeEmitted(cur_draft, parser.curState(), st.tok.tokenBytes(cur_draft));
                         if (!stop_hit and completion_tokens < max_tokens) {
                             const p1 = st.engine.buildDistForSlot(1, s_cfg, null) catch {
                                 decode_failed = true;
@@ -2388,7 +2578,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                             };
                             const tok1 = p1.sample(&rng);
                             stop_hit = emitToken(tok1, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
-                            think_budget.observeEmitted(tok1, parser.state, st.tok.tokenBytes(tok1));
+                            think_budget.observeEmitted(tok1, parser.curState(), st.tok.tokenBytes(tok1));
                             anchor = tok1;
                             if (!stop_hit and completion_tokens < max_tokens) {
                                 cur_draft = if (tok1 == vr.tok1)
@@ -2403,7 +2593,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     } else {
                         const bonus = sampler.sampleExcluding(&p0, cur_draft, &rng);
                         stop_hit = emitToken(bonus, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
-                        think_budget.observeEmitted(bonus, parser.state, st.tok.tokenBytes(bonus));
+                        think_budget.observeEmitted(bonus, parser.curState(), st.tok.tokenBytes(bonus));
                         const want_more = !stop_hit and completion_tokens < max_tokens;
                         cur_draft = st.engine.mtpRollbackAndDraft(pos0, bonus, want_more) catch {
                             decode_failed = true;
@@ -2420,14 +2610,14 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     break;
                 }
                 if (st.engine.curPos() >= st.engine.maxCtx()) break;
-                const force_think_end = think_budget.shouldForceClose(parser.state);
+                const force_think_end = think_budget.shouldForceClose(parser.curState());
                 const r = st.engine.stepOnePlain(cur_tok) catch {
                     decode_failed = true;
                     break;
                 };
                 const next_t: u32 = if (force_think_end) blk_ft: {
                     think_budget.forced_closed = true;
-                    break :blk_ft tok_mod.TOK_THINK_END;
+                    break :blk_ft think_end_tok;
                 } else if (s_cfg.isGreedy()) r.next_tok else blk: {
                     const d = st.engine.buildDistForSlot(0, s_cfg, if (s_cfg.hasPenalties()) &seen_counts else null) catch {
                         decode_failed = true;
@@ -2437,7 +2627,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                 };
                 cur_tok = next_t;
                 stop_hit = emitToken(cur_tok, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, s_cfg.hasPenalties(), &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
-                think_budget.observeEmitted(cur_tok, parser.state, st.tok.tokenBytes(cur_tok));
+                think_budget.observeEmitted(cur_tok, parser.curState(), st.tok.tokenBytes(cur_tok));
             }
         }
     }
@@ -2955,9 +3145,92 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     var dev: hal.Device = .{};
     try dev.initNvidiaInPlace(cfg.gpu_selector);
     errdefer dev.deinit();
-    try dev.initComputeEngine(256);
+    try dev.initComputeEngine(if (tk.pretok == .tekken) 512 else 256);
     const boosted = dev.enablePerfBoost();
     const free_before = try dev.queryFreeVram();
+
+    if (tk.pretok == .tekken) {
+        if (tk.vocab_size != mistral5.VOCAB) {
+            std.debug.print("Mistral 5 tokenizer vocab_size mismatch: got {d}, expected {d}\n", .{ tk.vocab_size, mistral5.VOCAB });
+            return error.TokenizerVocabMismatch;
+        }
+        var m5_cfg = cfg;
+        m5_cfg.use_mtp = false;
+        if (std.mem.eql(u8, m5_cfg.model_name, "qwen4-35b-a3b")) {
+            m5_cfg.model_name = "mistral5-nano-95b-a7b";
+        }
+        // Default to CPU+GPU hybrid MoE on 1x GPU unless user explicitly set a huge VRAM cap
+        const use_hybrid = m5_cfg.hybrid_moe or (free_before < 56 * 1024 * 1024 * 1024);
+
+        const t_load0 = nowNs();
+        var m5_model = try mistral5.Mistral5Nv.init(allocator, &dev, m5_cfg.model_dir, .{
+            .max_ctx = m5_cfg.max_ctx,
+            .vram_budget_mb = m5_cfg.vram_budget_mb,
+            .hybrid_moe = use_hybrid,
+            .cpu_threads = m5_cfg.cpu_threads,
+            .enable_dma_promote = m5_cfg.enable_dma_promote,
+            .fp8_dense = m5_cfg.fp8_dense,
+        });
+        var m5_cleaned = false;
+        errdefer if (!m5_cleaned) m5_model.deinit();
+        const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
+
+        const listen_fd = try bindAndListen(m5_cfg.host, m5_cfg.port);
+        defer closeFd(listen_fd);
+
+        var state = ServerState{
+            .allocator = allocator,
+            .cfg = m5_cfg,
+            .engine = .{ .m5_nv = &m5_model },
+            .backend_name = "tako-nv-m5",
+            .dev_name = dev.caps.name(),
+            .dev_isa = @tagName(dev.caps.isa),
+            .tok = &tk,
+            .auth = auth,
+            .prefix_cache = PrefixCache.init(allocator),
+            .model_digest = computeModelDigest(allocator, m5_cfg.model_dir),
+            .started_at = unixSec(),
+        };
+        defer state.prefix_cache.deinit();
+
+        std.debug.print(
+            "tako serve listening on http://{s}:{d} | backend=tako-nv-m5 | model={s} | device={s} ({s}, perf_boost={}) | dense={s} | hybrid_moe={} | max_ctx={d} | load={d:.2}s | VRAM free={d} MiB\n",
+            .{
+                m5_cfg.host,
+                m5_cfg.port,
+                m5_cfg.model_name,
+                dev.caps.name(),
+                @tagName(dev.caps.isa),
+                boosted,
+                if (m5_cfg.fp8_dense) "FP8-E4M3" else "BF16",
+                use_hybrid,
+                m5_cfg.max_ctx,
+                load_s,
+                (try dev.queryFreeVram()) / (1024 * 1024),
+            },
+        );
+
+        runServeLoop(&state, listen_fd);
+
+        std.debug.print("\ntako serve (m5) shutting down (unhealthy={})...\n", .{state.unhealthy});
+        state.prefix_cache.clear();
+        if (state.unhealthy or m5_model.isDeviceFaulted()) {
+            std.debug.print("tako serve exiting non-zero after GPU fault (skipping unsafe buffer unmap)\n", .{});
+            m5_cleaned = true;
+            return error.DeviceFaulted;
+        }
+        try m5_model.scrubSessionMemoryChecked();
+        m5_cleaned = true;
+        try m5_model.deinitChecked();
+        const free_after = try dev.queryFreeVram();
+        std.debug.print("tako serve (m5) teardown complete (VRAM free before={d} MiB, after={d} MiB, active_allocs={d})\n", .{
+            free_before / (1024 * 1024),
+            free_after / (1024 * 1024),
+            dev.nv.mem.active_allocations,
+        });
+        try dev.deinitChecked();
+        return;
+    }
 
     var nv_cfg = cfg;
     if (nv_cfg.hybrid_moe and nv_cfg.use_mtp) {
@@ -3088,6 +3361,8 @@ pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void 
             cfg.cpu_threads = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, a, "--no-dma-promote")) {
             cfg.enable_dma_promote = false;
+        } else if (std.mem.eql(u8, a, "--no-fp8-dense")) {
+            cfg.fp8_dense = false;
         } else if (std.mem.eql(u8, a, "--amd-layer-slice")) {
             cfg.amd_layer_slice = true;
         } else if (std.mem.eql(u8, a, "--gpu")) {
