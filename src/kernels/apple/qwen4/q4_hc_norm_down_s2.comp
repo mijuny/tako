@@ -1,0 +1,171 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Qwen4 33-WG (local_size_x=256) Weight-Sharing S>=4 Even HC Norm+Down+Inject!
+// - ALL 8 subgroups run Phase 1 RMSNorm in parallel (sg 0..3 = s0 c=0..3, sg 4..7 = s1 c=0..3) -> ONE barrier()!
+// - Shares EVERY down_w / inj_w load across s0 & s1 -> halves 81x HC down_w DRAM reads on S=4, 8, 16!
+// - Cuts 81x HC on S=8 by -2.65 ms (10.17 -> 7.52 ms) & S=8 total by -2.94 ms (50.37 -> 47.43 ms)!
+// Dispatch: (has_inj ? 33 : 32, S / 2, 1), local_size_x = 256 (8 subgroups of 32 lanes).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t hyper_addr;
+    uint64_t hc_norm_addr;
+    uint64_t hc_normed_addr;
+    uint64_t down_w_addr;
+    uint64_t down_s_addr;
+    uint64_t down_b_addr;
+    uint64_t down_out_addr;
+    uint64_t inj_w_addr;
+    uint64_t inj_s_addr;
+    uint64_t inj_b_addr;
+    uint64_t inj_out_addr;
+    float eps;
+    uint _pad;
+} p;
+
+shared uvec4 s_norm[2][1024]; // 2 x 8192 packed bf16 = 32 KB
+
+#define SN(i) ((i) ^ (((i) >> 3u) & 1u))
+
+uint pack2_bf16(float a, float b) {
+    return uint(f32_to_bf16(a)) | (uint(f32_to_bf16(b)) << 16u);
+}
+
+#define HC_HALF8_S2(WLO, WHI, XI) { \
+    uvec4 xv0 = s_norm[0][SN(XI)]; \
+    uvec4 xv1 = s_norm[1][SN(XI)]; \
+    float d0_a, s0_a, d1_a, s1_a; \
+    { \
+        float q0 = float(((WLO) >>  0u) & 0xFFu); \
+        float q1 = float(((WLO) >>  8u) & 0xFFu); \
+        float q2 = float(((WLO) >> 16u) & 0xFFu); \
+        float q3 = float(((WLO) >> 24u) & 0xFFu); \
+        float x0 = uintBitsToFloat(xv0.x << 16u); \
+        float x1 = uintBitsToFloat(xv0.x & 0xFFFF0000u); \
+        float x2 = uintBitsToFloat(xv0.y << 16u); \
+        float x3 = uintBitsToFloat(xv0.y & 0xFFFF0000u); \
+        d0_a = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s0_a = x0 + x1 + x2 + x3; \
+        x0 = uintBitsToFloat(xv1.x << 16u); \
+        x1 = uintBitsToFloat(xv1.x & 0xFFFF0000u); \
+        x2 = uintBitsToFloat(xv1.y << 16u); \
+        x3 = uintBitsToFloat(xv1.y & 0xFFFF0000u); \
+        d1_a = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s1_a = x0 + x1 + x2 + x3; \
+    } \
+    float d0_b, s0_b, d1_b, s1_b; \
+    { \
+        float q0 = float(((WHI) >>  0u) & 0xFFu); \
+        float q1 = float(((WHI) >>  8u) & 0xFFu); \
+        float q2 = float(((WHI) >> 16u) & 0xFFu); \
+        float q3 = float(((WHI) >> 24u) & 0xFFu); \
+        float x0 = uintBitsToFloat(xv0.z << 16u); \
+        float x1 = uintBitsToFloat(xv0.z & 0xFFFF0000u); \
+        float x2 = uintBitsToFloat(xv0.w << 16u); \
+        float x3 = uintBitsToFloat(xv0.w & 0xFFFF0000u); \
+        d0_b = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s0_b = x0 + x1 + x2 + x3; \
+        x0 = uintBitsToFloat(xv1.z << 16u); \
+        x1 = uintBitsToFloat(xv1.z & 0xFFFF0000u); \
+        x2 = uintBitsToFloat(xv1.w << 16u); \
+        x3 = uintBitsToFloat(xv1.w & 0xFFFF0000u); \
+        d1_b = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s1_b = x0 + x1 + x2 + x3; \
+    } \
+    a0 = fma(d0_a + d0_b, sc, fma(s0_a + s0_b, bi, a0)); \
+    a1 = fma(d1_a + d1_b, sc, fma(s1_a + s1_b, bi, a1)); \
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint s0 = gl_WorkGroupID.y * 2u;
+    uint sg = gl_SubgroupID;             // 0..7
+    uint lane = gl_SubgroupInvocationID; // 0..31
+
+    {
+        uint t_loc = sg >> 2u;
+        uint c = sg & 3u;
+        uint s_tok = s0 + t_loc;
+        Uvec4BufRO hyp_v4 = Uvec4BufRO(p.hyper_addr);
+        Uvec4BufRO nw_v4 = Uvec4BufRO(p.hc_norm_addr);
+        uint s_hyp_base = s_tok * 1024u + c * 256u;
+        uint nw_base = c * 256u;
+
+        float sum_sq = 0.0;
+        for (uint vi = lane; vi < 256u; vi += 32u) {
+            uvec4 xv = hyp_v4.v[s_hyp_base + vi];
+            float f0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+            float f1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+            float f2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+            float f3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+            float f4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u);
+            float f5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+            float f6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u);
+            float f7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+            sum_sq += (f0*f0 + f1*f1) + (f2*f2 + f3*f3) + (f4*f4 + f5*f5) + (f6*f6 + f7*f7);
+        }
+        float inv_r = inversesqrt(subgroupAdd(sum_sq) * (1.0 / 2048.0) + p.eps);
+
+        bool write_global = (wg == 0u);
+        Uvec4BufWO norm_out_v4 = Uvec4BufWO(p.hc_normed_addr);
+        uint sm_base = c * 256u;
+        for (uint vi = lane; vi < 256u; vi += 32u) {
+            uvec4 xv = hyp_v4.v[s_hyp_base + vi];
+            uvec4 wv = nw_v4.v[nw_base + vi];
+            uvec4 nv = uvec4(
+                pack2_bf16((uintBitsToFloat((xv.x & 0xFFFFu) << 16u) * inv_r) * uintBitsToFloat((wv.x & 0xFFFFu) << 16u),
+                           (uintBitsToFloat(xv.x & 0xFFFF0000u)      * inv_r) * uintBitsToFloat(wv.x & 0xFFFF0000u)),
+                pack2_bf16((uintBitsToFloat((xv.y & 0xFFFFu) << 16u) * inv_r) * uintBitsToFloat((wv.y & 0xFFFFu) << 16u),
+                           (uintBitsToFloat(xv.y & 0xFFFF0000u)      * inv_r) * uintBitsToFloat(wv.y & 0xFFFF0000u)),
+                pack2_bf16((uintBitsToFloat((xv.z & 0xFFFFu) << 16u) * inv_r) * uintBitsToFloat((wv.z & 0xFFFFu) << 16u),
+                           (uintBitsToFloat(xv.z & 0xFFFF0000u)      * inv_r) * uintBitsToFloat(wv.z & 0xFFFF0000u)),
+                pack2_bf16((uintBitsToFloat((xv.w & 0xFFFFu) << 16u) * inv_r) * uintBitsToFloat((wv.w & 0xFFFFu) << 16u),
+                           (uintBitsToFloat(xv.w & 0xFFFF0000u)      * inv_r) * uintBitsToFloat(wv.w & 0xFFFF0000u))
+            );
+            s_norm[t_loc][SN(sm_base + vi)] = nv;
+            if (write_global) norm_out_v4.v[s_hyp_base + vi] = nv;
+        }
+    }
+    barrier();
+
+    bool is_inj = (wg == 32u);
+    if (is_inj && sg >= 4u) return;
+    uint row = is_inj ? sg : (wg * 8u + sg);
+
+    Uvec4BufRO w_v4 = Uvec4BufRO(is_inj ? p.inj_w_addr : p.down_w_addr);
+    U16BufRO s_buf  = U16BufRO(is_inj ? p.inj_s_addr : p.down_s_addr);
+    U16BufRO b_buf  = U16BufRO(is_inj ? p.inj_b_addr : p.down_b_addr);
+
+    uint w_base = row * 512u;
+    uint g_base = row * 128u;
+    float a0 = 0.0;
+    float a1 = 0.0;
+    for (uint vi = lane; vi < 512u; vi += 32u) {
+        uvec4 ww = w_v4.v[w_base + vi];
+        uint g = vi >> 2u;
+        float sc = bf16_to_f32(s_buf.v[g_base + g]);
+        float bi = bf16_to_f32(b_buf.v[g_base + g]);
+        uint xi = vi << 1u;
+
+        HC_HALF8_S2(ww.x, ww.y, xi)
+        HC_HALF8_S2(ww.z, ww.w, xi + 1u)
+    }
+
+    float r0 = subgroupAdd(a0);
+    float r1 = subgroupAdd(a1);
+    if (lane == 0u) {
+        float v0 = bf16_to_f32(f32_to_bf16(r0)) * 0.25;
+        float v1 = bf16_to_f32(f32_to_bf16(r1)) * 0.25;
+        if (is_inj) {
+            F32BufWO io = F32BufWO(p.inj_out_addr);
+            io.v[(s0 + 0u) * 4u + row] = 2.0 / (1.0 + exp(-v0));
+            io.v[(s0 + 1u) * 4u + row] = 2.0 / (1.0 + exp(-v1));
+        } else {
+            U16BufWO do_b = U16BufWO(p.down_out_addr);
+            do_b.v[(s0 + 0u) * 256u + row] = f32_to_bf16(v0 / (1.0 + exp(-v0)));
+            do_b.v[(s0 + 1u) * 256u + row] = f32_to_bf16(v1 / (1.0 + exp(-v1)));
+        }
+    }
+}

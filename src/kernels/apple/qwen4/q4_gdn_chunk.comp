@@ -1,0 +1,291 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Apple G13D Hardware simd_matrix_fmadd32 (16x16x16 FP16->FP32, sg=32)
+// Chunkwise WY GatedDeltaNet Pass 2 (C=16, <=16 KiB -> 2 WGs/core!):
+//   Holds state tile S[16_dv, 128_dk] in ONLY 2 FP32 accumulators/subgroup (16 FP32 regs/thread!)
+//   across ALL chunks (ZERO inter-chunk RAM traffic, ZERO sOut, ZERO SG_BARRIER!):
+//   Per chunk c = 0..num_chunks-1:
+//     1) Cast S0, S1 -> sS (FP16 [16, 128]) via direct frag_rc + load W (FP16 uvec4) -> sB.
+//     2) U = U_tilde - sS @ W^T ([16_dv, 16_c]) via 4-sg split-K MMA -> sU (FP16 [16, 16]).
+//     3) Y = sS @ Q_scaled^T + sU @ L^T ([16_dv, 16_c]) via MMA -> write Y_out (BF16).
+//     4) S = exp(gamma[15]) * S + sU @ K_scaled ([16_dv, 128_dk]) via MMA!
+// Dispatch: (8, 32, 1) = (Dv/16, Hv=32, 1) = 256 WGs, local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16BufRO {
+    float16_t v[];
+};
+
+layout(push_constant) uniform Params {
+    uint64_t qkv_addr;       // bf16 [S, 8192]: [q(2048), k(2048), v(4096)]
+    uint64_t wy_addr;        // scratch from wy_prep_g13d: W (+0, f16), U_tilde (+4MiB, f16), L (+8MiB, f16), gamma (+9MiB, f32)
+    uint64_t state_addr;     // f32  [32, 128, 128] (Hv, Dv, Dk)
+    uint64_t state_out_addr; // f32  [32, 128, 128]
+    uint64_t y_addr;         // bf16 [S, 4096] (S, Hv*Dv)
+    uint S;                  // 1..512
+    uint flags;              // bit 0: write_y, bit 1: write_state
+} p;
+
+const uint SS_STRIDE = 136u; // 128 + 8 halfs (16B aligned, bank-conflict-free!)
+const uint SU_STRIDE = 24u;  //  16 + 8 halfs (16B aligned, bank-conflict-free!)
+const uint ST_STRIDE = 17u;  //  16 + 1 float pad (bank-conflict-free transposed read!)
+
+shared float16_t sS[16 * SS_STRIDE]; // 4,352 B [16_dv, 128_dk]
+shared float16_t sB[16 * SS_STRIDE]; // 4,352 B [16_c, 128_dk] (W, Q_scaled, K_scaled)
+shared float16_t sU[16 * SU_STRIDE]; //   768 B [16_dv, 16_c]
+shared float16_t sL[16 * SU_STRIDE]; //   768 B [16_c, 16_c]
+shared float     sT[4][16 * ST_STRIDE]; // 4,352 B (4 subgroup 16x16 partial sums)
+shared float     s_gamma[16];        //    64 B
+// Total = 14,656 B (14.31 KiB <= 16 KiB -> 2 WGs/core on Apple G13D!)
+
+void unpack_f16_v4_to_sB(uint dst, uvec4 v) {
+    vec2 p0 = unpackHalf2x16(v.x);
+    vec2 p1 = unpackHalf2x16(v.y);
+    vec2 p2 = unpackHalf2x16(v.z);
+    vec2 p3 = unpackHalf2x16(v.w);
+    sB[dst + 0u] = float16_t(p0.x); sB[dst + 1u] = float16_t(p0.y);
+    sB[dst + 2u] = float16_t(p1.x); sB[dst + 3u] = float16_t(p1.y);
+    sB[dst + 4u] = float16_t(p2.x); sB[dst + 5u] = float16_t(p2.y);
+    sB[dst + 6u] = float16_t(p3.x); sB[dst + 7u] = float16_t(p3.y);
+}
+
+void unpack_bf16_v4_scaled_to_sB(uint dst, uvec4 v, float sc) {
+    sB[dst + 0u] = float16_t(uintBitsToFloat(v.x << 16u) * sc);
+    sB[dst + 1u] = float16_t(uintBitsToFloat(v.x & 0xFFFF0000u) * sc);
+    sB[dst + 2u] = float16_t(uintBitsToFloat(v.y << 16u) * sc);
+    sB[dst + 3u] = float16_t(uintBitsToFloat(v.y & 0xFFFF0000u) * sc);
+    sB[dst + 4u] = float16_t(uintBitsToFloat(v.z << 16u) * sc);
+    sB[dst + 5u] = float16_t(uintBitsToFloat(v.z & 0xFFFF0000u) * sc);
+    sB[dst + 6u] = float16_t(uintBitsToFloat(v.w << 16u) * sc);
+    sB[dst + 7u] = float16_t(uintBitsToFloat(v.w & 0xFFFF0000u) * sc);
+}
+
+void main() {
+    uint dv0 = gl_WorkGroupID.x * 16u; // 0, 16, ..., 112
+    uint hv  = gl_WorkGroupID.y;       // 0..31
+    uint hk  = hv >> 1u;               // 0..15
+
+    uint tid  = gl_LocalInvocationID.x;
+    uint sg   = tid >> 5u;             // 0..3
+    uint lane = tid & 31u;             // 0..31
+
+    uint f_row = ((lane >> 4u) & 1u) * 4u + ((lane >> 1u) & 3u); // 0..7
+    uint f_col = ((lane >> 3u) & 1u) * 4u + (lane & 1u) * 2u;    // 0, 2, 4, 6
+    uint r0 = f_row;
+    uint r1 = f_row + 8u;
+    uint sg_dk = sg * 32u;             // 0, 32, 64, 96
+
+    bool do_y  = (p.flags & 1u) != 0u;
+    bool do_st = (p.flags & 2u) != 0u;
+    uint num_chunks = (p.S + 15u) >> 4u;
+
+    F32BufRO st_in  = F32BufRO(p.state_addr);
+    F32BufWO st_out = F32BufWO(p.state_out_addr);
+    uint st_hv_base = (hv * 128u + dv0) * 128u;
+
+    // 0. Load initial FP32 state S[dv0..dv0+15, sg_dk..sg_dk+31] directly into S0, S1 via frag_rc!
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> S0, S1;
+#define LOAD_S(ACC, DKO) { \
+        uint _c = sg_dk + (DKO) + f_col; \
+        (ACC)[0] = st_in.v[st_hv_base + r0 * 128u + _c + 0u]; \
+        (ACC)[1] = st_in.v[st_hv_base + r0 * 128u + _c + 1u]; \
+        (ACC)[2] = st_in.v[st_hv_base + r0 * 128u + _c + 8u]; \
+        (ACC)[3] = st_in.v[st_hv_base + r0 * 128u + _c + 9u]; \
+        (ACC)[4] = st_in.v[st_hv_base + r1 * 128u + _c + 0u]; \
+        (ACC)[5] = st_in.v[st_hv_base + r1 * 128u + _c + 1u]; \
+        (ACC)[6] = st_in.v[st_hv_base + r1 * 128u + _c + 8u]; \
+        (ACC)[7] = st_in.v[st_hv_base + r1 * 128u + _c + 9u]; \
+    }
+    LOAD_S(S0,  0u)
+    LOAD_S(S1, 16u)
+#undef LOAD_S
+
+    Uvec4BufRO qkv_v4 = Uvec4BufRO(p.qkv_addr);
+    Uvec4BufRO W_v4   = Uvec4BufRO(p.wy_addr);
+    F16BufRO   U_f16  = F16BufRO(p.wy_addr + 0x400000ul);
+    F16BufRO   L_f16  = F16BufRO(p.wy_addr + 0x800000ul);
+    F32BufRO   G_buf  = F32BufRO(p.wy_addr + 0x900000ul);
+    U16BufWO   Y_out  = U16BufWO(p.y_addr);
+
+    uint l_row = tid >> 3u;   // 0..15
+    uint l_c8  = tid & 7u;    // 0..7 (each handles 2 uvec4 = 16 elements of 128!)
+
+    for (uint c = 0u; c < num_chunks; ++c) {
+        uint cid = hv * num_chunks + c;
+        uint t0 = c * 16u;
+        uint tg_l = t0 + l_row;
+        bool valid_l = (tg_l < p.S);
+
+        if (tid < 16u) {
+            s_gamma[tid] = G_buf.v[cid * 16u + tid];
+        }
+
+        // 1. Cast FP32 S0, S1 -> FP16 sS[16_dv, 128_dk] via direct frag_rc (ZERO sOut, ZERO barriers!)
+#define CAST_S(ACC, DKO) { \
+            uint _c = sg_dk + (DKO) + f_col; \
+            sS[r0 * SS_STRIDE + _c + 0u] = float16_t((ACC)[0]); \
+            sS[r0 * SS_STRIDE + _c + 1u] = float16_t((ACC)[1]); \
+            sS[r0 * SS_STRIDE + _c + 8u] = float16_t((ACC)[2]); \
+            sS[r0 * SS_STRIDE + _c + 9u] = float16_t((ACC)[3]); \
+            sS[r1 * SS_STRIDE + _c + 0u] = float16_t((ACC)[4]); \
+            sS[r1 * SS_STRIDE + _c + 1u] = float16_t((ACC)[5]); \
+            sS[r1 * SS_STRIDE + _c + 8u] = float16_t((ACC)[6]); \
+            sS[r1 * SS_STRIDE + _c + 9u] = float16_t((ACC)[7]); \
+        }
+        CAST_S(S0,  0u)
+        CAST_S(S1, 16u)
+#undef CAST_S
+
+        // Load W[16_c, 128_dk] (FP16 uvec4) -> sB
+        uint w_row_v4 = cid * 256u + l_row * 16u;
+        for (uint m = 0u; m < 2u; ++m) {
+            uint ci = l_c8 + m * 8u;
+            unpack_f16_v4_to_sB(l_row * SS_STRIDE + ci * 8u, W_v4.v[w_row_v4 + ci]);
+        }
+        barrier();
+
+        // 2. U = U_tilde - sS @ W^T ([16_dv, 16_c]) via 4-sg split-K MMA!
+        {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ws =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matS;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matWT;
+            coopMatLoad(matS,  sS, sg_dk +  0u, SS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matWT, sB, sg_dk +  0u, SS_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            ws = coopMatMulAdd(matS, matWT, ws);
+            coopMatLoad(matS,  sS, sg_dk + 16u, SS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matWT, sB, sg_dk + 16u, SS_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            ws = coopMatMulAdd(matS, matWT, ws);
+
+            sT[sg][r0 * ST_STRIDE + f_col + 0u] = ws[0]; sT[sg][r0 * ST_STRIDE + f_col + 1u] = ws[1];
+            sT[sg][r0 * ST_STRIDE + f_col + 8u] = ws[2]; sT[sg][r0 * ST_STRIDE + f_col + 9u] = ws[3];
+            sT[sg][r1 * ST_STRIDE + f_col + 0u] = ws[4]; sT[sg][r1 * ST_STRIDE + f_col + 1u] = ws[5];
+            sT[sg][r1 * ST_STRIDE + f_col + 8u] = ws[6]; sT[sg][r1 * ST_STRIDE + f_col + 9u] = ws[7];
+        }
+        barrier();
+
+        // Coalesced along dv_loc (16 contiguous halfs/row -> 1 cache line!) & write sU[16_dv, 16_c]
+        uint u_base = cid * 2048u;
+        for (uint k = 0u; k < 2u; ++k) {
+            uint idx = tid + k * 128u;
+            uint t_loc  = idx >> 4u;
+            uint dv_loc = idx & 15u;
+            uint st_idx = dv_loc * ST_STRIDE + t_loc;
+            float sw = (sT[0][st_idx] + sT[1][st_idx]) + (sT[2][st_idx] + sT[3][st_idx]);
+            float u_tilde = float(U_f16.v[u_base + t_loc * 128u + dv0 + dv_loc]);
+            sU[dv_loc * SU_STRIDE + t_loc] = float16_t(u_tilde - sw);
+        }
+
+        // 3. Compute Y = sS @ Q_scaled^T + sU @ L^T ([16_dv, 16_c])
+        if (do_y) {
+            // sB is already free (barrier above completed all W reads)! Load Q_scaled -> sB and L -> sL now!
+            float q_sc = exp(s_gamma[l_row]);
+            uint q_base_v4 = tg_l * 1024u + hk * 16u;
+            for (uint m = 0u; m < 2u; ++m) {
+                uint ci = l_c8 + m * 8u;
+                uint dst = l_row * SS_STRIDE + ci * 8u;
+                if (valid_l) {
+                    unpack_bf16_v4_scaled_to_sB(dst, qkv_v4.v[q_base_v4 + ci], q_sc);
+                } else {
+                    for (uint z = 0u; z < 8u; ++z) sB[dst + z] = float16_t(0.0);
+                }
+            }
+            for (uint k = 0u; k < 2u; ++k) {
+                uint idx = tid + k * 128u;
+                uint lr = idx >> 4u;
+                uint lc = idx & 15u;
+                sL[lr * SU_STRIDE + lc] = L_f16.v[cid * 256u + idx];
+            }
+            barrier();
+
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> y_acc =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matS;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matQT;
+            coopMatLoad(matS,  sS, sg_dk +  0u, SS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matQT, sB, sg_dk +  0u, SS_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            y_acc = coopMatMulAdd(matS, matQT, y_acc);
+            coopMatLoad(matS,  sS, sg_dk + 16u, SS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matQT, sB, sg_dk + 16u, SS_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            y_acc = coopMatMulAdd(matS, matQT, y_acc);
+            if (sg == 0u) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matU;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matLT;
+                coopMatLoad(matU,  sU, 0u, SU_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matLT, sL, 0u, SU_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                y_acc = coopMatMulAdd(matU, matLT, y_acc);
+            }
+
+            sT[sg][r0 * ST_STRIDE + f_col + 0u] = y_acc[0]; sT[sg][r0 * ST_STRIDE + f_col + 1u] = y_acc[1];
+            sT[sg][r0 * ST_STRIDE + f_col + 8u] = y_acc[2]; sT[sg][r0 * ST_STRIDE + f_col + 9u] = y_acc[3];
+            sT[sg][r1 * ST_STRIDE + f_col + 0u] = y_acc[4]; sT[sg][r1 * ST_STRIDE + f_col + 1u] = y_acc[5];
+            sT[sg][r1 * ST_STRIDE + f_col + 8u] = y_acc[6]; sT[sg][r1 * ST_STRIDE + f_col + 9u] = y_acc[7];
+            barrier();
+
+            // Coalesced along dv_loc (16 contiguous BF16 writes per token row = 32B transaction!)
+            for (uint k = 0u; k < 2u; ++k) {
+                uint idx = tid + k * 128u;
+                uint t_loc  = idx >> 4u;
+                uint dv_loc = idx & 15u;
+                uint tg = t0 + t_loc;
+                if (tg < p.S) {
+                    uint st_idx = dv_loc * ST_STRIDE + t_loc;
+                    float y_val = (sT[0][st_idx] + sT[1][st_idx]) + (sT[2][st_idx] + sT[3][st_idx]);
+                    Y_out.v[tg * 4096u + hv * 128u + dv0 + dv_loc] = f32_to_bf16(y_val);
+                }
+            }
+        }
+
+        // 4. Update FP32 state S = exp(gamma[15]) * S + sU @ K_scaled ([16_dv, 16_c] @ [16_c, 128_dk])
+        if (do_st || (c + 1u < num_chunks)) {
+            float g_end = s_gamma[15];
+            float k_sc = exp(g_end - s_gamma[l_row]);
+            uint k_base_v4 = tg_l * 1024u + 256u + hk * 16u;
+            for (uint m = 0u; m < 2u; ++m) {
+                uint ci = l_c8 + m * 8u;
+                uint dst = l_row * SS_STRIDE + ci * 8u;
+                if (valid_l) {
+                    unpack_bf16_v4_scaled_to_sB(dst, qkv_v4.v[k_base_v4 + ci], k_sc);
+                } else {
+                    for (uint z = 0u; z < 8u; ++z) sB[dst + z] = float16_t(0.0);
+                }
+            }
+            barrier();
+
+            float decay = exp(g_end);
+            S0 *= decay;
+            S1 *= decay;
+
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matU;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matK;
+            coopMatLoad(matU, sU, 0u, SU_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matK, sB, sg_dk +  0u, SS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            S0 = coopMatMulAdd(matU, matK, S0);
+            coopMatLoad(matK, sB, sg_dk + 16u, SS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            S1 = coopMatMulAdd(matU, matK, S1);
+            if (c + 1u < num_chunks) barrier();
+        }
+    }
+
+    if (do_st) {
+#define STORE_S(ACC, DKO) { \
+            uint _c = sg_dk + (DKO) + f_col; \
+            st_out.v[st_hv_base + r0 * 128u + _c + 0u] = (ACC)[0]; \
+            st_out.v[st_hv_base + r0 * 128u + _c + 1u] = (ACC)[1]; \
+            st_out.v[st_hv_base + r0 * 128u + _c + 8u] = (ACC)[2]; \
+            st_out.v[st_hv_base + r0 * 128u + _c + 9u] = (ACC)[3]; \
+            st_out.v[st_hv_base + r1 * 128u + _c + 0u] = (ACC)[4]; \
+            st_out.v[st_hv_base + r1 * 128u + _c + 1u] = (ACC)[5]; \
+            st_out.v[st_hv_base + r1 * 128u + _c + 8u] = (ACC)[6]; \
+            st_out.v[st_hv_base + r1 * 128u + _c + 9u] = (ACC)[7]; \
+        }
+        STORE_S(S0,  0u)
+        STORE_S(S1, 16u)
+#undef STORE_S
+    }
+}

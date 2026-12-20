@@ -1,0 +1,169 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Apple G13D Hardware simd_matrix_fmadd32 (16x16x16 FP16->FP32)
+// Qwen4 MoE BF16 Router GEMM: logits[S, num_experts] (f32) = X[S, dim] (bf16) @ W[num_experts, dim]^T (bf16)
+// - BM=32 (experts), BN=64 (tokens), BK=64 (dim), 4 subgroups (local_size_x = 128).
+// - Dual-RowMajor (sW[32, 64] @ sX_T[64, 64]) -> Borealis VEC2 i16,xy shared loads.
+// - Direct-register frag_rc epilogue (ZERO sOut, ZERO epilogue barriers).
+// - Only 13,056 B (~12.75 KB) smem -> 2 WGs/core on 32 KB G13D.
+// Dispatch: (ceil(num_experts / 32), ceil(S / 64), 1), local_size_x = 128.
+//   At S=512, num_experts=256: (8, 8, 1) = 64 WGs (1 exact full wave on 64-core M1 Ultra).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;    // bf16 [S, dim]
+    uint64_t w_addr;    // bf16 [num_experts, dim]
+    uint64_t out_addr;  // f32  [S, num_experts]
+    uint dim;           // 2048 (multiple of 8)
+    uint num_experts;   // 256
+    uint S;             // tokens
+} p;
+
+const uint SW_STRIDE = 68u; // 64 + 4 bank-padding, even for VEC2 loads
+const uint SX_STRIDE = 68u; // 64 + 4 bank-padding, even for VEC2 loads
+
+shared float16_t sW[32 * SW_STRIDE]; // [BM=32, BK=64] row-major
+shared float16_t sX[64 * SX_STRIDE]; // [BK=64, BN=64] row-major (transposed)
+
+void store_logit(uint gs, uint ge, float val) {
+    if (gs < p.S && ge < p.num_experts) {
+        F32BufWO(p.out_addr).v[gs * p.num_experts + ge] = val;
+    }
+}
+
+void main() {
+    uint e0 = gl_WorkGroupID.x * 32u;
+    uint s0 = gl_WorkGroupID.y * 64u;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint v4_per_row = p.dim >> 3u; // 256 uvec4/row for dim=2048
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
+
+    // Collaborative sW[32, 64] load: 128 threads = 32 rows x 4 (2 uvec4/thread)
+    uint w_row = tid >> 2u;       // 0..31
+    uint w_c = tid & 3u;          // 0..3
+    uint ge_load = e0 + w_row;
+    bool valid_w = (ge_load < p.num_experts);
+    uint w_row_base = ge_load * v4_per_row;
+    uint sw_off0 = w_row * SW_STRIDE + w_c * 8u;
+    uint sw_off1 = sw_off0 + 32u;
+
+    // Collaborative sX[64, 64] load: 128 threads = 64 tokens x 2 halves (4 uvec4/thread)
+    uint x_row = tid >> 1u;       // 0..63
+    uint x_half = tid & 1u;       // 0..1
+    uint gs_load = s0 + x_row;
+    bool valid_x = (gs_load < p.S);
+    uint x_row_base = gs_load * v4_per_row;
+    uint x_kbase = x_half * 32u;
+
+    uint sg_e = (sg >> 1u) * 16u; // 0 or 16
+    uint sg_s = (sg & 1u) * 32u;  // 0 or 32
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint vi0 = 0u; vi0 < v4_per_row; vi0 += 8u) {
+        // Load sW[32, 64]
+        uint wvi0 = vi0 + w_c;
+        if (valid_w && wvi0 < v4_per_row) {
+            uvec4 w0 = w_v4.v[w_row_base + wvi0];
+            sW[sw_off0 + 0u] = float16_t(uintBitsToFloat((w0.x & 0xFFFFu) << 16u));
+            sW[sw_off0 + 1u] = float16_t(uintBitsToFloat(w0.x & 0xFFFF0000u));
+            sW[sw_off0 + 2u] = float16_t(uintBitsToFloat((w0.y & 0xFFFFu) << 16u));
+            sW[sw_off0 + 3u] = float16_t(uintBitsToFloat(w0.y & 0xFFFF0000u));
+            sW[sw_off0 + 4u] = float16_t(uintBitsToFloat((w0.z & 0xFFFFu) << 16u));
+            sW[sw_off0 + 5u] = float16_t(uintBitsToFloat(w0.z & 0xFFFF0000u));
+            sW[sw_off0 + 6u] = float16_t(uintBitsToFloat((w0.w & 0xFFFFu) << 16u));
+            sW[sw_off0 + 7u] = float16_t(uintBitsToFloat(w0.w & 0xFFFF0000u));
+        } else {
+            for (uint i = 0u; i < 8u; ++i) sW[sw_off0 + i] = float16_t(0.0);
+        }
+        uint wvi1 = wvi0 + 4u;
+        if (valid_w && wvi1 < v4_per_row) {
+            uvec4 w1 = w_v4.v[w_row_base + wvi1];
+            sW[sw_off1 + 0u] = float16_t(uintBitsToFloat((w1.x & 0xFFFFu) << 16u));
+            sW[sw_off1 + 1u] = float16_t(uintBitsToFloat(w1.x & 0xFFFF0000u));
+            sW[sw_off1 + 2u] = float16_t(uintBitsToFloat((w1.y & 0xFFFFu) << 16u));
+            sW[sw_off1 + 3u] = float16_t(uintBitsToFloat(w1.y & 0xFFFF0000u));
+            sW[sw_off1 + 4u] = float16_t(uintBitsToFloat((w1.z & 0xFFFFu) << 16u));
+            sW[sw_off1 + 5u] = float16_t(uintBitsToFloat(w1.z & 0xFFFF0000u));
+            sW[sw_off1 + 6u] = float16_t(uintBitsToFloat((w1.w & 0xFFFFu) << 16u));
+            sW[sw_off1 + 7u] = float16_t(uintBitsToFloat(w1.w & 0xFFFF0000u));
+        } else {
+            for (uint i = 0u; i < 8u; ++i) sW[sw_off1 + i] = float16_t(0.0);
+        }
+
+        // Load sX[64, 64] transposed
+        for (uint m = 0u; m < 4u; ++m) {
+            uint xvi = vi0 + x_half * 4u + m;
+            uint k0 = x_kbase + m * 8u;
+            if (valid_x && xvi < v4_per_row) {
+                uvec4 xv = x_v4.v[x_row_base + xvi];
+                sX[(k0 + 0u) * SX_STRIDE + x_row] = float16_t(uintBitsToFloat((xv.x & 0xFFFFu) << 16u));
+                sX[(k0 + 1u) * SX_STRIDE + x_row] = float16_t(uintBitsToFloat(xv.x & 0xFFFF0000u));
+                sX[(k0 + 2u) * SX_STRIDE + x_row] = float16_t(uintBitsToFloat((xv.y & 0xFFFFu) << 16u));
+                sX[(k0 + 3u) * SX_STRIDE + x_row] = float16_t(uintBitsToFloat(xv.y & 0xFFFF0000u));
+                sX[(k0 + 4u) * SX_STRIDE + x_row] = float16_t(uintBitsToFloat((xv.z & 0xFFFFu) << 16u));
+                sX[(k0 + 5u) * SX_STRIDE + x_row] = float16_t(uintBitsToFloat(xv.z & 0xFFFF0000u));
+                sX[(k0 + 6u) * SX_STRIDE + x_row] = float16_t(uintBitsToFloat((xv.w & 0xFFFFu) << 16u));
+                sX[(k0 + 7u) * SX_STRIDE + x_row] = float16_t(uintBitsToFloat(xv.w & 0xFFFF0000u));
+            } else {
+                for (uint i = 0u; i < 8u; ++i) sX[(k0 + i) * SX_STRIDE + x_row] = float16_t(0.0);
+            }
+        }
+
+        barrier();
+
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB1;
+
+#define STEP_K16(KS) { \
+            uint _ksub = (KS) << 4u; \
+            coopMatLoad(matA,  sW, sg_e * SW_STRIDE + _ksub,       SW_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+            coopMatLoad(matB0, sX, _ksub * SX_STRIDE + sg_s + 0u,  SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+            coopMatLoad(matB1, sX, _ksub * SX_STRIDE + sg_s + 16u, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+            acc0 = coopMatMulAdd(matA, matB0, acc0); \
+            acc1 = coopMatMulAdd(matA, matB1, acc1); \
+        }
+        STEP_K16(0u)
+        STEP_K16(1u)
+        STEP_K16(2u)
+        STEP_K16(3u)
+#undef STEP_K16
+
+        barrier();
+    }
+
+    // Apple G13D hardware simd_matrix 8x8 sub-block fragment coordinates (frag_rc)
+    uint f_row = ((lane >> 4u) & 1u) * 4u + ((lane >> 1u) & 3u);
+    uint f_col = ((lane >> 3u) & 1u) * 4u + (lane & 1u) * 2u;
+    uint ge0 = e0 + sg_e + f_row;
+    uint ge1 = ge0 + 8u;
+    uint gs_base = s0 + sg_s;
+
+#define DUMP_ACC(ACC, SOFF) { \
+        store_logit(gs_base + (SOFF) + f_col + 0u, ge0, (ACC)[0]); \
+        store_logit(gs_base + (SOFF) + f_col + 1u, ge0, (ACC)[1]); \
+        store_logit(gs_base + (SOFF) + f_col + 8u, ge0, (ACC)[2]); \
+        store_logit(gs_base + (SOFF) + f_col + 9u, ge0, (ACC)[3]); \
+        store_logit(gs_base + (SOFF) + f_col + 0u, ge1, (ACC)[4]); \
+        store_logit(gs_base + (SOFF) + f_col + 1u, ge1, (ACC)[5]); \
+        store_logit(gs_base + (SOFF) + f_col + 8u, ge1, (ACC)[6]); \
+        store_logit(gs_base + (SOFF) + f_col + 9u, ge1, (ACC)[7]); \
+    }
+    DUMP_ACC(acc0, 0u)
+    DUMP_ACC(acc1, 16u)
+#undef DUMP_ACC
+}

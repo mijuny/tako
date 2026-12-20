@@ -1,0 +1,114 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA 2-Stage 64-Core Parallel Vectorized Argmax (248,320 vocab in ~0.03 ms vs 0.75 ms 1-WG!)
+//   phase=0: dispatch (64, S, 1), local_size_x = 256 -> writes 64 partial (val, idx) per token s
+//   phase=1: dispatch (1,  S, 1), local_size_x = 64  -> final argmax across 64 partials -> out_tok[s], out_val[s]
+// Uses 128-bit uvec4 loads (8 bf16/load) and subgroupMax reductions! 100% bit-exact tie-breaking (lowest idx wins).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t logits_bf16;    // bf16 [S, vocab]
+    uint64_t part_val_addr;  // f32  [S, 64]
+    uint64_t part_idx_addr;  // u32  [S, 64]
+    uint64_t out_tok_addr;   // u32  [S]
+    uint64_t out_val_addr;   // f32  [S]
+    uint64_t cand_cnt_addr;  // u32  [S] (optional: zeroed in phase=1 when non-zero)
+    uint vocab_size;         // 248320 (multiple of 8)
+    uint phase;              // 0 or 1
+} p;
+
+shared float sg_val[8];
+shared uint sg_idx[8];
+
+void main() {
+    uint s = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+
+    if (p.phase == 0u) {
+        uint wg = gl_WorkGroupID.x; // 0..63
+        uint v4_vocab = p.vocab_size >> 3u; // 31040 uvec4 for vocab=248320
+        uint base_v4 = s * v4_vocab;
+        Uvec4BufRO in_v4 = Uvec4BufRO(p.logits_bf16);
+
+        float best_v = -1e30;
+        uint best_i = 0u;
+
+        // 64 WGs * 256 threads = 16,384 threads -> ~1.9 uvec4 (15 bf16) per thread!
+        uint stride = 64u * 256u;
+        for (uint vi = wg * 256u + tid; vi < v4_vocab; vi += stride) {
+            uvec4 xv = in_v4.v[base_v4 + vi];
+            uint i0 = vi << 3u;
+            float f0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+            float f1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+            float f2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+            float f3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+            float f4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u);
+            float f5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+            float f6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u);
+            float f7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+
+            if (f0 > best_v || (f0 == best_v && (i0 + 0u) < best_i)) { best_v = f0; best_i = i0 + 0u; }
+            if (f1 > best_v || (f1 == best_v && (i0 + 1u) < best_i)) { best_v = f1; best_i = i0 + 1u; }
+            if (f2 > best_v || (f2 == best_v && (i0 + 2u) < best_i)) { best_v = f2; best_i = i0 + 2u; }
+            if (f3 > best_v || (f3 == best_v && (i0 + 3u) < best_i)) { best_v = f3; best_i = i0 + 3u; }
+            if (f4 > best_v || (f4 == best_v && (i0 + 4u) < best_i)) { best_v = f4; best_i = i0 + 4u; }
+            if (f5 > best_v || (f5 == best_v && (i0 + 5u) < best_i)) { best_v = f5; best_i = i0 + 5u; }
+            if (f6 > best_v || (f6 == best_v && (i0 + 6u) < best_i)) { best_v = f6; best_i = i0 + 6u; }
+            if (f7 > best_v || (f7 == best_v && (i0 + 7u) < best_i)) { best_v = f7; best_i = i0 + 7u; }
+        }
+
+        float smax = subgroupMax(best_v);
+        uint sidx = subgroupMin((best_v == smax) ? best_i : 0xFFFFFFFFu);
+        if (subgroupElect()) {
+            sg_val[sg] = smax;
+            sg_idx[sg] = sidx;
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float bv = sg_val[0];
+            uint bi = sg_idx[0];
+            for (uint k = 1u; k < 8u; ++k) {
+                if (sg_val[k] > bv || (sg_val[k] == bv && sg_idx[k] < bi)) {
+                    bv = sg_val[k];
+                    bi = sg_idx[k];
+                }
+            }
+            F32BufWO(p.part_val_addr).v[s * 64u + wg] = bv;
+            UintBufWO(p.part_idx_addr).v[s * 64u + wg] = bi;
+        }
+    } else {
+        // Phase 1: 64 active lanes (2 subgroups of 32) reduce the 64 partials in ~3 cycles!
+        float bv = -1e30;
+        uint bi = 0xFFFFFFFFu;
+        if (tid < 64u) {
+            bv = F32BufRO(p.part_val_addr).v[s * 64u + tid];
+            bi = UintBufRO(p.part_idx_addr).v[s * 64u + tid];
+        }
+        float smax = subgroupMax(bv);
+        uint sidx = subgroupMin((bv == smax) ? bi : 0xFFFFFFFFu);
+        if (subgroupElect()) {
+            sg_val[sg] = smax;
+            sg_idx[sg] = sidx;
+        }
+        barrier();
+        if (tid == 0u) {
+            float fv = sg_val[0];
+            uint fi = sg_idx[0];
+            if (sg_val[1] > fv || (sg_val[1] == fv && sg_idx[1] < fi)) {
+                fv = sg_val[1];
+                fi = sg_idx[1];
+            }
+            UintBufWO(p.out_tok_addr).v[s] = fi;
+            if (p.out_val_addr != 0ul) {
+                F32BufWO(p.out_val_addr).v[s] = fv;
+            }
+            if (p.cand_cnt_addr != 0ul) {
+                UintBufWO(p.cand_cnt_addr).v[s] = 0u;
+            }
+        }
+    }
+}

@@ -1,0 +1,352 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Apple G13D Hardware simd_matrix_fmadd32 (16x16x16 FP16->FP32)
+// GQA-8 Split-KV FlashDecoding (phase == 1) for Symmetric Q8_0 KV Cache!
+// - Packs 8 GQA query heads x up to 2 tokens (S=1..2 -> 8..16 Q rows!) into ONE 16x256 Q-resident tile!
+// - Cuts K/V DRAM reads & int8 bitfieldExtract dequant up to 16x vs scalar SDPA, eliminates per-token
+//   subgroupAdd, and executes QK^T and PV on Apple G13D's 21 TFLOP/s hardware matrix engines!
+// - Total threadgroup mem: 16,320 B (15.94 KiB <= 16 KiB -> 2 WGs/core on Apple G13D!).
+// - Outputs exact [S, 16, num_splits, 260] partials compatible with existing qwen4_attn_sdpa_q8 phase==2!
+// Dispatch: (2, ceil(S / 2), num_splits), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;         // bf16 [S, 16, 256]
+    uint64_t qg_addr;        // bf16 [S, 16, 512] (unused in phase 1)
+    uint64_t k_cache_addr;   // i8   [2, max_ctx, 256] as uvec4[2, max_ctx, 16]
+    uint64_t v_cache_addr;   // i8   [2, max_ctx, 256] as uvec4[2, max_ctx, 16]
+    uint64_t k_scale_addr;   // f32  [2, max_ctx]
+    uint64_t v_scale_addr;   // f32  [2, max_ctx]
+    uint64_t out_addr;       // bf16 [S, 16, 256] (unused in phase 1)
+    uint64_t split_addr;     // f32  [S, 16, num_splits, 260]: [a(256), m, l, pad, pad]
+    uint pos0;
+    uint max_ctx;
+    float scale;             // 0.0625
+    uint num_splits;         // 1..128
+    uint phase;              // 1 (GQA Split-KV coopmat map)
+    uint S_total;            // total S in this batch (1..16)
+    uint64_t pos_addr;       // optional: u32[1] dynamic pos0 for pre-recorded command buffers
+} p;
+
+const uint SQ_STRIDE = 264u;  // 256 + 8 halfs (16B aligned, bank-conflict-free!)
+const uint SK_STRIDE = 72u;   //  64 + 8 halfs (16B aligned, bank-conflict-free!)
+const uint SV_STRIDE = 136u;  // 128 + 8 halfs (16B aligned, bank-conflict-free!)
+
+shared float16_t sQ[16 * SQ_STRIDE]; //  8,448 B (r = s_loc*8 + h_loc: 2 tokens x 8 GQA heads!)
+shared float16_t sKV[32 * SK_STRIDE];//  4,608 B (K: 32*72=2304; V: 16*136=2176 <= 2304)
+shared float     sS[16 * 32];        //  2,048 B
+shared float16_t sP[16 * 32];        //  1,024 B
+shared float     s_m[16];            //     64 B
+shared float     s_l[16];            //     64 B
+shared float     s_alpha[16];        //     64 B
+// Total = 16,320 B (15.94 KiB <= 16.0 KiB -> 2 WGs/core on Apple G13D!)
+
+void main() {
+    uint kv_h   = gl_WorkGroupID.x;          // 0..1
+    uint s_base = gl_WorkGroupID.y * 2u;     // 0, 2, ...
+    uint sp     = gl_WorkGroupID.z;          // 0..num_splits-1
+    if (s_base >= p.S_total) return;
+
+    uint tid  = gl_LocalInvocationID.x;      // 0..127
+    uint sg   = tid >> 5u;                   // 0..3
+    uint lane = tid & 31u;                   // 0..31
+
+    uint f_row = ((lane >> 4u) & 1u) * 4u + ((lane >> 1u) & 3u); // 0..7 -> h_loc!
+    uint f_col = ((lane >> 3u) & 1u) * 4u + (lane & 1u) * 2u;    // 0, 2, 4, 6
+
+    uint base_pos = (p.pos_addr != 0ul) ? UintBufRO(p.pos_addr).v[0u] : p.pos0;
+    uint s_last   = min(s_base + 1u, p.S_total - 1u);
+    uint total_kv = base_pos + s_last + 1u;
+    uint chunk    = (total_kv + p.num_splits - 1u) / p.num_splits;
+    uint kp_start = sp * chunk;
+    uint kp_end   = min(kp_start + chunk, total_kv);
+
+    F32BufWO s_f32 = F32BufWO(p.split_addr);
+
+    // Fast path for empty splits (when total_kv < num_splits)
+    if (kp_start >= kp_end) {
+        if (tid < 16u) {
+            uint s_idx = s_base + (tid >> 3u);
+            if (s_idx < p.S_total) {
+                uint hq = kv_h * 8u + (tid & 7u);
+                uint part_idx = (s_idx * 16u + hq) * p.num_splits + sp;
+                s_f32.v[part_idx * 260u + 256u] = -1e30;
+                s_f32.v[part_idx * 260u + 257u] = 0.0;
+            }
+        }
+        return;
+    }
+
+    if (tid < 16u) {
+        s_m[tid] = -1e30;
+        s_l[tid] = 0.0;
+    }
+
+    Uvec4BufRO q_v4 = Uvec4BufRO(p.q_addr);
+    Uvec4BufRO k_v4 = Uvec4BufRO(p.k_cache_addr);
+    Uvec4BufRO v_v4 = Uvec4BufRO(p.v_cache_addr);
+    F32BufRO k_sc   = F32BufRO(p.k_scale_addr);
+    F32BufRO v_sc   = F32BufRO(p.v_scale_addr);
+    uint sc_base    = kv_h * p.max_ctx;
+    uint kv_base_v4 = sc_base * 16u;
+
+    // Load 2 tokens x 8 GQA heads into sQ[16 * 264] (r = s_loc * 8 + h_loc)
+    uint q_r     = tid >> 3u;           // 0..15
+    uint q_c8    = tid & 7u;            // 0..7
+    uint q_s_idx = s_base + (q_r >> 3u);
+    uint q_hq    = kv_h * 8u + (q_r & 7u);
+    bool valid_q = (q_s_idx < p.S_total);
+    uint q_row_v4 = q_s_idx * 512u + q_hq * 32u;
+    for (uint it = 0u; it < 4u; ++it) {
+        uint d_v4 = it * 8u + q_c8;
+        uint sq_off = q_r * SQ_STRIDE + d_v4 * 8u;
+        if (valid_q) {
+            uvec4 qv = q_v4.v[q_row_v4 + d_v4];
+            sQ[sq_off + 0u] = float16_t(uintBitsToFloat(qv.x << 16u));
+            sQ[sq_off + 1u] = float16_t(uintBitsToFloat(qv.x & 0xFFFF0000u));
+            sQ[sq_off + 2u] = float16_t(uintBitsToFloat(qv.y << 16u));
+            sQ[sq_off + 3u] = float16_t(uintBitsToFloat(qv.y & 0xFFFF0000u));
+            sQ[sq_off + 4u] = float16_t(uintBitsToFloat(qv.z << 16u));
+            sQ[sq_off + 5u] = float16_t(uintBitsToFloat(qv.z & 0xFFFF0000u));
+            sQ[sq_off + 6u] = float16_t(uintBitsToFloat(qv.w << 16u));
+            sQ[sq_off + 7u] = float16_t(uintBitsToFloat(qv.w & 0xFFFF0000u));
+        } else {
+            for (uint i = 0u; i < 8u; ++i) sQ[sq_off + i] = float16_t(0.0);
+        }
+    }
+    barrier();
+
+    uint k_col_blk = sg >> 1u;
+    uint k_dk_half = sg & 1u;
+    uint dk_sg_off = k_dk_half * 32u;
+
+    uint kr   = tid >> 2u;   // 0..31 (128 threads = 32 rows x 4 uvec4 = 128-bit single load/thread!)
+    uint kc16 = tid & 3u;    // 0..3
+
+    uint vr   = tid >> 3u;   // 0..15 (128 threads = 16 rows x 8 uvec4 = 128-bit single load/thread!)
+    uint vc16 = tid & 7u;    // 0..7
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> O0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> O1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> O2 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> O3 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint v_col_sg = sg * 32u;
+
+    for (uint kv0 = kp_start; kv0 < kp_end; kv0 += 32u) {
+        uint tile_end = min(kv0 + 32u, kp_end);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s_acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+        for (uint dp = 0u; dp < 4u; ++dp) {
+            uint d_v4_base = dp * 4u + kc16;
+            uint gkv = kv0 + kr;
+            uint dst = kr * SK_STRIDE + kc16 * 16u;
+            if (gkv < tile_end) {
+                uvec4 kv = k_v4.v[kv_base_v4 + gkv * 16u + d_v4_base];
+                int k0 = int(kv.x), k1 = int(kv.y), k2 = int(kv.z), k3 = int(kv.w);
+                sKV[dst +  0u] = float16_t(bitfieldExtract(k0,  0, 8));
+                sKV[dst +  1u] = float16_t(bitfieldExtract(k0,  8, 8));
+                sKV[dst +  2u] = float16_t(bitfieldExtract(k0, 16, 8));
+                sKV[dst +  3u] = float16_t(bitfieldExtract(k0, 24, 8));
+                sKV[dst +  4u] = float16_t(bitfieldExtract(k1,  0, 8));
+                sKV[dst +  5u] = float16_t(bitfieldExtract(k1,  8, 8));
+                sKV[dst +  6u] = float16_t(bitfieldExtract(k1, 16, 8));
+                sKV[dst +  7u] = float16_t(bitfieldExtract(k1, 24, 8));
+                sKV[dst +  8u] = float16_t(bitfieldExtract(k2,  0, 8));
+                sKV[dst +  9u] = float16_t(bitfieldExtract(k2,  8, 8));
+                sKV[dst + 10u] = float16_t(bitfieldExtract(k2, 16, 8));
+                sKV[dst + 11u] = float16_t(bitfieldExtract(k2, 24, 8));
+                sKV[dst + 12u] = float16_t(bitfieldExtract(k3,  0, 8));
+                sKV[dst + 13u] = float16_t(bitfieldExtract(k3,  8, 8));
+                sKV[dst + 14u] = float16_t(bitfieldExtract(k3, 16, 8));
+                sKV[dst + 15u] = float16_t(bitfieldExtract(k3, 24, 8));
+            } else {
+                for (uint i = 0u; i < 16u; ++i) sKV[dst + i] = float16_t(0.0);
+            }
+            barrier();
+
+            uint q_dp_off = dp * 64u + dk_sg_off;
+            uint k_base = (k_col_blk * 16u) * SK_STRIDE + dk_sg_off;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matQ;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matK;
+            coopMatLoad(matQ, sQ,  q_dp_off +  0u, SQ_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matK, sKV, k_base   +  0u, SK_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            s_acc = coopMatMulAdd(matQ, matK, s_acc);
+            coopMatLoad(matQ, sQ,  q_dp_off + 16u, SQ_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matK, sKV, k_base   + 16u, SK_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            s_acc = coopMatMulAdd(matQ, matK, s_acc);
+            if (dp < 3u) barrier();
+        }
+
+        uint sr0 = f_row;
+        uint sr1 = f_row + 8u;
+        uint sc  = k_col_blk * 16u + f_col;
+        if (k_dk_half == 0u) {
+            sS[sr0 * 32u + sc + 0u] = s_acc[0];
+            sS[sr0 * 32u + sc + 1u] = s_acc[1];
+            sS[sr0 * 32u + sc + 8u] = s_acc[2];
+            sS[sr0 * 32u + sc + 9u] = s_acc[3];
+            sS[sr1 * 32u + sc + 0u] = s_acc[4];
+            sS[sr1 * 32u + sc + 1u] = s_acc[5];
+            sS[sr1 * 32u + sc + 8u] = s_acc[6];
+            sS[sr1 * 32u + sc + 9u] = s_acc[7];
+        }
+        barrier();
+        if (k_dk_half == 1u) {
+            sS[sr0 * 32u + sc + 0u] += s_acc[0];
+            sS[sr0 * 32u + sc + 1u] += s_acc[1];
+            sS[sr0 * 32u + sc + 8u] += s_acc[2];
+            sS[sr0 * 32u + sc + 9u] += s_acc[3];
+            sS[sr1 * 32u + sc + 0u] += s_acc[4];
+            sS[sr1 * 32u + sc + 1u] += s_acc[5];
+            sS[sr1 * 32u + sc + 8u] += s_acc[6];
+            sS[sr1 * 32u + sc + 9u] += s_acc[7];
+        }
+        barrier();
+
+        uint kv_pos = kv0 + lane;
+        float ks_lane = (kv_pos < tile_end) ? (k_sc.v[sc_base + kv_pos] * p.scale) : 0.0;
+        float vs_lane = (kv_pos < tile_end) ? (v_sc.v[sc_base + kv_pos] * 128.0) : 0.0;
+
+        for (uint ri = 0u; ri < 4u; ++ri) {
+            uint r = sg * 4u + ri;
+            uint s_idx = s_base + (r >> 3u);
+            uint my_pos = base_pos + s_idx;
+            bool valid = (s_idx < p.S_total) && (kv_pos < tile_end) && (kv_pos <= my_pos);
+            float sv = valid ? (sS[r * 32u + lane] * ks_lane) : -1e30;
+
+            float row_max = subgroupMax(sv);
+            float m_old = s_m[r];
+            float l_old = s_l[r];
+            float alpha = 1.0;
+            float p_val = 0.0;
+            float m_new = m_old;
+            float l_new = l_old;
+            if (row_max > -1e29) {
+                if (row_max > m_old) {
+                    m_new = row_max;
+                    alpha = (l_old > 0.0) ? exp(m_old - m_new) : 0.0;
+                }
+                p_val = valid ? exp(sv - m_new) : 0.0;
+                l_new = fma(l_old, alpha, subgroupAdd(p_val));
+            }
+            sP[r * 32u + lane] = float16_t(p_val * vs_lane);
+            if (lane == 0u) {
+                s_m[r] = m_new;
+                s_l[r] = l_new;
+                s_alpha[r] = alpha;
+            }
+        }
+        barrier();
+
+        float a0 = s_alpha[f_row];
+        float a1 = s_alpha[f_row + 8u];
+        if (a0 != 1.0) {
+            O0[0] *= a0; O0[1] *= a0; O0[2] *= a0; O0[3] *= a0;
+            O1[0] *= a0; O1[1] *= a0; O1[2] *= a0; O1[3] *= a0;
+            O2[0] *= a0; O2[1] *= a0; O2[2] *= a0; O2[3] *= a0;
+            O3[0] *= a0; O3[1] *= a0; O3[2] *= a0; O3[3] *= a0;
+        }
+        if (a1 != 1.0) {
+            O0[4] *= a1; O0[5] *= a1; O0[6] *= a1; O0[7] *= a1;
+            O1[4] *= a1; O1[5] *= a1; O1[6] *= a1; O1[7] *= a1;
+            O2[4] *= a1; O2[5] *= a1; O2[6] *= a1; O2[7] *= a1;
+            O3[4] *= a1; O3[5] *= a1; O3[6] *= a1; O3[7] *= a1;
+        }
+
+#define PV_LOAD_V(KV_OFF, VH) { \
+            uint gkv = kv0 + (KV_OFF) + vr; \
+            uint sv_off = vr * SV_STRIDE + vc16 * 16u; \
+            if (gkv < tile_end) { \
+                uvec4 vv = v_v4.v[kv_base_v4 + gkv * 16u + (VH) * 8u + vc16]; \
+                int v0 = int(vv.x), v1 = int(vv.y), v2 = int(vv.z), v3 = int(vv.w); \
+                sKV[sv_off +  0u] = float16_t(bitfieldExtract(v0,  0, 8)); \
+                sKV[sv_off +  1u] = float16_t(bitfieldExtract(v0,  8, 8)); \
+                sKV[sv_off +  2u] = float16_t(bitfieldExtract(v0, 16, 8)); \
+                sKV[sv_off +  3u] = float16_t(bitfieldExtract(v0, 24, 8)); \
+                sKV[sv_off +  4u] = float16_t(bitfieldExtract(v1,  0, 8)); \
+                sKV[sv_off +  5u] = float16_t(bitfieldExtract(v1,  8, 8)); \
+                sKV[sv_off +  6u] = float16_t(bitfieldExtract(v1, 16, 8)); \
+                sKV[sv_off +  7u] = float16_t(bitfieldExtract(v1, 24, 8)); \
+                sKV[sv_off +  8u] = float16_t(bitfieldExtract(v2,  0, 8)); \
+                sKV[sv_off +  9u] = float16_t(bitfieldExtract(v2,  8, 8)); \
+                sKV[sv_off + 10u] = float16_t(bitfieldExtract(v2, 16, 8)); \
+                sKV[sv_off + 11u] = float16_t(bitfieldExtract(v2, 24, 8)); \
+                sKV[sv_off + 12u] = float16_t(bitfieldExtract(v3,  0, 8)); \
+                sKV[sv_off + 13u] = float16_t(bitfieldExtract(v3,  8, 8)); \
+                sKV[sv_off + 14u] = float16_t(bitfieldExtract(v3, 16, 8)); \
+                sKV[sv_off + 15u] = float16_t(bitfieldExtract(v3, 24, 8)); \
+            } else { \
+                for (uint i = 0u; i < 16u; ++i) sKV[sv_off + i] = float16_t(0.0); \
+            } \
+            barrier(); \
+        }
+#define PV_BLOCK(KV_OFF) { \
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matP; \
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matV; \
+            coopMatLoad(matP, sP, (KV_OFF), 32u, gl_CooperativeMatrixLayoutRowMajor); \
+            PV_LOAD_V((KV_OFF), 0u) \
+            coopMatLoad(matV, sKV, v_col_sg +  0u, SV_STRIDE, gl_CooperativeMatrixLayoutRowMajor); O0 = coopMatMulAdd(matP, matV, O0); \
+            coopMatLoad(matV, sKV, v_col_sg + 16u, SV_STRIDE, gl_CooperativeMatrixLayoutRowMajor); O1 = coopMatMulAdd(matP, matV, O1); \
+            barrier(); \
+            PV_LOAD_V((KV_OFF), 1u) \
+            coopMatLoad(matV, sKV, v_col_sg +  0u, SV_STRIDE, gl_CooperativeMatrixLayoutRowMajor); O2 = coopMatMulAdd(matP, matV, O2); \
+            coopMatLoad(matV, sKV, v_col_sg + 16u, SV_STRIDE, gl_CooperativeMatrixLayoutRowMajor); O3 = coopMatMulAdd(matP, matV, O3); \
+            barrier(); \
+        }
+        PV_BLOCK(0u)
+        if (kv0 + 16u < tile_end) {
+            PV_BLOCK(16u)
+        }
+#undef PV_BLOCK
+#undef PV_LOAD_V
+    }
+
+    // Write [a(256), m, l] partials into split_addr[part_idx * 260] (undoing 128x v_scale factor!)
+    const float INV_128 = 0.0078125;
+    uint hq  = kv_h * 8u + f_row;
+    uint s0  = s_base;
+    uint s1  = s_base + 1u;
+    uint p0  = ((s0 * 16u + hq) * p.num_splits + sp) * 260u;
+    uint p1  = ((s1 * 16u + hq) * p.num_splits + sp) * 260u;
+    bool has_s1 = (s1 < p.S_total);
+
+#define DUMP_SPLIT(ACC, DOFF) { \
+        uint _db = (DOFF) + f_col; \
+        s_f32.v[p0 + _db + 0u] = (ACC)[0] * INV_128; \
+        s_f32.v[p0 + _db + 1u] = (ACC)[1] * INV_128; \
+        s_f32.v[p0 + _db + 8u] = (ACC)[2] * INV_128; \
+        s_f32.v[p0 + _db + 9u] = (ACC)[3] * INV_128; \
+        if (has_s1) { \
+            s_f32.v[p1 + _db + 0u] = (ACC)[4] * INV_128; \
+            s_f32.v[p1 + _db + 1u] = (ACC)[5] * INV_128; \
+            s_f32.v[p1 + _db + 8u] = (ACC)[6] * INV_128; \
+            s_f32.v[p1 + _db + 9u] = (ACC)[7] * INV_128; \
+        } \
+    }
+    DUMP_SPLIT(O0, v_col_sg +   0u)
+    DUMP_SPLIT(O1, v_col_sg +  16u)
+    DUMP_SPLIT(O2, v_col_sg + 128u)
+    DUMP_SPLIT(O3, v_col_sg + 144u)
+#undef DUMP_SPLIT
+
+    if (tid < 16u) {
+        uint s_idx = s_base + (tid >> 3u);
+        if (s_idx < p.S_total) {
+            uint thq = kv_h * 8u + (tid & 7u);
+            uint part_base = ((s_idx * 16u + thq) * p.num_splits + sp) * 260u;
+            s_f32.v[part_base + 256u] = s_m[tid];
+            s_f32.v[part_base + 257u] = s_l[tid];
+        }
+    }
+}

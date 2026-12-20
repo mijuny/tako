@@ -21,6 +21,7 @@ const qwen4 = @import("models/qwen4_nv.zig");
 const qwen4_amd = @import("models/qwen4_amd.zig");
 const mistral5 = @import("models/mistral5_nv.zig");
 const mistral5_agx = @import("models/mistral5_agx.zig");
+const qwen4_agx = @import("models/qwen4_agx.zig");
 const tok_mod = @import("tokenizer.zig");
 const chat_mod = @import("chat_template.zig");
 const m5_tpl = @import("mistral_chat_template.zig");
@@ -46,6 +47,7 @@ pub const ServeConfig = struct {
     enable_dma_promote: bool = true,
     fp8_dense: bool = true,
     amd_layer_slice: bool = false,
+    ane_prefill: bool = false,
     host: []const u8 = "127.0.0.1",
     port: u16 = 8098,
     max_ctx: u32 = 32768,
@@ -1066,12 +1068,14 @@ const AnyPrefixSnapshot = union(enum) {
     qwen4: qwen4.Qwen4Nv.PrefixSnapshot,
     mistral5: mistral5.PrefixSnapshot,
     mistral5_agx: mistral5_agx.AgxPrefixSnapshot,
+    qwen4_agx: qwen4_agx.AgxQwen4PrefixSnapshot,
 
     fn deinit(self: *AnyPrefixSnapshot, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .qwen4 => |*s| s.deinit(allocator),
             .mistral5 => |*s| s.deinit(allocator),
             .mistral5_agx => |*s| s.deinit(allocator),
+            .qwen4_agx => |*s| s.deinit(allocator),
         }
     }
 
@@ -1080,6 +1084,7 @@ const AnyPrefixSnapshot = union(enum) {
             .qwen4 => |*s| s.tokens,
             .mistral5 => |*s| s.tokens,
             .mistral5_agx => |*s| s.tokens,
+            .qwen4_agx => |*s| s.tokens,
         };
     }
 
@@ -1089,6 +1094,7 @@ const AnyPrefixSnapshot = union(enum) {
             .qwen4 => |*s| s.mtp_ready and s.pos == s.tokens.len and s.mtp_pos + 1 == s.pos,
             .mistral5 => |*s| s.mtp_ready and s.pos == s.tokens.len and s.mtp_pos + 1 == s.pos,
             .mistral5_agx => |*s| s.mtp_ready and s.pos == s.tokens.len and s.mtp_pos + 1 == s.pos,
+            .qwen4_agx => |*s| s.mtp_ready and s.pos == s.tokens.len and s.mtp_pos + 1 == s.pos,
         };
     }
 
@@ -1097,6 +1103,7 @@ const AnyPrefixSnapshot = union(enum) {
             .qwen4 => |*s| s.tokens.len * @sizeOf(u32) + s.ple_conv_state.len + s.gdn_conv_slab.len + s.gdn_state_bank.len + s.mtp_prev_tail.len,
             .mistral5 => |*s| s.tokens.len * @sizeOf(u32) + s.gdp_state.len + s.gdp_conv.len + s.mqa_kv.len + s.mtp_kv.len + s.mtp_prev_tail.len,
             .mistral5_agx => |*s| s.tokens.len * @sizeOf(u32) + s.gdp_state.len + s.gdp_conv.len + s.mqa_kv.len + s.mtp_kv.len + s.mtp_h_tail.len,
+            .qwen4_agx => |*s| s.byteSize(),
         };
     }
 };
@@ -1504,18 +1511,81 @@ const PrefixCache = struct {
     }
 };
 
+const ModelFamily = enum {
+    qwen4,
+    mistral5,
+
+    fn str(self: ModelFamily) []const u8 {
+        return @tagName(self);
+    }
+
+    fn parameterSize(self: ModelFamily) []const u8 {
+        return switch (self) {
+            .qwen4 => "35B-A3B",
+            .mistral5 => "95B-A7B",
+        };
+    }
+
+    fn quantizationLevel(self: ModelFamily) []const u8 {
+        return switch (self) {
+            .qwen4 => "oQ4e",
+            .mistral5 => "MXFP4",
+        };
+    }
+};
+
 const ServeEngine = union(enum) {
     nv: *qwen4.Qwen4Nv,
     amd: *qwen4_amd.Qwen4Amd,
     m5_nv: *mistral5.Mistral5Nv,
     m5_agx: *mistral5_agx.Mistral5Agx,
+    q4_agx: *qwen4_agx.Qwen4Agx,
+
+    /// Model family: selects chat template, tokenizer, think tokens, stream parser and
+    /// the reasoning-effort -> ThinkingBudget map. Independent of backend/cache semantics.
+    fn family(self: ServeEngine) ModelFamily {
+        return switch (self) {
+            .nv, .amd, .q4_agx => .qwen4,
+            .m5_nv, .m5_agx => .mistral5,
+        };
+    }
 
     fn isMistral5(self: ServeEngine) bool {
-        return self == .m5_nv or self == .m5_agx;
+        return self.family() == .mistral5;
+    }
+
+    /// True when every PrefixSnapshot fully owns its recurrent + KV state (no live-slab aliasing),
+    /// so several conversations can coexist in PrefixCache, misses keep other slots, and the
+    /// LCP / penultimate / turn-end checkpoint plan applies. Discrete-GPU Qwen4 (nv/amd) instead
+    /// keeps a single live prefix and spills to the device kv_archive.
+    fn selfContainedSnapshots(self: ServeEngine) bool {
+        return switch (self) {
+            .m5_nv, .m5_agx, .q4_agx => true,
+            .nv, .amd => false,
+        };
+    }
+
+    /// Largest prefill batch the engine accepts per call (used for abort-friendly chunking).
+    fn maxBatch(self: ServeEngine, fallback: usize) usize {
+        return switch (self) {
+            .amd => qwen4_amd.MAX_BATCH,
+            .m5_nv => mistral5.MAX_BATCH,
+            .m5_agx => mistral5_agx.MAX_BATCH,
+            .q4_agx => qwen4_agx.MAX_BATCH,
+            .nv => fallback,
+        };
+    }
+
+    /// Engines whose MTP-observing prefill takes (compute_logits, next_tok_hint) per chunk.
+    fn hasMtpChunkPrefill(self: ServeEngine) bool {
+        return self == .m5_agx or self == .q4_agx;
     }
 
     fn vocabSize(self: ServeEngine) u32 {
-        return if (self.isMistral5()) mistral5.VOCAB else qwen4.VOCAB;
+        return switch (self.family()) {
+            .mistral5 => mistral5.VOCAB,
+            .qwen4 => qwen4.VOCAB,
+        };
     }
 
     fn isDeviceFaulted(self: ServeEngine) bool {
@@ -1524,13 +1594,24 @@ const ServeEngine = union(enum) {
             .amd => |m| m.isDeviceFaulted(),
             .m5_nv => |m| m.isDeviceFaulted(),
             .m5_agx => |m| m.isDeviceFaulted(),
+            .q4_agx => |m| m.isDeviceFaulted(),
+        };
+    }
+
+    fn isPoisoned(self: ServeEngine) bool {
+        return switch (self) {
+            .nv => |m| m.poisoned,
+            .amd => |m| m.poisoned,
+            .m5_nv => |m| m.poisoned,
+            .m5_agx => |m| m.poisoned,
+            .q4_agx => |m| m.poisoned,
         };
     }
 
     fn kvQ8(self: ServeEngine) bool {
         return switch (self) {
             .nv => |m| m.kv_q8,
-            .amd => true,
+            .amd, .q4_agx => true,
             .m5_nv, .m5_agx => false,
         };
     }
@@ -1541,6 +1622,23 @@ const ServeEngine = union(enum) {
             .amd => |m| m.mtp != null,
             .m5_nv => |m| m.hasMtp(),
             .m5_agx => |m| m.mtp != null,
+            .q4_agx => |m| m.mtp != null,
+        };
+    }
+
+    fn anePrefillActive(self: ServeEngine) bool {
+        return switch (self) {
+            .m5_agx => |m| m.isAnePrefillActive(),
+            .q4_agx => |m| m.isAnePrefillActive(),
+            else => false,
+        };
+    }
+
+    fn aneChunksExecuted(self: ServeEngine) u64 {
+        return switch (self) {
+            .m5_agx => |m| m.aneChunksExecuted(),
+            .q4_agx => |m| m.aneChunksExecuted(),
+            else => 0,
         };
     }
 
@@ -1550,6 +1648,7 @@ const ServeEngine = union(enum) {
             .amd => |m| m.max_ctx,
             .m5_nv => |m| m.max_ctx,
             .m5_agx => |m| m.max_ctx,
+            .q4_agx => |m| m.max_ctx,
         };
     }
 
@@ -1559,6 +1658,7 @@ const ServeEngine = union(enum) {
             .amd => |m| m.pos,
             .m5_nv => |m| m.pos,
             .m5_agx => |m| m.pos,
+            .q4_agx => |m| m.pos,
         };
     }
 
@@ -1568,6 +1668,7 @@ const ServeEngine = union(enum) {
             .amd => |m| m.mtp_pos,
             .m5_nv => |m| m.mtp_pos,
             .m5_agx => |m| m.mtp_pos,
+            .q4_agx => |m| m.mtp_pos,
         };
     }
 
@@ -1577,6 +1678,7 @@ const ServeEngine = union(enum) {
             .amd => |m| m.poisoned = true,
             .m5_nv => |m| m.poisoned = true,
             .m5_agx => |m| m.poisoned = true,
+            .q4_agx => |m| m.poisoned = true,
         }
     }
 
@@ -1586,6 +1688,7 @@ const ServeEngine = union(enum) {
             .amd => |m| m.store.vram_bytes + m.store.gtt_bytes,
             .m5_nv => |m| m.ws.total_bytes + m.tier.stats.vram_bytes + m.tier.stats.host_bytes,
             .m5_agx => |m| m.wstore.totalBytes(),
+            .q4_agx => |m| m.wstore.totalBytes(),
         };
     }
 
@@ -1595,6 +1698,7 @@ const ServeEngine = union(enum) {
             .amd => |m| m.store.vram_bytes,
             .m5_nv => |m| m.ws.vram_bytes + m.lm_cs_buf.size + m.tier.stats.vram_bytes,
             .m5_agx => |m| m.wstore.totalBytes(),
+            .q4_agx => |m| m.wstore.totalBytes(),
         };
     }
 
@@ -1604,6 +1708,7 @@ const ServeEngine = union(enum) {
             .amd => |m| m.scrubSessionMemoryChecked(),
             .m5_nv => |m| m.scrubSessionMemoryChecked(),
             .m5_agx => |m| m.scrubSessionMemoryChecked(),
+            .q4_agx => |m| m.scrubSessionMemoryChecked(),
         };
     }
 
@@ -1620,12 +1725,14 @@ const ServeEngine = union(enum) {
             .amd => |m| m.setCandDelta(delta),
             .m5_nv => |m| m.setCandDelta(delta),
             .m5_agx => |m| m.setCandDelta(delta),
+            .q4_agx => |m| m.setCandDelta(delta),
         }
     }
 
     fn setLmForceFull(self: ServeEngine, force: bool) void {
         switch (self) {
             .m5_agx => |m| m.setLmForceFull(force),
+            .q4_agx => |m| m.setLmForceFull(force),
             else => {},
         }
     }
@@ -1636,6 +1743,7 @@ const ServeEngine = union(enum) {
             .amd => |m| m.resetCache(),
             .m5_nv => |m| m.resetCache(),
             .m5_agx => |m| m.resetCache(),
+            .q4_agx => |m| m.resetCache(),
         };
     }
 
@@ -1657,6 +1765,10 @@ const ServeEngine = union(enum) {
                 .mistral5_agx => |*s| m.restoreAgxPrefixSnapshot(s),
                 else => error.UnsupportedOperation,
             },
+            .q4_agx => |m| switch (snap.*) {
+                .qwen4_agx => |*s| m.restoreAgxPrefixSnapshot(s),
+                else => error.UnsupportedOperation,
+            },
         };
     }
 
@@ -1666,6 +1778,7 @@ const ServeEngine = union(enum) {
             .amd => |m| .{ .qwen4 = try m.capturePrefixSnapshot(allocator, toks, observe_mtp) },
             .m5_nv => |m| .{ .mistral5 = try m.capturePrefixSnapshot(allocator, toks) },
             .m5_agx => |m| .{ .mistral5_agx = try m.captureAgxPrefixSnapshot(allocator, toks, observe_mtp) },
+            .q4_agx => |m| .{ .qwen4_agx = try m.captureAgxPrefixSnapshot(allocator, toks, observe_mtp) },
         };
     }
 
@@ -1673,7 +1786,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.findBestArchiveMatch(prompt_ids, require_mtp, session_tag),
             .amd => |m| m.findBestArchiveMatch(prompt_ids, require_mtp, session_tag),
-            .m5_nv, .m5_agx => null,
+            .m5_nv, .m5_agx, .q4_agx => null,
         };
     }
 
@@ -1687,7 +1800,7 @@ const ServeEngine = union(enum) {
                 .qwen4 => |*s| m.archiveLiveSnapshot(s, session_tag, pinned_slot),
                 else => false,
             },
-            .m5_nv, .m5_agx => false,
+            .m5_nv, .m5_agx, .q4_agx => false,
         };
     }
 
@@ -1695,7 +1808,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.restoreFromKvArchive(slot),
             .amd => |m| m.restoreFromKvArchive(slot),
-            .m5_nv, .m5_agx => error.UnsupportedOperation,
+            .m5_nv, .m5_agx, .q4_agx => error.UnsupportedOperation,
         };
     }
 
@@ -1703,7 +1816,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.cloneArchiveSnapshotForLive(slot, allocator),
             .amd => |m| m.cloneArchiveSnapshotForLive(slot, allocator),
-            .m5_nv, .m5_agx => error.UnsupportedOperation,
+            .m5_nv, .m5_agx, .q4_agx => error.UnsupportedOperation,
         };
     }
 
@@ -1711,7 +1824,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.clearKvArchiveChecked(),
             .amd => |m| m.clearKvArchive(),
-            .m5_nv, .m5_agx => {},
+            .m5_nv, .m5_agx, .q4_agx => {},
         };
     }
 
@@ -1726,6 +1839,7 @@ const ServeEngine = union(enum) {
                 const r = try m.prefillForMtp(toks);
                 break :blk .{ .next_tok = r.next_tok, .max_logit = r.max_logit, .dispatches = r.dispatches };
             },
+            .q4_agx => |m| m.prefillForMtp(toks),
             .m5_nv => |m| blk: {
                 const r = try m.prefillTokens(toks, null, null, null);
                 break :blk .{ .next_tok = r.token_id, .max_logit = m.lastMaxLogit(), .dispatches = 0 };
@@ -1739,6 +1853,7 @@ const ServeEngine = union(enum) {
                 const r = try m.prefillForMtpChunk(toks, compute_logits, next_tok_hint);
                 break :blk .{ .next_tok = r.next_tok, .max_logit = r.max_logit, .dispatches = r.dispatches };
             },
+            .q4_agx => |m| m.prefillForMtpChunk(toks, compute_logits, next_tok_hint),
             else => self.prefillForMtp(toks),
         };
     }
@@ -1748,6 +1863,7 @@ const ServeEngine = union(enum) {
             .nv => |m| m.mtpDraftInitial(anchor),
             .amd => |m| m.mtpDraftInitial(anchor),
             .m5_agx => |m| m.mtpDraftInitial(anchor),
+            .q4_agx => |m| m.mtpDraftInitial(anchor),
             .m5_nv => |m| m.mtpDraftInitial(anchor),
         };
     }
@@ -1777,6 +1893,7 @@ const ServeEngine = union(enum) {
                     .dispatches = r.dispatches,
                 };
             },
+            .q4_agx => |m| m.stepVerifyAndDraft(anchor, draft),
             .m5_nv => error.UnsupportedOperation,
         };
     }
@@ -1786,6 +1903,7 @@ const ServeEngine = union(enum) {
             .nv => |m| m.commitFastAccept(pos0),
             .amd => |m| m.commitFastAccept(pos0),
             .m5_agx => |m| m.commitFastAccept(pos0),
+            .q4_agx => |m| m.commitFastAccept(pos0),
             .m5_nv => {},
         }
     }
@@ -1795,6 +1913,7 @@ const ServeEngine = union(enum) {
             .nv => |m| m.mtpRollbackAndDraft(pos0, bonus_tok, draft_next),
             .amd => |m| m.mtpRollbackAndDraft(pos0, bonus_tok, draft_next),
             .m5_agx => |m| m.mtpRollbackAndDraft(pos0, bonus_tok, draft_next),
+            .q4_agx => |m| m.mtpRollbackAndDraft(pos0, bonus_tok, draft_next),
             .m5_nv => error.UnsupportedOperation,
         };
     }
@@ -1804,6 +1923,7 @@ const ServeEngine = union(enum) {
             .nv => |m| m.mtpRedraftSlot1(mtp_pos_target, sampled_tok1),
             .amd => |m| m.mtpRedraftSlot1(mtp_pos_target, sampled_tok1),
             .m5_agx => |m| m.mtpRedraftSlot1(mtp_pos_target, sampled_tok1),
+            .q4_agx => |m| m.mtpRedraftSlot1(mtp_pos_target, sampled_tok1),
             .m5_nv => error.UnsupportedOperation,
         };
     }
@@ -1818,6 +1938,7 @@ const ServeEngine = union(enum) {
                 const r = try m.forwardBatch(toks, compute_logits, null, null, null);
                 break :blk .{ .next_tok = r.token_id, .max_logit = if (compute_logits) m.lastMaxLogit() else 0.0, .dispatches = 0 };
             },
+            .q4_agx => |m| m.prefillBatch(toks, compute_logits),
             else => self.prefillPlain(toks),
         };
     }
@@ -1837,6 +1958,7 @@ const ServeEngine = union(enum) {
                 const r = try m.prefillTokens(toks, null, null, null);
                 break :blk .{ .next_tok = r.token_id, .max_logit = m.lastMaxLogit(), .dispatches = 0 };
             },
+            .q4_agx => |m| m.prefillBatch(toks, true),
         };
     }
 
@@ -1855,6 +1977,7 @@ const ServeEngine = union(enum) {
                 const r = try m.decodeOne(tok, null, null, null);
                 break :blk .{ .next_tok = r.token_id, .max_logit = m.lastMaxLogit(), .dispatches = 0 };
             },
+            .q4_agx => |m| m.stepOne(tok),
         };
     }
 
@@ -1864,6 +1987,7 @@ const ServeEngine = union(enum) {
             .amd => |m| m.buildDistForSlot(slot, cfg, seen),
             .m5_nv => |m| m.buildDistForSlot(slot, cfg, seen),
             .m5_agx => |m| m.buildDistForSlot(slot, cfg, seen),
+            .q4_agx => |m| m.buildDistForSlot(slot, cfg, seen),
         };
     }
 };
@@ -1915,6 +2039,34 @@ const SystemCheckpointPlan = struct {
     }
 };
 
+/// Default ThinkingBudget per model family when the request and server give none.
+/// - Mistral 5 Nano: always budgeted (low/minimal/none/off=512, medium=1536, high=2048, max/xhigh=runway;
+///   thinking disabled=256; unspecified=1536) so short Q&A never rambles for thousands of tokens.
+/// - Qwen4: the chat template already conditions reasoning length on the effort line, so only an
+///   explicit low/minimal (1024) or medium (2048) effort adds a soft cap; unspecified, none/off and
+///   high/xhigh keep the previous uncapped behaviour on every backend.
+fn defaultThinkingBudget(family: ModelFamily, reasoning_effort: ?[]const u8, enable_thinking: ?bool) ?u32 {
+    const eq = std.mem.eql;
+    switch (family) {
+        .mistral5 => {
+            if (reasoning_effort) |re| {
+                if (eq(u8, re, "low") or eq(u8, re, "minimal") or eq(u8, re, "none") or eq(u8, re, "off")) return 512;
+                if (eq(u8, re, "medium")) return 1536;
+                if (eq(u8, re, "high")) return 2048;
+                return null; // "max" / "xhigh" -> full reserve-based runway
+            }
+            if (enable_thinking == false) return 256;
+            return 1536;
+        },
+        .qwen4 => {
+            const re = reasoning_effort orelse return null;
+            if (eq(u8, re, "low") or eq(u8, re, "minimal")) return 1024;
+            if (eq(u8, re, "medium")) return 2048;
+            return null;
+        },
+    }
+}
+
 /// Plan sorted, deduplicated forward-prefill system/LCP checkpoint positions strictly inside
 /// `(cached_tokens, prompt_len - 1]`.
 /// - For Mistral 5 long system prompts (`sys_end >= 1024`), schedules a 512-aligned `+ 1` pre-tail
@@ -1931,13 +2083,13 @@ fn planSystemCheckpoints(
     best_lcp: usize,
     lcp_diverged: bool,
     prompt_len: usize,
-    is_mistral5: bool,
+    multi_checkpoint: bool, // self-contained snapshots: pre-tail + LCP + sys_end plan
 ) SystemCheckpointPlan {
     var plan: SystemCheckpointPlan = .{};
     if (prompt_len <= 1) return plan;
     const max_cut = prompt_len - 1;
 
-    if (!is_mistral5) {
+    if (!multi_checkpoint) {
         if (sys_end > cached_tokens and sys_end <= max_cut and sys_end >= 16) {
             plan.push(sys_end);
         }
@@ -2143,17 +2295,18 @@ fn sendOllamaStreamToolCall(
 }
 
 fn sendHealthResponse(st: *const ServerState, fd: i32) void {
-    const healthy = !st.unhealthy and !st.engine.isDeviceFaulted();
-    var buf: [768]u8 = undefined;
+    const healthy = !st.unhealthy and !st.engine.isDeviceFaulted() and !st.engine.isPoisoned();
+    var buf: [896]u8 = undefined;
     const body = std.fmt.bufPrint(
         &buf,
-        "{{\"status\":\"{s}\",\"backend\":\"{s}\",\"device\":\"{s}\",\"isa\":\"{s}\",\"model\":\"{s}\",\"kv_cache\":\"{s}\",\"mtp\":{},\"max_ctx\":{d},\"last_tok_s\":{d:.1},\"last_prompt_tokens\":{d},\"last_cached_tokens\":{d}{s}{s}}}",
+        "{{\"status\":\"{s}\",\"backend\":\"{s}\",\"device\":\"{s}\",\"isa\":\"{s}\",\"model\":\"{s}\",\"family\":\"{s}\",\"kv_cache\":\"{s}\",\"mtp\":{},\"max_ctx\":{d},\"last_tok_s\":{d:.1},\"last_prompt_tokens\":{d},\"last_cached_tokens\":{d}{s}{s}{s}}}",
         .{
             if (healthy) "ok" else "unhealthy",
             st.backend_name,
             st.dev_name,
             st.dev_isa,
             st.cfg.model_name,
+            st.engine.family().str(),
             if (st.engine.kvQ8()) "Q8_0" else "BF16",
             st.cfg.use_mtp and st.engine.hasMtp(),
             st.engine.maxCtx(),
@@ -2162,6 +2315,10 @@ fn sendHealthResponse(st: *const ServerState, fd: i32) void {
             st.last_cached_tokens,
             if (st.cfg.amd_layer_slice) ",\"layer_slice\":true" else "",
             if (st.cfg.hybrid_moe) ",\"hybrid_moe\":true" else "",
+            if (st.cfg.ane_prefill)
+                (if (st.engine.anePrefillActive()) ",\"ane_prefill\":true" else ",\"ane_prefill\":false")
+            else
+                "",
         },
     ) catch return;
     sendHttpResponse(fd, if (healthy) "200 OK" else "503 Service Unavailable", "application/json", body, st.cfg.cors_origin);
@@ -2173,19 +2330,20 @@ fn sendOpenAiModelsResponse(st: *const ServerState, fd: i32) void {
     defer out.deinit(allocator);
     out.appendSlice(allocator, "{\"object\":\"list\",\"data\":[") catch return;
     const appendOne = struct {
-        fn f(o: *std.ArrayList(u8), alloc: std.mem.Allocator, name: []const u8, created: i64, first: bool) !void {
+        fn f(o: *std.ArrayList(u8), alloc: std.mem.Allocator, name: []const u8, created: i64, fam: ModelFamily, first: bool) !void {
             if (!first) try o.append(alloc, ',');
             try o.appendSlice(alloc, "{\"id\":");
             try chat_mod.appendJsonString(o, alloc, name);
-            var b: [128]u8 = undefined;
-            const s = try std.fmt.bufPrint(&b, ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"tako\"}}", .{created});
+            var b: [160]u8 = undefined;
+            const s = try std.fmt.bufPrint(&b, ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"tako\",\"family\":\"{s}\"}}", .{ created, fam.str() });
             try o.appendSlice(alloc, s);
         }
     }.f;
-    appendOne(&out, allocator, st.cfg.model_name, st.started_at, true) catch return;
+    const fam = st.engine.family();
+    appendOne(&out, allocator, st.cfg.model_name, st.started_at, fam, true) catch return;
     for (st.cfg.model_aliases) |al| {
         if (std.mem.eql(u8, al, st.cfg.model_name)) continue;
-        appendOne(&out, allocator, al, st.started_at, false) catch return;
+        appendOne(&out, allocator, al, st.started_at, fam, false) catch return;
     }
     out.appendSlice(allocator, "]}") catch return;
     sendHttpResponse(fd, "200 OK", "application/json", out.items, st.cfg.cors_origin);
@@ -2201,7 +2359,7 @@ fn sendOllamaModelsResponse(st: *const ServerState, fd: i32, is_ps: bool) void {
     const vram_sz = st.engine.storeVramBytes();
 
     const appendOne = struct {
-        fn f(o: *std.ArrayList(u8), alloc: std.mem.Allocator, name: []const u8, digest: []const u8, s_sz: u64, v_sz: u64, mod: []const u8, ps: bool, first: bool) !void {
+        fn f(o: *std.ArrayList(u8), alloc: std.mem.Allocator, name: []const u8, digest: []const u8, s_sz: u64, v_sz: u64, mod: []const u8, fam: ModelFamily, ps: bool, first: bool) !void {
             if (!first) try o.append(alloc, ',');
             try o.appendSlice(alloc, "{\"name\":");
             try chat_mod.appendJsonString(o, alloc, name);
@@ -2211,15 +2369,15 @@ fn sendOllamaModelsResponse(st: *const ServerState, fd: i32, is_ps: bool) void {
             if (ps) {
                 const tail = try std.fmt.bufPrint(
                     &b,
-                    ",\"size\":{d},\"digest\":\"{s}\",\"size_vram\":{d},\"expires_at\":\"2099-01-01T00:00:00Z\",\"details\":{{\"format\":\"safetensors\",\"family\":\"qwen4\",\"parameter_size\":\"35B-A3B\",\"quantization_level\":\"oQ4e\"}}}}",
-                    .{ s_sz, digest, v_sz },
+                    ",\"size\":{d},\"digest\":\"{s}\",\"size_vram\":{d},\"expires_at\":\"2099-01-01T00:00:00Z\",\"details\":{{\"format\":\"safetensors\",\"family\":\"{s}\",\"parameter_size\":\"{s}\",\"quantization_level\":\"{s}\"}}}}",
+                    .{ s_sz, digest, v_sz, fam.str(), fam.parameterSize(), fam.quantizationLevel() },
                 );
                 try o.appendSlice(alloc, tail);
             } else {
                 const tail = try std.fmt.bufPrint(
                     &b,
-                    ",\"modified_at\":\"{s}\",\"size\":{d},\"digest\":\"{s}\",\"details\":{{\"format\":\"safetensors\",\"family\":\"qwen4\",\"parameter_size\":\"35B-A3B\",\"quantization_level\":\"oQ4e\"}}}}",
-                    .{ mod, s_sz, digest },
+                    ",\"modified_at\":\"{s}\",\"size\":{d},\"digest\":\"{s}\",\"details\":{{\"format\":\"safetensors\",\"family\":\"{s}\",\"parameter_size\":\"{s}\",\"quantization_level\":\"{s}\"}}}}",
+                    .{ mod, s_sz, digest, fam.str(), fam.parameterSize(), fam.quantizationLevel() },
                 );
                 try o.appendSlice(alloc, tail);
             }
@@ -2227,10 +2385,10 @@ fn sendOllamaModelsResponse(st: *const ServerState, fd: i32, is_ps: bool) void {
     }.f;
 
     out.appendSlice(allocator, "{\"models\":[") catch return;
-    appendOne(&out, allocator, st.cfg.model_name, &st.model_digest, sz, vram_sz, mod_at, is_ps, true) catch return;
+    appendOne(&out, allocator, st.cfg.model_name, &st.model_digest, sz, vram_sz, mod_at, st.engine.family(), is_ps, true) catch return;
     for (st.cfg.model_aliases) |al| {
         if (std.mem.eql(u8, al, st.cfg.model_name)) continue;
-        appendOne(&out, allocator, al, &st.model_digest, sz, vram_sz, mod_at, is_ps, false) catch return;
+        appendOne(&out, allocator, al, &st.model_digest, sz, vram_sz, mod_at, st.engine.family(), is_ps, false) catch return;
     }
     out.appendSlice(allocator, "]}") catch return;
     sendHttpResponse(fd, "200 OK", "application/json", out.items, st.cfg.cors_origin);
@@ -2524,7 +2682,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     var use_gpu_cands = !s_cfg.isGreedy() and !s_cfg.hasPenalties() and s_cfg.top_k >= 1 and s_cfg.top_k <= sampler.FilteredDist.MAX_CANDS;
     var req_cand_delta: f32 = 0.0;
     if (use_gpu_cands) {
-        if (st.engine == .m5_agx) {
+        if (st.engine == .m5_agx or st.engine == .q4_agx) {
             req_cand_delta = @max(3.5, 11.5 * s_cfg.temperature);
             if (s_cfg.min_p > 0.0 and s_cfg.min_p < 1.0 and s_cfg.top_p >= 1.0) {
                 req_cand_delta = @min(req_cand_delta, -@log(s_cfg.min_p) * s_cfg.temperature + 0.5);
@@ -2545,7 +2703,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     }
     st.engine.setCandDelta(req_cand_delta);
     defer st.engine.setCandDelta(0.0);
-    st.engine.setLmForceFull(st.engine == .m5_agx and !s_cfg.isGreedy() and !use_gpu_cands);
+    st.engine.setLmForceFull((st.engine == .m5_agx or st.engine == .q4_agx) and !s_cfg.isGreedy() and !use_gpu_cands);
     defer st.engine.setLmForceFull(false);
 
     // Always observe MTP during prefill whenever MTP is loaded (even on penalty requests),
@@ -2561,7 +2719,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     if (st.cfg.enable_prefix_cache) {
         // Compute partial LCP BEFORE any cache clear/invalidation/eviction (clamped to sys_end, or 4096
         // when no system role is present, so deep 10K-51K conversational branches never pollute SYS_SLOTS).
-        if (st.engine.isMistral5()) {
+        if (st.engine.selfContainedSnapshots()) {
             const lcp_cap: usize = if (sys_end > 0) sys_end else 4096;
             best_partial_lcp = st.prefix_cache.findBestPartialLcp(prompt_ids, observe_mtp, lcp_cap);
         }
@@ -2627,34 +2785,31 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         }
     }
     if (cached_tokens == 0) {
-        // Mistral 5 snapshots are self-contained (GDP + MQA KV/indexer): preserve other conversations' slots on miss!
-        if (!st.engine.isMistral5()) st.prefix_cache.clear();
+        // Self-contained snapshots (Mistral 5, Apple AGX Qwen4) own their full recurrent + KV state:
+        // preserve other conversations' slots on miss!
+        if (!st.engine.selfContainedSnapshots()) st.prefix_cache.clear();
         st.engine.resetCache() catch {
             st.unhealthy = true;
             sendJsonError(fd, allocator, "503 Service Unavailable", "Cache reset failed", cors);
             if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
             return;
         };
-    } else if (arch_restore.backend == .none and !st.engine.isMistral5()) {
+    } else if (arch_restore.backend == .none and !st.engine.selfContainedSnapshots()) {
         st.prefix_cache.invalidateBeyond(cached_tokens);
     }
 
     const reported_cached_tokens = cached_tokens;
+    const ane_chunks0 = st.engine.aneChunksExecuted();
 
     // Prefill & checkpoint sorted system/LCP cut points (pre-tail, backed-off LCP, and/or sys_end).
     // Always pass hint=null at every capture boundary so MTP state leaves mtp_ready=true && mtp_pos+1==pos!
     if (st.cfg.enable_prefix_cache) {
-        const cp_plan = planSystemCheckpoints(cached_tokens, sys_end, sys_msg_end, best_partial_lcp.lcp, best_partial_lcp.diverged, prompt_ids.len, st.engine.isMistral5());
+        const cp_plan = planSystemCheckpoints(cached_tokens, sys_end, sys_msg_end, best_partial_lcp.lcp, best_partial_lcp.diverged, prompt_ids.len, st.engine.selfContainedSnapshots());
         for (cp_plan.slice()) |cut| {
             if (cut <= cached_tokens or cut >= prompt_ids.len) continue;
             const seg = prompt_ids[cached_tokens..cut];
             var seg_off: usize = 0;
-            const seg_step: usize = switch (st.engine) {
-                .amd => qwen4_amd.MAX_BATCH,
-                .m5_nv => mistral5.MAX_BATCH,
-                .m5_agx => mistral5_agx.MAX_BATCH,
-                .nv => seg.len,
-            };
+            const seg_step: usize = st.engine.maxBatch(seg.len);
             while (seg_off < seg.len) {
                 if (g_stop_requested.load(.acquire)) {
                     sendJsonError(fd, allocator, "503 Service Unavailable", "Server shutting down", cors);
@@ -2663,7 +2818,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                 if (clientSocketClosed(fd)) return;
                 const take = @min(seg.len - seg_off, seg_step);
                 const sub = seg[seg_off .. seg_off + take];
-                const res = if (observe_mtp and st.engine == .m5_agx) blk_sm: {
+                const res = if (observe_mtp and st.engine.hasMtpChunkPrefill()) blk_sm: {
                     // Intermediate chunks inside the segment can use next-token hint; final chunk MUST pass null!
                     const hint: ?u32 = if (seg_off + take < seg.len) seg[seg_off + take] else null;
                     break :blk_sm st.engine.prefillForMtpChunk(sub, false, hint);
@@ -2671,7 +2826,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     st.engine.prefillChunkPlain(sub, false)
                 else if (observe_mtp)
                     st.engine.prefillForMtp(sub)
-                else if (st.engine.isMistral5())
+                else if (st.engine.selfContainedSnapshots())
                     st.engine.prefillChunkPlain(sub, false)
                 else
                     st.engine.prefillPlain(sub);
@@ -2711,12 +2866,12 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     const m5_tail_len: usize = if (is_nothink_tail) 2 else 1;
     var saved_m5_penultimate = false;
     const first_res: qwen4.StepResult = blk_pre: {
-        // For Mistral 5 with PrefixCache enabled and suffix > m5_tail_len: prefill suffix[0..len-tail],
-        // checkpoint prompt[0..N-tail] (so even IDENTICAL repeat prompts hit 99.998% cache AND
-        // multi-turn extensions hit N-tail even if the client reformats assistant history!),
-        // then run the final tail token(s) with compute_logits=true!
-        if (st.engine.isMistral5()) {
-            const m5_batch: usize = if (st.engine == .m5_agx) mistral5_agx.MAX_BATCH else mistral5.MAX_BATCH;
+        // For self-contained-snapshot engines (Mistral 5, AGX Qwen4) with PrefixCache enabled and
+        // suffix > m5_tail_len: prefill suffix[0..len-tail], checkpoint prompt[0..N-tail] (so even
+        // IDENTICAL repeat prompts hit 99.998% cache AND multi-turn extensions hit N-tail even if
+        // the client reformats assistant history!), then run the final tail token(s) with compute_logits=true!
+        if (st.engine.selfContainedSnapshots()) {
+            const m5_batch: usize = st.engine.maxBatch(suffix.len);
             const min_penult_len: usize = if (is_nothink_tail) 18 else 32;
             const want_penult = st.cfg.enable_prefix_cache and prompt_ids.len >= min_penult_len and suffix.len > m5_tail_len;
             const main_len: usize = if (want_penult) suffix.len - m5_tail_len else suffix.len;
@@ -2730,7 +2885,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                 if (clientSocketClosed(fd)) return;
                 const take = @min(main_len - off, m5_batch);
                 const compute_lg = !want_penult and (off + take == main_len);
-                const chunk_res = if (observe_mtp and st.engine == .m5_agx) blk_mc: {
+                const chunk_res = if (observe_mtp and st.engine.hasMtpChunkPrefill()) blk_mc: {
                     const hint: ?u32 = if (off + take < main_len) suffix[off + take] else null;
                     break :blk_mc st.engine.prefillForMtpChunk(suffix[off .. off + take], compute_lg, hint);
                 } else st.engine.prefillChunkPlain(suffix[off .. off + take], compute_lg);
@@ -2758,7 +2913,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                         return;
                     }
                 }
-                const tail_res = if (observe_mtp and st.engine == .m5_agx)
+                const tail_res = if (observe_mtp and st.engine.hasMtpChunkPrefill())
                     st.engine.prefillForMtpChunk(suffix[suffix.len - m5_tail_len ..], true, null)
                 else
                     st.engine.prefillChunkPlain(suffix[suffix.len - m5_tail_len ..], true);
@@ -2831,7 +2986,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     const prefill_ns = nowNs() - t_pre0;
 
     // Save prompt-end checkpoint into session-pinned rolling slots for instant multi-turn reuse!
-    if (st.cfg.enable_prefix_cache and prompt_ids.len >= 16 and !saved_m5_penultimate and !(st.engine.isMistral5() and suffix.len <= m5_tail_len)) {
+    if (st.cfg.enable_prefix_cache and prompt_ids.len >= 16 and !saved_m5_penultimate and !(st.engine.selfContainedSnapshots() and suffix.len <= m5_tail_len)) {
         if (st.engine.capturePrefixSnapshot(st.allocator, prompt_ids, observe_mtp)) |snap| {
             st.prefix_cache.saveForSession(snap, session_tag);
         } else |_| {
@@ -2910,24 +3065,10 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         @intCast(st.engine.maxCtx() - prompt_ids.len)
     else
         0;
-    // Map Mistral 5 reasoning_effort -> clean thinking budget when no explicit thinking_budget
-    // or server --thinking-budget was provided, preventing multi-thousand-token rambling on short Q&A
-    // while giving full room for high/max reasoning & agentic coding tasks.
-    if (st.engine.isMistral5() and req_thinking_budget == null) {
-        if (reasoning_effort) |re| {
-            if (std.mem.eql(u8, re, "low") or std.mem.eql(u8, re, "minimal") or std.mem.eql(u8, re, "none") or std.mem.eql(u8, re, "off")) {
-                req_thinking_budget = 512;
-            } else if (std.mem.eql(u8, re, "medium")) {
-                req_thinking_budget = 1536;
-            } else if (std.mem.eql(u8, re, "high")) {
-                req_thinking_budget = 2048;
-            }
-            // "max" / "xhigh" -> null (full reserve-based runway)
-        } else if (enable_thinking == false) {
-            req_thinking_budget = 256;
-        } else {
-            req_thinking_budget = 1536;
-        }
+    // Map reasoning_effort -> family-specific default thinking budget when no explicit thinking_budget
+    // or server --thinking-budget was provided (see defaultThinkingBudget).
+    if (req_thinking_budget == null) {
+        req_thinking_budget = defaultThinkingBudget(st.engine.family(), reasoning_effort, enable_thinking);
     }
     var think_budget = ThinkingBudget.init(
         starts_in_reasoning,
@@ -3110,6 +3251,8 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
 
     // 2. Decode loop: 1-submit fused MTP S=2 (greedy OR lossless Leviathan/Chen temperature) or plain S=1!
     var decode_failed = false;
+    var mtp_verify_steps: u64 = 0;
+    var mtp_accepted_drafts: u64 = 0;
     if (!stop_hit and completion_tokens < max_tokens) {
         if (use_mtp and st.engine == .m5_nv and st.engine.m5_nv.canMtpDraft()) {
             const m5 = st.engine.m5_nv;
@@ -3206,10 +3349,12 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     decode_failed = true;
                     break;
                 };
+                mtp_verify_steps += 1;
 
                 if (force_think_end) {
                     think_budget.forced_closed = true;
                     if (cur_draft == think_end_tok) {
+                        mtp_accepted_drafts += 1;
                         st.engine.commitFastAccept(pos0);
                         stop_hit = emitToken(cur_draft, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
                         think_budget.observeEmitted(cur_draft, parser.curState(), st.tok.tokenBytes(cur_draft));
@@ -3247,6 +3392,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     }
                 } else if (s_cfg.isGreedy()) {
                     if (vr.tok0 == cur_draft) {
+                        mtp_accepted_drafts += 1;
                         st.engine.commitFastAccept(pos0);
                         stop_hit = emitToken(cur_draft, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
                         think_budget.observeEmitted(cur_draft, parser.curState(), st.tok.tokenBytes(cur_draft));
@@ -3277,6 +3423,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     const p_acc = p0.probOf(cur_draft);
                     const accepted = (p_acc >= 1.0) or (p_acc > 0.0 and rng.random().float(f32) < p_acc);
                     if (accepted) {
+                        mtp_accepted_drafts += 1;
                         st.engine.commitFastAccept(pos0);
                         stop_hit = emitToken(cur_draft, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
                         think_budget.observeEmitted(cur_draft, parser.curState(), st.tok.tokenBytes(cur_draft));
@@ -3397,15 +3544,20 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         streamed_content_len = full_content.items.len;
     }
 
-    // End-of-turn PrefixCache checkpoint for Mistral 5: saves (prompt + generated tokens already fed
+    // End-of-turn PrefixCache checkpoint for self-contained-snapshot engines: saves (prompt + generated tokens already fed
     // into KV/GDP state) so multi-turn agentic loops (e.g. Pi tool calls) skip re-prefilling the
     // assistant's previous thinking + tool call output on the next turn!
-    if (st.cfg.enable_prefix_cache and st.engine.isMistral5() and !is_nothink_tail and !decode_failed and !client_disconnected) {
+    if (st.cfg.enable_prefix_cache and st.engine.selfContainedSnapshots() and !is_nothink_tail and !decode_failed and !client_disconnected) {
         const cur_p: usize = st.engine.curPos();
         const fed_gen: usize = cur_p -| prompt_ids.len;
         if (fed_gen >= 16 and cur_p <= all_tokens.items.len) {
-            if (st.engine.capturePrefixSnapshot(st.allocator, all_tokens.items[0..cur_p], observe_mtp)) |snap| {
-                st.prefix_cache.saveTurnEnd(snap, session_tag);
+            if (st.engine.capturePrefixSnapshot(st.allocator, all_tokens.items[0..cur_p], observe_mtp)) |snap_val| {
+                var snap = snap_val;
+                if (snap.matchesMtpReq(observe_mtp)) {
+                    st.prefix_cache.saveTurnEnd(snap, session_tag);
+                } else {
+                    snap.deinit(st.allocator);
+                }
             } else |_| {}
         }
     }
@@ -3422,8 +3574,23 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         (std.fmt.bufPrint(&tc_note_buf, " think_cap={d}", .{think_budget.reasoning_tokens}) catch "")
     else
         "";
+    const req_ane_chunks = st.engine.aneChunksExecuted() -| ane_chunks0;
+    var ane_note_buf: [64]u8 = undefined;
+    const ane_note: []const u8 = blk_note: {
+        if (req_ane_chunks > 0 and mtp_verify_steps > 0) {
+            const pct = (mtp_accepted_drafts * 100 + mtp_verify_steps / 2) / mtp_verify_steps;
+            break :blk_note std.fmt.bufPrint(&ane_note_buf, " ane_chunks={d} mtp_acc={d}%", .{ req_ane_chunks, pct }) catch "";
+        } else if (req_ane_chunks > 0) {
+            break :blk_note std.fmt.bufPrint(&ane_note_buf, " ane_chunks={d}", .{req_ane_chunks}) catch "";
+        } else if (mtp_verify_steps > 0) {
+            const pct = (mtp_accepted_drafts * 100 + mtp_verify_steps / 2) / mtp_verify_steps;
+            break :blk_note std.fmt.bufPrint(&ane_note_buf, " mtp_acc={d}%", .{pct}) catch "";
+        } else {
+            break :blk_note "";
+        }
+    };
     if (arch_restore.backend != .none) {
-        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}, arch={s} {d:.1}ms) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}{s}\n", .{
+        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}, arch={s} {d:.1}ms) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}{s}{s}\n", .{
             st.req_counter,
             @tagName(mode),
             prompt_ids.len,
@@ -3435,9 +3602,10 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             dec_tps,
             finish_reason,
             tc_note,
+            ane_note,
         });
     } else {
-        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}{s}\n", .{
+        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}{s}{s}\n", .{
             st.req_counter,
             @tagName(mode),
             prompt_ids.len,
@@ -3447,6 +3615,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             dec_tps,
             finish_reason,
             tc_note,
+            ane_note,
         });
     }
 
@@ -3654,7 +3823,7 @@ fn handleClient(st: *ServerState, fd: i32) void {
             return;
         }
         if (std.mem.eql(u8, req.path, "/api/version")) {
-            sendHttpResponse(fd, "200 OK", "application/json", "{\"version\":\"0.4.0-tako\"}", st.cfg.cors_origin);
+            sendHttpResponse(fd, "200 OK", "application/json", "{\"version\":\"0.5.0-tako\"}", st.cfg.cors_origin);
             return;
         }
     } else if (std.mem.eql(u8, req.method, "POST")) {
@@ -3679,13 +3848,14 @@ fn handleClient(st: *ServerState, fd: i32) void {
             return;
         }
         if (std.mem.eql(u8, req.path, "/api/show")) {
-            sendHttpResponse(
-                fd,
-                "200 OK",
-                "application/json",
-                "{\"details\":{\"format\":\"safetensors\",\"family\":\"qwen4\",\"parameter_size\":\"35B-A3B\",\"quantization_level\":\"oQ4e\"},\"capabilities\":[\"completion\",\"tools\",\"thinking\"]}",
-                st.cfg.cors_origin,
-            );
+            const fam = st.engine.family();
+            var show_buf: [256]u8 = undefined;
+            const show_body = std.fmt.bufPrint(
+                &show_buf,
+                "{{\"details\":{{\"format\":\"safetensors\",\"family\":\"{s}\",\"parameter_size\":\"{s}\",\"quantization_level\":\"{s}\"}},\"capabilities\":[\"completion\",\"tools\",\"thinking\"]}}",
+                .{ fam.str(), fam.parameterSize(), fam.quantizationLevel() },
+            ) catch return;
+            sendHttpResponse(fd, "200 OK", "application/json", show_body, st.cfg.cors_origin);
             return;
         }
     }
@@ -3746,6 +3916,82 @@ fn resolveBackend(req: BackendKind, gpu_selector: ?[]const u8) !BackendKind {
     return error.NoSupportedGpuFound;
 }
 
+/// Apple AGX (G13X, Asahi `drm_asahi`) Qwen4-35B-A3B serve path. Shares every self-contained-snapshot
+/// server feature with Mistral 5 AGX (multi-slot PrefixCache, LCP/penultimate/turn-end checkpoints,
+/// ThinkingBudget, MTP S=2, ane_chunks/mtp_acc telemetry); on UMA the PrefixCache *is* the session
+/// archive, so the discrete-GPU kv_archive is intentionally not used.
+fn runServerAgxQwen4(allocator: std.mem.Allocator, cfg: ServeConfig, auth: AuthStore, tk: *tok_mod.Tokenizer) !void {
+    var q_cfg = cfg;
+    if (q_cfg.max_ctx > qwen4_agx.MAX_SUPPORTED_CTX) q_cfg.max_ctx = qwen4_agx.MAX_SUPPORTED_CTX;
+
+    var dev = try agx_dev.AgxDevice.init(allocator, .{
+        .render_node = q_cfg.gpu_selector,
+        .uma_mb = q_cfg.vram_budget_mb,
+    });
+    errdefer dev.deinit();
+
+    const t_load0 = nowNs();
+    var model = try qwen4_agx.Qwen4Agx.init(allocator, &dev, q_cfg.model_dir, .{
+        .max_ctx = q_cfg.max_ctx,
+        .load_mtp = q_cfg.use_mtp,
+        .enable_ane_prefill = q_cfg.ane_prefill,
+    });
+    var model_cleaned = false;
+    errdefer if (!model_cleaned) model.deinit();
+    try model.warmupGraphs();
+    const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
+
+    const listen_fd = try bindAndListen(q_cfg.host, q_cfg.port);
+    defer closeFd(listen_fd);
+
+    var state = ServerState{
+        .allocator = allocator,
+        .cfg = q_cfg,
+        .engine = .{ .q4_agx = &model },
+        .backend_name = "tako-agx",
+        .dev_name = dev.probe.path(),
+        .dev_isa = @tagName(dev.chip),
+        .tok = tk,
+        .auth = auth,
+        .prefix_cache = PrefixCache.init(allocator),
+        .model_digest = computeModelDigest(allocator, q_cfg.model_dir),
+        .started_at = unixSec(),
+    };
+    defer state.prefix_cache.deinit();
+
+    std.debug.print(
+        "tako serve listening on http://{s}:{d} | backend=tako-agx | model={s} (qwen4) | device={s} ({s}, cores={d}) | max_ctx={d} | mtp={} | ane_prefill={} | load={d:.2}s | UMA={d} MiB\n",
+        .{
+            q_cfg.host,
+            q_cfg.port,
+            q_cfg.model_name,
+            dev.probe.path(),
+            @tagName(dev.chip),
+            dev.probe.params.activeCoreCount(),
+            q_cfg.max_ctx,
+            model.mtp != null,
+            model.isAnePrefillActive(),
+            load_s,
+            dev.uma_allocated_bytes / (1024 * 1024),
+        },
+    );
+
+    runServeLoop(&state, listen_fd);
+
+    std.debug.print("\ntako serve (agx qwen4) shutting down (unhealthy={})...\n", .{state.unhealthy});
+    state.prefix_cache.clear();
+    if (state.unhealthy or model.isDeviceFaulted()) {
+        std.debug.print("tako serve exiting non-zero after AGX fault (quarantined)\n", .{});
+        model_cleaned = true;
+        return error.DeviceFaulted;
+    }
+    try model.scrubSessionMemoryChecked();
+    model_cleaned = true;
+    try model.deinitChecked();
+    try dev.deinitChecked();
+    std.debug.print("tako serve (agx qwen4) teardown complete (active_allocs=0, live_binds=0)\n", .{});
+}
+
 pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     installSignalHandlers();
 
@@ -3776,8 +4022,11 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     defer tk.deinit();
 
     if (chosen == .agx) {
+        if (tk.pretok != .tekken and tk.vocab_size == qwen4_agx.VOCAB) {
+            return runServerAgxQwen4(allocator, cfg, auth, &tk);
+        }
         if (tk.pretok != .tekken or tk.vocab_size != mistral5_agx.VOCAB) {
-            std.debug.print("Apple AGX backend currently serves Mistral 5 Nano (Tekken v15) checkpoints\n", .{});
+            std.debug.print("Apple AGX backend serves Mistral 5 Nano (Tekken v15) or Qwen4-35B-A3B checkpoints\n", .{});
             return error.UnsupportedBackendOption;
         }
         var m5_cfg = cfg;
@@ -3797,6 +4046,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
             .max_ctx = m5_cfg.max_ctx,
             .fp8_dense = m5_cfg.fp8_dense,
             .use_mtp = m5_cfg.use_mtp,
+            .ane_prefill = m5_cfg.ane_prefill,
         });
         var model_cleaned = false;
         errdefer if (!model_cleaned) model.deinit();
@@ -3821,7 +4071,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         defer state.prefix_cache.deinit();
 
         std.debug.print(
-            "tako serve listening on http://{s}:{d} | backend=tako-agx | model={s} | device={s} ({s}, cores={d}) | max_ctx={d} | mtp={} | load={d:.2}s | UMA={d} MiB\n",
+            "tako serve listening on http://{s}:{d} | backend=tako-agx | model={s} | device={s} ({s}, cores={d}) | max_ctx={d} | mtp={} | ane_prefill={} | load={d:.2}s | UMA={d} MiB\n",
             .{
                 m5_cfg.host,
                 m5_cfg.port,
@@ -3831,6 +4081,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
                 dev.probe.params.activeCoreCount(),
                 m5_cfg.max_ctx,
                 model.mtp != null,
+                model.isAnePrefillActive(),
                 load_s,
                 dev.uma_allocated_bytes / (1024 * 1024),
             },
@@ -3839,6 +4090,32 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         runServeLoop(&state, listen_fd);
 
         std.debug.print("\ntako serve (agx) shutting down (unhealthy={})...\n", .{state.unhealthy});
+        const ast = model.aneStats();
+        if (ast.requested) {
+            const c_f: f64 = @floatFromInt(@max(ast.chunks_executed, 1));
+            std.debug.print(
+                "tako serve (agx) ANE stats: active={} quarantined={} chunks={d} max|x|={d:.3} max|y|={d:.3} nf={d} ane_mib={d} active_bos={d} | ms/chunk: open={d:.1} gdp_split={d:.1}(ane={d:.1}) w1={d:.1}(ane={d:.1}) mid={d:.1} w2={d:.1}(ane={d:.1}) post={d:.1}\n",
+                .{
+                    ast.active,
+                    ast.quarantined,
+                    ast.chunks_executed,
+                    ast.max_abs_x,
+                    ast.max_abs_y,
+                    ast.total_non_finite,
+                    ast.ane_bytes / (1024 * 1024),
+                    ast.active_bos,
+                    @as(f64, @floatFromInt(ast.prof_open_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_gdp_split_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_gdp_ane_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_w1_total_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_w1_ane_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_mid_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_w2_total_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_w2_ane_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_post_ns)) / (1e6 * c_f),
+                },
+            );
+        }
         state.prefix_cache.clear();
         if (state.unhealthy or model.isDeviceFaulted()) {
             std.debug.print("tako serve exiting non-zero after AGX fault (quarantined)\n", .{});
@@ -3846,8 +4123,8 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
             return error.DeviceFaulted;
         }
         try model.scrubSessionMemoryChecked();
-        try model.deinitChecked();
         model_cleaned = true;
+        try model.deinitChecked();
         try dev.deinitChecked();
         std.debug.print("tako serve (agx) teardown complete (active_allocs=0, live_binds=0)\n", .{});
         return;
@@ -4123,7 +4400,7 @@ pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void 
             \\usage: tako serve <model_dir> [--backend auto|nv|amd|agx] [--gpu <pci|index>] [--vram-mb N | --uma-mb N]
             \\                  [--host 127.0.0.1] [--port 8098] [--max-ctx 32768]
             \\                  [--model-name <name>] [--model-alias <alias>]
-            \\                  [--kv-q8 | --kv-bf16] [--no-mtp] [--no-prefix-cache]
+            \\                  [--kv-q8 | --kv-bf16] [--no-mtp] [--no-prefix-cache] [--ane-prefill]
             \\                  [--api-key <key>] [--api-keys-file <path>] [--cors-origin <origin>]
             \\
         , .{});
@@ -4171,6 +4448,8 @@ pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void 
             cfg.fp8_dense = false;
         } else if (std.mem.eql(u8, a, "--amd-layer-slice")) {
             cfg.amd_layer_slice = true;
+        } else if (std.mem.eql(u8, a, "--ane-prefill")) {
+            cfg.ane_prefill = true;
         } else if (std.mem.eql(u8, a, "--gpu")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
             i += 1;
@@ -4547,4 +4826,129 @@ test "PrefixCache 4-slot LRU & 20K/51K/31K coexistence under 2 GiB cap" {
     try std.testing.expect(cache.findBestMatch(&q31, true, 0xA003) != null);
     try std.testing.expect(cache.findBestMatch(&q20, true, 0xA001) != null);
     try std.testing.expect(cache.totalBytes() <= cache.max_cache_bytes);
+}
+
+fn makeSyntheticQ4AgxSnap(allocator: std.mem.Allocator, doc_id: u32, tok_len: usize, payload_bytes: usize, mtp_ready: bool) !AnyPrefixSnapshot {
+    const toks = try allocator.alloc(u32, tok_len);
+    errdefer allocator.free(toks);
+    for (toks, 0..) |*t, i| t.* = doc_id * 100000 + @as(u32, @intCast(i));
+    const kv = try allocator.alloc(u8, payload_bytes);
+    errdefer allocator.free(kv);
+    @memset(kv, 0);
+    const empty = [_]u8{};
+    return .{ .qwen4_agx = .{
+        .tokens = toks,
+        .pos = @intCast(tok_len),
+        .mtp_pos = if (mtp_ready and tok_len > 0) @intCast(tok_len - 1) else 0,
+        .mtp_ready = mtp_ready,
+        .ple_prev_toks = .{ 0, 0 },
+        .ple_conv_state = try allocator.dupe(u8, &empty),
+        .gdn_conv = try allocator.dupe(u8, &empty),
+        .gdn_state = try allocator.dupe(u8, &empty),
+        .attn_kv = kv,
+        .mtp_kv = try allocator.dupe(u8, &empty),
+        .mtp_prev_tail = try allocator.dupe(u8, &empty),
+    } };
+}
+
+test "ServeEngine family / selfContainedSnapshots split (AGX Qwen4 shares Mistral cache semantics)" {
+    const q4a: ServeEngine = .{ .q4_agx = undefined };
+    const m5a: ServeEngine = .{ .m5_agx = undefined };
+    const q4n: ServeEngine = .{ .nv = undefined };
+    const q4amd: ServeEngine = .{ .amd = undefined };
+    try std.testing.expectEqual(ModelFamily.qwen4, q4a.family());
+    try std.testing.expectEqual(ModelFamily.mistral5, m5a.family());
+    try std.testing.expect(q4a.selfContainedSnapshots() and m5a.selfContainedSnapshots());
+    try std.testing.expect(!q4n.selfContainedSnapshots() and !q4amd.selfContainedSnapshots());
+    try std.testing.expect(q4a.hasMtpChunkPrefill() and m5a.hasMtpChunkPrefill() and !q4n.hasMtpChunkPrefill());
+    try std.testing.expectEqual(@as(usize, qwen4_agx.MAX_BATCH), q4a.maxBatch(4096));
+    try std.testing.expectEqual(@as(usize, 4096), q4n.maxBatch(4096));
+    try std.testing.expectEqual(qwen4.VOCAB, q4a.vocabSize());
+    try std.testing.expectEqualStrings("qwen4", q4a.family().str());
+    try std.testing.expectEqualStrings("95B-A7B", m5a.family().parameterSize());
+}
+
+test "defaultThinkingBudget per model family" {
+    // Mistral 5: unchanged v18-v21 map
+    try std.testing.expectEqual(@as(?u32, 512), defaultThinkingBudget(.mistral5, "low", null));
+    try std.testing.expectEqual(@as(?u32, 512), defaultThinkingBudget(.mistral5, "none", null));
+    try std.testing.expectEqual(@as(?u32, 1536), defaultThinkingBudget(.mistral5, "medium", null));
+    try std.testing.expectEqual(@as(?u32, 2048), defaultThinkingBudget(.mistral5, "high", null));
+    try std.testing.expectEqual(@as(?u32, null), defaultThinkingBudget(.mistral5, "max", null));
+    try std.testing.expectEqual(@as(?u32, 256), defaultThinkingBudget(.mistral5, null, false));
+    try std.testing.expectEqual(@as(?u32, 1536), defaultThinkingBudget(.mistral5, null, null));
+    // Qwen4: only explicit low/minimal/medium add a soft cap; default stays uncapped on every backend
+    try std.testing.expectEqual(@as(?u32, 1024), defaultThinkingBudget(.qwen4, "low", null));
+    try std.testing.expectEqual(@as(?u32, 1024), defaultThinkingBudget(.qwen4, "minimal", null));
+    try std.testing.expectEqual(@as(?u32, 2048), defaultThinkingBudget(.qwen4, "medium", null));
+    try std.testing.expectEqual(@as(?u32, null), defaultThinkingBudget(.qwen4, "high", null));
+    try std.testing.expectEqual(@as(?u32, null), defaultThinkingBudget(.qwen4, "none", null));
+    try std.testing.expectEqual(@as(?u32, null), defaultThinkingBudget(.qwen4, null, null));
+    try std.testing.expectEqual(@as(?u32, null), defaultThinkingBudget(.qwen4, null, false));
+}
+
+test "PrefixCache AGX Qwen4 20K/51K/31K coexistence under 2 GiB cap" {
+    const alloc = std.testing.allocator;
+    // Scale 1 MiB -> 1 KiB. Exact Qwen4-35B-A3B AGX snapshot sizes (Q8_0 10 FullAttn + MTP KV = 11,440 B/token,
+    // + 61.6 MiB fixed GDN/conv/PLE state): Qwen4 tokenizer 20K=21,435 tok -> 296 MiB, 31K=33,793 -> 431 MiB,
+    // 51K=55,794 -> 671 MiB, Pi ~1.95K-token system checkpoint -> 83 MiB (4 x 83 = 332 <= 384 SYS cap).
+    const K: usize = 1024;
+    var cache = PrefixCache.init(alloc);
+    cache.max_cache_bytes = 2048 * K;
+    cache.sys_budget_bytes = 384 * K;
+    defer cache.deinit();
+
+    for (0..4) |si| {
+        cache.saveSystemPrompt(try makeSyntheticQ4AgxSnap(alloc, @intCast(10 + si), 64, 83 * K, true));
+    }
+
+    var q20: [200]u32 = undefined;
+    var q51: [200]u32 = undefined;
+    var q31: [200]u32 = undefined;
+    for (0..200) |i| {
+        q20[i] = 1 * 100000 + @as(u32, @intCast(i));
+        q51[i] = 2 * 100000 + @as(u32, @intCast(i));
+        q31[i] = 3 * 100000 + @as(u32, @intCast(i));
+    }
+
+    // Anonymous 20K -> 51K -> 31K with turn-ends (turn-ends must yield before evicting prompt-ends)
+    cache.saveForSession(try makeSyntheticQ4AgxSnap(alloc, 1, 199, 296 * K, true), 0);
+    cache.saveTurnEnd(try makeSyntheticQ4AgxSnap(alloc, 1, 200, 298 * K, true), 0);
+    cache.saveForSession(try makeSyntheticQ4AgxSnap(alloc, 2, 199, 671 * K, true), 0);
+    cache.saveTurnEnd(try makeSyntheticQ4AgxSnap(alloc, 2, 200, 674 * K, true), 0);
+    cache.saveForSession(try makeSyntheticQ4AgxSnap(alloc, 3, 199, 431 * K, true), 0);
+    cache.saveTurnEnd(try makeSyntheticQ4AgxSnap(alloc, 3, 200, 434 * K, true), 0);
+
+    const hit51 = cache.findBestMatch(&q51, true, 0);
+    try std.testing.expect(hit51 != null);
+    try std.testing.expect(cache.snaps[hit51.?].?.tokensSlice().len >= 199);
+    try std.testing.expect(cache.findBestMatch(&q31, true, 0) != null);
+    try std.testing.expect(cache.findBestMatch(&q20, true, 0) != null);
+    try std.testing.expect(cache.totalBytes() <= cache.max_cache_bytes);
+
+    // Session-tagged variant incl. a 51K repeat that tries to admit another 674 MiB turn-end
+    cache.clear();
+    for (0..4) |si| {
+        cache.saveSystemPrompt(try makeSyntheticQ4AgxSnap(alloc, @intCast(20 + si), 64, 83 * K, true));
+    }
+    cache.saveForSession(try makeSyntheticQ4AgxSnap(alloc, 1, 199, 296 * K, true), 0xB001);
+    cache.saveTurnEnd(try makeSyntheticQ4AgxSnap(alloc, 1, 200, 298 * K, true), 0xB001);
+    cache.saveForSession(try makeSyntheticQ4AgxSnap(alloc, 2, 199, 671 * K, true), 0xB002);
+    cache.saveTurnEnd(try makeSyntheticQ4AgxSnap(alloc, 2, 200, 674 * K, true), 0xB002);
+    cache.saveForSession(try makeSyntheticQ4AgxSnap(alloc, 3, 199, 431 * K, true), 0xB003);
+    cache.saveTurnEnd(try makeSyntheticQ4AgxSnap(alloc, 3, 200, 434 * K, true), 0xB003);
+    try std.testing.expect(cache.findBestMatch(&q51, true, 0xB002) != null);
+    cache.saveTurnEnd(try makeSyntheticQ4AgxSnap(alloc, 2, 200, 674 * K, true), 0xB002);
+    try std.testing.expect(cache.findBestMatch(&q51, true, 0xB002) != null);
+    try std.testing.expect(cache.findBestMatch(&q31, true, 0xB003) != null);
+    try std.testing.expect(cache.findBestMatch(&q20, true, 0xB001) != null);
+    try std.testing.expect(cache.totalBytes() <= cache.max_cache_bytes);
+
+    // MTP-ready gating: a non-MTP Qwen4 AGX snapshot never satisfies an MTP-requiring lookup
+    cache.clear();
+    cache.saveForSession(try makeSyntheticQ4AgxSnap(alloc, 7, 31, 16 * K, false), 0);
+    var q7: [32]u32 = undefined;
+    for (0..32) |i| q7[i] = 7 * 100000 + @as(u32, @intCast(i));
+    try std.testing.expect(cache.findBestMatch(&q7, true, 0) == null);
+    try std.testing.expect(cache.findBestMatch(&q7, false, 0) != null);
 }

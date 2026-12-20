@@ -1,0 +1,94 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Dedicated S=2 Ultra-Low-Register 6-bit Affine LM Head!
+// - Zero shared memory, single weight unpack shared across s=0 & s=1 (4 weights at a time -> <=60 GPRs!)
+// Dispatch: (ceil(M / 4), 1, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;      // bf16 [2, K]
+    uint64_t w_addr;      // uint32 [M, K * 6 / 32]
+    uint64_t s_addr;      // bf16 [M, K / 64]
+    uint64_t b_addr;      // bf16 [M, K / 64]
+    uint64_t y_addr;      // bf16 [2, M]
+    uint M;
+    uint K;               // 2048
+    uint group_size;      // 64
+    uint S;               // 2
+} p;
+
+#define HALF4_6BIT(Q0, Q1, Q2, Q3, X0A, X0B, X1A, X1B) { \
+    float q0 = float(Q0), q1 = float(Q1), q2 = float(Q2), q3 = float(Q3); \
+    float f0 = uintBitsToFloat((X0A) << 16u); \
+    float f1 = uintBitsToFloat((X0A) & 0xFFFF0000u); \
+    float f2 = uintBitsToFloat((X0B) << 16u); \
+    float f3 = uintBitsToFloat((X0B) & 0xFFFF0000u); \
+    d0 += f0 * q0 + f1 * q1 + f2 * q2 + f3 * q3; \
+    s0 += (f0 + f1) + (f2 + f3); \
+    f0 = uintBitsToFloat((X1A) << 16u); \
+    f1 = uintBitsToFloat((X1A) & 0xFFFF0000u); \
+    f2 = uintBitsToFloat((X1B) << 16u); \
+    f3 = uintBitsToFloat((X1B) & 0xFFFF0000u); \
+    d1 += f0 * q0 + f1 * q1 + f2 * q2 + f3 * q3; \
+    s1 += (f0 + f1) + (f2 + f3); \
+}
+
+void accum16_6bit_s2(Uvec4BufRO x_v4, uint v4_per_row, uint xb, uint u0, uint u1, uint u2,
+                     inout float d0, inout float s0, inout float d1, inout float s1) {
+    {
+        uvec4 x0v = x_v4.v[xb];
+        uvec4 x1v = x_v4.v[v4_per_row + xb];
+        HALF4_6BIT((u0 >>  0u) & 0x3Fu, (u0 >>  6u) & 0x3Fu, (u0 >> 12u) & 0x3Fu, (u0 >> 18u) & 0x3Fu, x0v.x, x0v.y, x1v.x, x1v.y)
+        HALF4_6BIT((u0 >> 24u) & 0x3Fu, ((u0 >> 30u) | ((u1 & 0xFu) << 2u)) & 0x3Fu, (u1 >>  4u) & 0x3Fu, (u1 >> 10u) & 0x3Fu, x0v.z, x0v.w, x1v.z, x1v.w)
+    }
+    {
+        uvec4 x0v = x_v4.v[xb + 1u];
+        uvec4 x1v = x_v4.v[v4_per_row + xb + 1u];
+        HALF4_6BIT((u1 >> 16u) & 0x3Fu, (u1 >> 22u) & 0x3Fu, ((u1 >> 28u) | ((u2 & 0x3u) << 4u)) & 0x3Fu, (u2 >>  2u) & 0x3Fu, x0v.x, x0v.y, x1v.x, x1v.y)
+        HALF4_6BIT((u2 >>  8u) & 0x3Fu, (u2 >> 14u) & 0x3Fu, (u2 >> 20u) & 0x3Fu, (u2 >> 26u) & 0x3Fu, x0v.z, x0v.w, x1v.z, x1v.w)
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (row >= p.M) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint blks_per_row = p.K >> 4u;
+    uint words_per_row = blks_per_row * 3u;
+    uint v4_per_row = p.K >> 3u;
+    uint groups_per_row = p.K >> 6u;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    UintBufRO w_buf = UintBufRO(p.w_addr);
+    U16BufRO s_buf = U16BufRO(p.s_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+
+    uint w_base = row * words_per_row;
+    uint g_base = row * groups_per_row;
+
+    float a0 = 0.0, a1 = 0.0;
+    for (uint blk = lane; blk < blks_per_row; blk += 32u) {
+        uint w_off = w_base + blk * 3u;
+        uint u0 = w_buf.v[w_off + 0u];
+        uint u1 = w_buf.v[w_off + 1u];
+        uint u2 = w_buf.v[w_off + 2u];
+        uint g = blk >> 2u;
+        float sc = bf16_to_f32(s_buf.v[g_base + g]);
+        float bi = bf16_to_f32(b_buf.v[g_base + g]);
+        float d0 = 0.0, s0 = 0.0, d1 = 0.0, s1 = 0.0;
+        accum16_6bit_s2(x_v4, v4_per_row, blk << 1u, u0, u1, u2, d0, s0, d1, s1);
+        a0 += fma(d0, sc, s0 * bi);
+        a1 += fma(d1, sc, s1 * bi);
+    }
+
+    float r0 = subgroupAdd(a0);
+    float r1 = subgroupAdd(a1);
+    if (lane == 0u) {
+        U16BufWO y_buf = U16BufWO(p.y_addr);
+        y_buf.v[0u * p.M + row] = f32_to_bf16(r0);
+        y_buf.v[1u * p.M + row] = f32_to_bf16(r1);
+    }
+}

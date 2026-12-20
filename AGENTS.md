@@ -30,8 +30,8 @@
 ## Key Source Layout
 - `src/main.zig`: CLI entrypoint (`serve`, `pack`, `probe`, `amd-probe`, `qwen4-gen`, `qwen4-mtp`, `amd-qwen4-layer-test`, `cpu-moe-bench`, kernel/HAL tests).
 - `src/server.zig`: Zero-libc HTTP/1.1 + SSE server (OpenAI + Ollama APIs, lineage-aware KV+GDN archive, fast client-abort, tail-only tokenization cache, dead-zone-safe overflow protection).
-- `src/hal/nv/`, `src/hal/amd/`, & `src/hal/apple/`: Direct Linux RM/UVM, KFD/AQL, and `drm_asahi` AGX bare-metal HALs.
-- `src/models/qwen4_nv.zig`, `src/models/qwen4_amd.zig`, `src/models/mistral5_nv.zig`, `src/models/mistral5_agx.zig`, `src/models/kv_archive.zig`, `src/models/nv_expert_tier.zig`, `src/models/m5_expert_tier.zig`: Bare-metal Qwen4 & Mistral 5 engines, multi-slot KV+GDN archive, and tiered VRAM+RAM expert managers.
+- `src/hal/nv/`, `src/hal/amd/`, & `src/hal/apple/`: Direct Linux RM/UVM, KFD/AQL, `drm_asahi` AGX, and `omarchy-ane` Dual-ANE (`ane_device.zig`, `ane_templates.zig`) bare-metal HALs.
+- `src/models/qwen4_nv.zig`, `src/models/qwen4_amd.zig`, `src/models/qwen4_agx.zig`, `src/models/qwen4_ane_prefill.zig`, `src/models/mistral5_nv.zig`, `src/models/mistral5_agx.zig`, `src/models/m5_ane_prefill.zig`, `src/models/kv_archive.zig`, `src/models/nv_expert_tier.zig`, `src/models/m5_expert_tier.zig`: Bare-metal Qwen4 & Mistral 5 engines, Dual-ANE prefill rigs, multi-slot KV+GDN archive, and tiered VRAM+RAM expert managers.
 - `src/kernels/cpu/moe_q4_simd.zig` & `src/kernels/cpu/moe_mxfp4_simd.zig`: Zero-libc persistent futex thread pool + AVX2/FMA Q4 & MXFP4 MoE kernels.
 - `src/pack/tako_cache.zig`: `.tako` v1 binary weight cache (`TAKO0001`, `FastCrc32`, `TAKO_FP_V2`).
 - `integrations/pi/tako-provider.ts`: Pi 1.10+ provider extension for `tako serve`.

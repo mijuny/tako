@@ -1,0 +1,120 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Qwen4 MoE Affine4 (g=64) Down Projection + Fused Shared Expert Combine + HC Inject!
+//   phase=0: dispatch (ceil(M / 4), top_k, S) = (512, 8, S), local_size_x=128
+//     Computes down_proj for every (s, k) -> moe_down_tmp[S, top_k, M] (bf16)
+//   phase=1: dispatch (ceil(M / 128), S, 1) = (16, S, 1), local_size_x=128
+//     Fuses: moe_out = sum_k(rw[s,k] * tmp[s,k,m]) + sigmoid(shared_gate[s]) * shared_out[s,m],
+//     AND injects into hyper[s, c, m] += moe_out * inject[s, c] for c=0..3!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t mid_addr;     // p0: moe_mid bf16[S,top_k,K];   p1: moe_down_tmp bf16[S,top_k,M]
+    uint64_t w_addr;       // p0: down_w u32[256,M,K/8];     p1: shared_out bf16[S,M]
+    uint64_t s_addr;       // p0: down_s bf16[256,M,K/64];   p1: shared_gate bf16[S,1]
+    uint64_t b_addr;       // p0: down_b bf16[256,M,K/64];   p1: inject f32[S,4]
+    uint64_t idx_addr;     // p0: top8_idx u32[S,top_k];     p1: rw f32[S,top_k]
+    uint64_t out_addr;     // p0: moe_down_tmp bf16[S,8,M];  p1: hyper bf16[S,4,M] (RW!)
+    uint M;                // 2048
+    uint K;                // 512
+    uint top_k;            // 8
+    uint group_size;       // 64
+    uint phase;            // 0 or 1
+} p;
+
+void main() {
+    if (p.phase == 1u) {
+        uint m = gl_GlobalInvocationID.x;
+        uint s = gl_WorkGroupID.y;
+        if (m >= p.M) return;
+
+        U16BufRO tmp = U16BufRO(p.mid_addr);
+        F32BufRO rw = F32BufRO(p.idx_addr);
+        uint base_sk = s * p.top_k;
+        float acc = 0.0;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            acc = fma(bf16_to_f32(tmp.v[(base_sk + k) * p.M + m]), rw.v[base_sk + k], acc);
+        }
+        float routed = bf16_to_f32(f32_to_bf16(acc));
+        float sg_logit = bf16_to_f32(U16BufRO(p.s_addr).v[s]);
+        float sg = 1.0 / (1.0 + exp(-sg_logit));
+        float sh_val = bf16_to_f32(U16BufRO(p.w_addr).v[s * p.M + m]);
+        float mlp_out = bf16_to_f32(f32_to_bf16(fma(sg, sh_val, routed)));
+
+        F32BufRO inj = F32BufRO(p.b_addr);
+        U16BufRW hyp = U16BufRW(p.out_addr);
+        uint h_base = s * (4u * p.M) + m;
+        for (uint c = 0u; c < 4u; ++c) {
+            float hv = bf16_to_f32(hyp.v[h_base + c * p.M]);
+            hyp.v[h_base + c * p.M] = f32_to_bf16(fma(mlp_out, inj.v[s * 4u + c], hv));
+        }
+        return;
+    }
+
+    uint m = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (m >= p.M) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint k_slot = gl_WorkGroupID.y;
+    uint s = gl_WorkGroupID.z;
+    uint sk = s * p.top_k + k_slot;
+    uint expert = UintBufRO(p.idx_addr).v[sk];
+
+    uint wpr = p.K >> 3u;          // 64 u32/row (= 32 uvec2/row -> 1 uvec2 per lane!)
+    uint gpr = p.K >> 6u;          // 8 groups/row (4 lanes per group!)
+
+    uint row = expert * p.M + m;
+    uint w_v2_base = row * 32u;
+    uint g_base = row * gpr;
+    uint x_base = sk * wpr;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.mid_addr);
+    Uvec2BufRO wb = Uvec2BufRO(p.w_addr);
+    U16BufRO sb = U16BufRO(p.s_addr);
+    U16BufRO bb = U16BufRO(p.b_addr);
+
+    // K=512, g=64: 1 uvec2 (16 nibbles) per lane, ALL inside ONE group g = lane >> 2! Zero loop, zero div!
+    uint g = lane >> 2u;
+    uvec2 pw = wb.v[w_v2_base + lane];
+    float sc = bf16_to_f32(sb.v[g_base + g]);
+    float bi = bf16_to_f32(bb.v[g_base + g]);
+
+    uvec4 xa = x_v4.v[x_base + lane * 2u + 0u];
+    uvec4 xb = x_v4.v[x_base + lane * 2u + 1u];
+
+    float x0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
+    float x1 = uintBitsToFloat(xa.x & 0xFFFF0000u);
+    float x2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
+    float x3 = uintBitsToFloat(xa.y & 0xFFFF0000u);
+    float x4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
+    float x5 = uintBitsToFloat(xa.z & 0xFFFF0000u);
+    float x6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
+    float x7 = uintBitsToFloat(xa.w & 0xFFFF0000u);
+    float x8 = uintBitsToFloat((xb.x & 0xFFFFu) << 16u);
+    float x9 = uintBitsToFloat(xb.x & 0xFFFF0000u);
+    float x10 = uintBitsToFloat((xb.y & 0xFFFFu) << 16u);
+    float x11 = uintBitsToFloat(xb.y & 0xFFFF0000u);
+    float x12 = uintBitsToFloat((xb.z & 0xFFFFu) << 16u);
+    float x13 = uintBitsToFloat(xb.z & 0xFFFF0000u);
+    float x14 = uintBitsToFloat((xb.w & 0xFFFFu) << 16u);
+    float x15 = uintBitsToFloat(xb.w & 0xFFFF0000u);
+
+    float dot = x0  * float((pw.x >>  0u) & 0xFu) + x1  * float((pw.x >>  4u) & 0xFu)
+              + x2  * float((pw.x >>  8u) & 0xFu) + x3  * float((pw.x >> 12u) & 0xFu)
+              + x4  * float((pw.x >> 16u) & 0xFu) + x5  * float((pw.x >> 20u) & 0xFu)
+              + x6  * float((pw.x >> 24u) & 0xFu) + x7  * float((pw.x >> 28u) & 0xFu)
+              + x8  * float((pw.y >>  0u) & 0xFu) + x9  * float((pw.y >>  4u) & 0xFu)
+              + x10 * float((pw.y >>  8u) & 0xFu) + x11 * float((pw.y >> 12u) & 0xFu)
+              + x12 * float((pw.y >> 16u) & 0xFu) + x13 * float((pw.y >> 20u) & 0xFu)
+              + x14 * float((pw.y >> 24u) & 0xFu) + x15 * float((pw.y >> 28u) & 0xFu);
+    float xsum = ((x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7))
+               + ((x8 + x9 + x10 + x11) + (x12 + x13 + x14 + x15));
+    float acc = fma(dot, sc, xsum * bi);
+
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) {
+        U16BufWO(p.out_addr).v[sk * p.M + m] = f32_to_bf16(sum);
+    }
+}

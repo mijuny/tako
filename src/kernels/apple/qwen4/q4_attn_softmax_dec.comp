@@ -1,0 +1,142 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Apple G13D 1-Pass Split-K Long-Ctx Decode Attention Softmax!
+// - Reads per-WG tile_max (<=1024 floats, L1-resident!) for exact row m_max in ~4 iters
+// - Single pass over 1/sm_splits slice of scores_addr -> writes pre-scaled FP16 P + l_part[sm_sp]!
+// - Saturates all 48 cores (S*8 * 2 * 16 = 256/512 WGs vs old 16/32 WGs -> 6-7x faster!)
+// Dispatch: (S * 8, 2, sm_splits), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4BufRO {
+    vec4 v[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2BufWO {
+    uvec2 v[];
+};
+
+layout(push_constant) uniform Params {
+    uint64_t scores_addr;    // f32  [2, S*8, k_stride]
+    uint64_t tile_max_addr;  // f32  [2, S*8, max_tiles]
+    uint64_t v_scale_addr;   // f32  [2, max_ctx]
+    uint64_t p_addr;         // f16  [2, S*8, k_stride]
+    uint64_t l_part_addr;    // f32  [2, S*8, sm_splits]
+    uint64_t pos_addr;       // optional u32[1] dynamic pos0
+    uint pos0;
+    uint max_ctx;
+    uint S;                  // 1 or 2
+    uint k_stride;           // max_ctx (multiple of 32)
+    uint max_tiles;          // ceil(max_ctx / 64)
+    uint sm_splits;          // 16
+} p;
+
+const float LOG2E = 1.4426950408889634;
+shared float s_red[8];
+shared float s_max_wg;
+
+void main() {
+    uint q_row = gl_WorkGroupID.x; // 0 .. S*8 - 1
+    uint hkv   = gl_WorkGroupID.y; // 0..1
+    uint sm_sp = gl_WorkGroupID.z; // 0 .. sm_splits - 1
+    uint q_rows_total = p.S * 8u;
+    if (q_row >= q_rows_total) return;
+
+    uint tid  = gl_LocalInvocationID.x;
+    uint sg   = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint base_pos = (p.pos_addr != 0ul) ? UintBufRO(p.pos_addr).v[0u] : p.pos0;
+    uint s_tok = q_row >> 3u;
+    uint row_vk = base_pos + s_tok + 1u;
+    uint total_kv = base_pos + p.S;
+    uint pad_len = min(p.k_stride, (total_kv + 31u) & ~31u);
+    uint n_tiles = (row_vk + 127u) >> 7u;
+
+    uint hkv_row_idx = hkv * q_rows_total + q_row;
+    uint n_v4 = pad_len >> 2u;
+    uint v4_per_sp = (n_v4 + p.sm_splits - 1u) / p.sm_splits;
+    uint v4_start = sm_sp * v4_per_sp;
+    uint v4_end   = min(v4_start + v4_per_sp, n_v4);
+
+    if (v4_start >= v4_end) {
+        if (tid == 0u) F32BufWO(p.l_part_addr).v[hkv_row_idx * p.sm_splits + sm_sp] = 0.0;
+        return;
+    }
+
+    // Fast row max from L1-resident per-WG tile_max (<=1024 floats!)
+    F32BufRO tm_buf = F32BufRO(p.tile_max_addr);
+    uint tm_base = hkv_row_idx * p.max_tiles;
+    float mx = -1e30;
+    for (uint t = tid; t < n_tiles; t += 256u) {
+        mx = max(mx, tm_buf.v[tm_base + t]);
+    }
+    mx = subgroupMax(mx);
+    if (lane == 0u) s_red[sg] = mx;
+    barrier();
+    if (sg == 0u) {
+        float m_wg = (lane < 8u) ? s_red[lane] : -1e30;
+        m_wg = subgroupMax(m_wg);
+        if (lane == 0u) s_max_wg = m_wg;
+    }
+    barrier();
+    float m_log2 = s_max_wg * LOG2E;
+
+    // Single pass over this split's slice of scores_addr -> FP16 P + partial l!
+    uint score_row_base = hkv_row_idx * p.k_stride;
+    uint score_v4_base = score_row_base >> 2u;
+    uint v_sc_base = hkv * p.max_ctx;
+
+    F32BufRO   sc_f32 = F32BufRO(p.scores_addr);
+    Vec4BufRO  sc_v4  = Vec4BufRO(p.scores_addr);
+    F32BufRO   v_sc   = F32BufRO(p.v_scale_addr);
+    Uvec2BufWO p_u2   = Uvec2BufWO(p.p_addr);
+
+    float l_acc = 0.0;
+    for (uint v4i = v4_start + tid; v4i < v4_end; v4i += 256u) {
+        uint kl = v4i << 2u;
+        if (kl + 3u < row_vk) {
+            vec4 sv = sc_v4.v[score_v4_base + v4i];
+            float e0 = exp2(sv.x * LOG2E - m_log2);
+            float e1 = exp2(sv.y * LOG2E - m_log2);
+            float e2 = exp2(sv.z * LOG2E - m_log2);
+            float e3 = exp2(sv.w * LOG2E - m_log2);
+            l_acc += (e0 + e1) + (e2 + e3);
+            float s0 = v_sc.v[v_sc_base + kl + 0u] * 64.0;
+            float s1 = v_sc.v[v_sc_base + kl + 1u] * 64.0;
+            float s2 = v_sc.v[v_sc_base + kl + 2u] * 64.0;
+            float s3 = v_sc.v[v_sc_base + kl + 3u] * 64.0;
+            p_u2.v[score_v4_base + v4i] = uvec2(
+                packHalf2x16(vec2(e0 * s0, e1 * s1)),
+                packHalf2x16(vec2(e2 * s2, e3 * s3))
+            );
+        } else if (kl < row_vk) {
+            float e0 = exp2(sc_f32.v[score_row_base + kl + 0u] * LOG2E - m_log2);
+            float e1 = (kl + 1u < row_vk) ? exp2(sc_f32.v[score_row_base + kl + 1u] * LOG2E - m_log2) : 0.0;
+            float e2 = (kl + 2u < row_vk) ? exp2(sc_f32.v[score_row_base + kl + 2u] * LOG2E - m_log2) : 0.0;
+            l_acc += e0 + e1 + e2;
+            float s0 = v_sc.v[v_sc_base + kl + 0u] * 64.0;
+            float s1 = (kl + 1u < row_vk) ? (v_sc.v[v_sc_base + kl + 1u] * 64.0) : 0.0;
+            float s2 = (kl + 2u < row_vk) ? (v_sc.v[v_sc_base + kl + 2u] * 64.0) : 0.0;
+            p_u2.v[score_v4_base + v4i] = uvec2(
+                packHalf2x16(vec2(e0 * s0, e1 * s1)),
+                packHalf2x16(vec2(e2 * s2, 0.0))
+            );
+        } else {
+            p_u2.v[score_v4_base + v4i] = uvec2(0u, 0u);
+        }
+    }
+
+    float ls = subgroupAdd(l_acc);
+    if (lane == 0u) s_red[sg] = ls;
+    barrier();
+    if (sg == 0u) {
+        float l_wg = (lane < 8u) ? s_red[lane] : 0.0;
+        l_wg = subgroupAdd(l_wg);
+        if (lane == 0u) {
+            F32BufWO(p.l_part_addr).v[hkv_row_idx * p.sm_splits + sm_sp] = l_wg;
+        }
+    }
+}

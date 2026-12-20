@@ -1,0 +1,101 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Dedicated S=2 Lean Hyper-Connection Up-Proj + Sigmoid * Normed + Mean4 (ZERO smem, ZERO other modes!)
+// Uses 4-at-a-time weight unpack (w0..w3) to minimize AGX register footprint while sharing up_w across s0 and s1!
+// Dispatch: (ceil(dim / 4), S / 2, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t a_addr;      // down_act bf16[S, 256]
+    uint64_t b_addr;      // up_w u32[8192, 64]
+    uint64_t c_addr;      // up_s bf16[8192, 4]
+    uint64_t d_addr;      // up_b bf16[8192, 4]
+    uint64_t e_addr;      // normed bf16[S, 8192]
+    uint64_t f_addr;      // mixed bf16[S, 2048]
+    uint dim;             // 2048
+    uint lowrank;         // 256
+    float eps;
+    uint mode;
+} p;
+
+void main() {
+    uint d = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (d >= p.dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint s0 = gl_WorkGroupID.y * 2u;
+    uint s1 = s0 + 1u;
+
+    Uvec4BufRO da_v4 = Uvec4BufRO(p.a_addr);
+    uvec4 xa = da_v4.v[s0 * 32u + lane];
+    uvec4 xb = da_v4.v[s1 * 32u + lane];
+
+    float a0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
+    float a1 = uintBitsToFloat(xa.x & 0xFFFF0000u);
+    float a2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
+    float a3 = uintBitsToFloat(xa.y & 0xFFFF0000u);
+    float a4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
+    float a5 = uintBitsToFloat(xa.z & 0xFFFF0000u);
+    float a6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
+    float a7 = uintBitsToFloat(xa.w & 0xFFFF0000u);
+    float asum = (a0 + a1 + a2 + a3) + (a4 + a5 + a6 + a7);
+
+    float b0 = uintBitsToFloat((xb.x & 0xFFFFu) << 16u);
+    float b1 = uintBitsToFloat(xb.x & 0xFFFF0000u);
+    float b2 = uintBitsToFloat((xb.y & 0xFFFFu) << 16u);
+    float b3 = uintBitsToFloat(xb.y & 0xFFFF0000u);
+    float b4 = uintBitsToFloat((xb.z & 0xFFFFu) << 16u);
+    float b5 = uintBitsToFloat(xb.z & 0xFFFF0000u);
+    float b6 = uintBitsToFloat((xb.w & 0xFFFFu) << 16u);
+    float b7 = uintBitsToFloat(xb.w & 0xFFFF0000u);
+    float bsum = (b0 + b1 + b2 + b3) + (b4 + b5 + b6 + b7);
+
+    Uvec2BufRO w_v2 = Uvec2BufRO(p.b_addr);
+    U16BufRO s_buf = U16BufRO(p.c_addr);
+    U16BufRO b_buf = U16BufRO(p.d_addr);
+    U16BufRO norm_buf = U16BufRO(p.e_addr);
+    uint g = lane >> 3u;
+
+    float mixed_acc0 = 0.0;
+    float mixed_acc1 = 0.0;
+    for (uint c = 0u; c < 4u; ++c) {
+        uint row = c * p.dim + d;
+        uvec2 ww = w_v2.v[row * 32u + lane];
+        float sc = bf16_to_f32(s_buf.v[row * 4u + g]);
+        float bi = bf16_to_f32(b_buf.v[row * 4u + g]);
+
+        float w0 = float((ww.x >>  0u) & 0xFFu);
+        float w1 = float((ww.x >>  8u) & 0xFFu);
+        float w2 = float((ww.x >> 16u) & 0xFFu);
+        float w3 = float((ww.x >> 24u) & 0xFFu);
+        float dot0 = a0 * w0 + a1 * w1 + a2 * w2 + a3 * w3;
+        float dot1 = b0 * w0 + b1 * w1 + b2 * w2 + b3 * w3;
+
+        w0 = float((ww.y >>  0u) & 0xFFu);
+        w1 = float((ww.y >>  8u) & 0xFFu);
+        w2 = float((ww.y >> 16u) & 0xFFu);
+        w3 = float((ww.y >> 24u) & 0xFFu);
+        dot0 += a4 * w0 + a5 * w1 + a6 * w2 + a7 * w3;
+        dot1 += b4 * w0 + b5 * w1 + b6 * w2 + b7 * w3;
+
+        float u_val0 = subgroupAdd(fma(dot0, sc, asum * bi));
+        float u_val1 = subgroupAdd(fma(dot1, sc, bsum * bi));
+        if (lane == 0u) {
+            float u_bf0 = bf16_to_f32(f32_to_bf16(u_val0));
+            float sig_u0 = 1.0 / (1.0 + exp(-u_bf0));
+            float n_val0 = bf16_to_f32(norm_buf.v[s0 * (4u * p.dim) + row]);
+            mixed_acc0 = fma(sig_u0, n_val0, mixed_acc0);
+
+            float u_bf1 = bf16_to_f32(f32_to_bf16(u_val1));
+            float sig_u1 = 1.0 / (1.0 + exp(-u_bf1));
+            float n_val1 = bf16_to_f32(norm_buf.v[s1 * (4u * p.dim) + row]);
+            mixed_acc1 = fma(sig_u1, n_val1, mixed_acc1);
+        }
+    }
+    if (lane == 0u) {
+        U16BufWO out_b = U16BufWO(p.f_addr);
+        out_b.v[s0 * p.dim + d] = f32_to_bf16(mixed_acc0 * 0.25);
+        out_b.v[s1 * p.dim + d] = f32_to_bf16(mixed_acc1 * 0.25);
+    }
+}

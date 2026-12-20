@@ -122,3 +122,63 @@ done
 "$TOOL_BIN" --chip g13x --soft-fault 1 ${AGX_DISASM:+--disasm} \
     -o "$OUT_DIR/mistral5_g13x.agxbin" \
     "${M5_ARGS[@]}"
+
+echo "=== Compiling Gate 2 Qwen4-35B-A3B GLSL -> SPIR-V -> qwen4_g13x.agxbin ==="
+Q4_KERNELS=(
+    q4_embed_affine8
+    q4_qmm_affine8
+    q4_qmm_affine8_s2
+    q4_qmm_affine8_gemm
+    q4_qmm_affine8_gemm_m32
+    q4_qmm_affine8_small_m
+    q4_qmm_affine6
+    q4_qmm_affine6_s2
+    q4_ple_post
+    q4_hc_fuse
+    q4_hc_norm_down
+    q4_hc_norm_down_s2
+    q4_hc_up_s2
+    q4_hc_up_gemm
+    q4_gdn_conv
+    q4_gdn_delta
+    q4_rmsnorm_gated
+    q4_gdn_wy_prep
+    q4_gdn_chunk
+    q4_attn_qk_rope_q8
+    q4_attn_sdpa_q8
+    q4_attn_sdpa_q8_cm
+    q4_attn_flash_q8
+    q4_attn_qk_gemm
+    q4_attn_softmax
+    q4_attn_pv_gemm
+    q4_attn_qk_dec
+    q4_attn_softmax_dec
+    q4_attn_pv_dec
+    q4_moe_router
+    q4_moe_router_gemm
+    q4_moe_group
+    q4_sh_gate_up
+    q4_sh_gate_up_s2
+    q4_moe_gate_up
+    q4_moe_gate_up_s2
+    q4_moe_gate_up_gemm
+    q4_moe_down_fused
+    q4_moe_down_fused_s2
+    q4_moe_down_gemm
+    q4_moe_down_combine
+    q4_argmax_fast
+    q4_cand_compact
+    q4_mtp_prep
+)
+Q4_ARGS=()
+for k in "${Q4_KERNELS[@]}"; do
+    glslangValidator -V --target-env vulkan1.3 \
+        -I"$ROOT/src/kernels/apple/qwen4" \
+        "$ROOT/src/kernels/apple/qwen4/${k}.comp" \
+        -o "$TMP_DIR/${k}.spv" >/dev/null
+    Q4_ARGS+=("${k}:$TMP_DIR/${k}.spv")
+done
+
+"$TOOL_BIN" --chip g13x --soft-fault 1 ${AGX_DISASM:+--disasm} \
+    -o "$OUT_DIR/qwen4_g13x.agxbin" \
+    "${Q4_ARGS[@]}"

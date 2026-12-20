@@ -19,6 +19,8 @@ const agx_dev = @import("../hal/apple/agx_device.zig");
 const agx_replay = @import("../hal/apple/replay.zig");
 const m5_abi = @import("../kernels/apple/mistral5_abi.zig");
 const m5_nv = @import("mistral5_nv.zig");
+const m5_ane = @import("m5_ane_prefill.zig");
+const ane_tmpls = @import("../hal/apple/ane_templates.zig");
 const safetensors = @import("../safetensors.zig");
 const weights_mod = @import("../weights.zig");
 const sampler = @import("../sampler.zig");
@@ -163,11 +165,37 @@ pub const InitOptions = struct {
     mtp_swap_eh: bool = false,
     /// Debug/verification toggle: emit G13X 0x17f barrier after EVERY dispatch (disables sibling elision).
     all_barriers: bool = false,
+    /// Opt-in Dual-ANE Hybrid A+ prefill offload for S=1024 chunks (default OFF).
+    /// Requires Block-32 FP8 dense weights and `/dev/accel/accel{0,1}`; falls back cleanly to GPU-only if unavailable.
+    ane_prefill: bool = false,
+};
+
+pub const AneStats = struct {
+    requested: bool = false,
+    active: bool = false,
+    quarantined: bool = false,
+    chunks_executed: u64 = 0,
+    max_abs_x: f32 = 0,
+    max_abs_y: f32 = 0,
+    total_non_finite: u64 = 0,
+    ane_bytes: u64 = 0,
+    active_bos: usize = 0,
+    prof_open_ns: u64 = 0,
+    prof_gdp_split_ns: u64 = 0,
+    prof_gdp_ane_ns: u64 = 0,
+    prof_w1_ane_ns: u64 = 0,
+    prof_w1_total_ns: u64 = 0,
+    prof_mid_ns: u64 = 0,
+    prof_w2_ane_ns: u64 = 0,
+    prof_w2_total_ns: u64 = 0,
+    prof_post_ns: u64 = 0,
 };
 
 const DenseLinear = struct {
     addr: u64 = 0,
     scale_addr: u64 = 0, // Non-zero => Block-32 OCP FP8 E4M3FN + UE8M0
+    w_host: ?[*]const u8 = null,
+    s_host: ?[*]const u8 = null,
 };
 
 const WideReadCoeff = struct {
@@ -253,6 +281,7 @@ const LayerWeights = struct {
     mqa: MqaWeights = .{},
 
     ffn_norm: u64 = 0,
+    ffn_norm_host: ?[*]const u16 = null,
     ffn_read: WideReadCoeff = .{},
     ffn_write: WideWriteCoeff = .{},
     dense_ffn: DenseFfnWeights = .{},
@@ -324,7 +353,7 @@ const ScratchLayout = struct {
     gdp_yg: u64 = 0, // [B, 24, 64] F32 gated pre-norm output for split 48-WG GDP prefill
     total_bytes: u64 = 0,
 
-    fn compute(max_ctx: u32) ScratchLayout {
+    fn compute(max_ctx: u32, disjoint_moe: bool) ScratchLayout {
         var s: ScratchLayout = .{};
         var cur: u64 = 0;
         const B: u64 = MAX_BATCH;
@@ -396,7 +425,7 @@ const ScratchLayout = struct {
         s.dsa_topk_tmp = take(&cur_a2, 4 * @as(u64, DSA_TOPK_TMP_SLOT_U32) * 4);
         s.sdpa_split = take(&cur_a2, 4 * @as(u64, MQA_NQ) * SDPA_SPLITS * 258 * 4);
 
-        var cur_b = phase_base;
+        var cur_b = if (disjoint_moe) @max(cur_a1, cur_a2) else phase_base;
         s.ffn_mid = take(&cur_b, B * DENSE_FFN_INTER * 2);
         s.sh_out = take(&cur_b, B * DIM * 2);
         s.lat_in = take(&cur_b, B * MOE_LATENT * 2);
@@ -493,8 +522,13 @@ const MqaCachePtrs = struct {
 const LoadedDenseTensor = struct {
     addr: u64 = 0,
     scale_addr: u64 = 0,
+    w_host: ?[*]const u8 = null,
+    s_host: ?[*]const u8 = null,
     bytes: u64 = 0,
     is_f32: bool = false,
+    is_bf16: bool = false,
+    ndim: u8 = 0,
+    shape: [4]u64 = .{ 0, 0, 0, 0 },
 };
 
 fn sigmoidF32(x: f32) f32 {
@@ -551,9 +585,9 @@ fn shouldQuantizeFp8(name: []const u8) bool {
 pub const AgxM5Weights = struct {
     allocator: std.mem.Allocator,
     dev: *agx_dev.AgxDevice,
+    dense_writeback: bool = false,
     dense_slabs: std.ArrayListUnmanaged(agx_dev.AgxBuffer) = .empty,
-    pack_slab_idx: ?usize = null,
-    cur_slab_off: u64 = 0,
+    slab_used: std.ArrayListUnmanaged(u64) = .empty,
     expert_slabs: [MAX_MOE_LAYERS]agx_dev.AgxBuffer = .{agx_dev.AgxBuffer{}} ** MAX_MOE_LAYERS,
     num_moe: usize = 0,
     dense_bytes: u64 = 0,
@@ -568,23 +602,34 @@ pub const AgxM5Weights = struct {
         // Dedicated BO for huge tensors >= 256 MiB (e.g., 1.5 GiB tok_embeddings & output.weight!)
         if (aligned >= DENSE_SLAB_SIZE) {
             try self.dense_slabs.ensureUnusedCapacity(self.allocator, 1);
+            try self.slab_used.ensureUnusedCapacity(self.allocator, 1);
             const bo = try self.dev.allocBuffer(aligned, false, false, false);
             self.dense_slabs.appendAssumeCapacity(bo);
+            self.slab_used.appendAssumeCapacity(DENSE_SLAB_SIZE); // mark full so packable tensors skip dedicated BOs
             self.dense_bytes += bo.size;
             return .{ .va = bo.gpu_va, .dst = bo.hostSlice().?[0..@intCast(byte_len)] };
         }
-        // Pack into current 256 MiB dense slab (unaffected by dedicated large BOs!)
-        if (self.pack_slab_idx == null or self.cur_slab_off + aligned > DENSE_SLAB_SIZE) {
-            try self.dense_slabs.ensureUnusedCapacity(self.allocator, 1);
-            const bo = try self.dev.allocBuffer(DENSE_SLAB_SIZE, false, false, false);
-            self.pack_slab_idx = self.dense_slabs.items.len;
-            self.dense_slabs.appendAssumeCapacity(bo);
-            self.dense_bytes += bo.size;
-            self.cur_slab_off = 0;
+        // First-fit into existing 256 MiB writeback slabs to eliminate internal slab fragmentation!
+        var chosen: ?usize = null;
+        for (self.slab_used.items, 0..) |used, idx| {
+            if (used + aligned <= DENSE_SLAB_SIZE) {
+                chosen = idx;
+                break;
+            }
         }
-        const bo = &self.dense_slabs.items[self.pack_slab_idx.?];
-        const off = self.cur_slab_off;
-        self.cur_slab_off += aligned;
+        if (chosen == null) {
+            try self.dense_slabs.ensureUnusedCapacity(self.allocator, 1);
+            try self.slab_used.ensureUnusedCapacity(self.allocator, 1);
+            const bo = try self.dev.allocBuffer(DENSE_SLAB_SIZE, false, false, self.dense_writeback);
+            chosen = self.dense_slabs.items.len;
+            self.dense_slabs.appendAssumeCapacity(bo);
+            self.slab_used.appendAssumeCapacity(0);
+            self.dense_bytes += bo.size;
+        }
+        const idx = chosen.?;
+        const bo = &self.dense_slabs.items[idx];
+        const off = self.slab_used.items[idx];
+        self.slab_used.items[idx] = off + aligned;
         return .{
             .va = bo.gpu_va + off,
             .dst = bo.hostSlice().?[@intCast(off) .. @intCast(off + byte_len)],
@@ -599,6 +644,7 @@ pub const AgxM5Weights = struct {
             self.dev.freeBuffer(s);
         }
         self.dense_slabs.deinit(self.allocator);
+        self.slab_used.deinit(self.allocator);
         self.num_moe = 0;
     }
 
@@ -661,23 +707,112 @@ fn reqDense(map: *const std.StringHashMap(LoadedDenseTensor), comptime fmt: []co
 }
 
 fn toLin(t: LoadedDenseTensor) DenseLinear {
-    return .{ .addr = t.addr, .scale_addr = t.scale_addr };
+    return .{
+        .addr = t.addr,
+        .scale_addr = t.scale_addr,
+        .w_host = t.w_host,
+        .s_host = t.s_host,
+    };
 }
 
 fn toLinChecked(t: LoadedDenseTensor, out_dim: u64, in_dim: u64) !DenseLinear {
     const elems = out_dim * in_dim;
+    if (!t.is_bf16 or t.is_f32) return error.InvalidTensorDtypeOrSize;
+    if (t.ndim != 2 or t.shape[0] != out_dim or t.shape[1] != in_dim) return error.InvalidTensorDtypeOrSize;
     if (t.scale_addr != 0) {
-        if (t.is_f32 or t.bytes != elems) return error.InvalidTensorDtypeOrSize;
+        if (t.bytes != elems) return error.InvalidTensorDtypeOrSize;
     } else {
-        if (t.is_f32 or t.bytes != elems * 2) return error.InvalidTensorDtypeOrSize;
+        if (t.bytes != elems * 2) return error.InvalidTensorDtypeOrSize;
     }
-    return .{ .addr = t.addr, .scale_addr = t.scale_addr };
+    return toLin(t);
 }
 
 fn reqBf16Addr(t: LoadedDenseTensor, elems: u64) !u64 {
-    if (t.is_f32 or t.scale_addr != 0 or t.bytes != elems * 2) return error.InvalidTensorDtypeOrSize;
+    if (!t.is_bf16 or t.is_f32 or t.scale_addr != 0 or t.bytes != elems * 2) return error.InvalidTensorDtypeOrSize;
+    if (t.ndim != 1 or t.shape[0] != elems) return error.InvalidTensorDtypeOrSize;
     return t.addr;
 }
+
+fn reqBf16ConvAddr(t: LoadedDenseTensor, rows: u64, kernel: u64) !u64 {
+    if (!t.is_bf16 or t.is_f32 or t.scale_addr != 0 or t.bytes != rows * kernel * 2) return error.InvalidTensorDtypeOrSize;
+    const ok_2d = (t.ndim == 2 and t.shape[0] == rows and t.shape[1] == kernel);
+    const ok_3d = (t.ndim == 3 and t.shape[0] == rows and
+        ((t.shape[1] == kernel and t.shape[2] == 1) or (t.shape[1] == 1 and t.shape[2] == kernel)));
+    if (!ok_2d and !ok_3d) return error.InvalidTensorDtypeOrSize;
+    return t.addr;
+}
+
+const AneS1024Plan = struct {
+    embed_g: ?agx_replay.AgxReplayGraph = null,
+    gdp_proj_lo_g: [MAX_LAYER_ENTRIES]?agx_replay.AgxReplayGraph = .{null} ** MAX_LAYER_ENTRIES,
+    fb_gdp_hi_g: [MAX_LAYER_ENTRIES]?agx_replay.AgxReplayGraph = .{null} ** MAX_LAYER_ENTRIES,
+    gdp_body_g: [MAX_LAYER_ENTRIES]?agx_replay.AgxReplayGraph = .{null} ** MAX_LAYER_ENTRIES,
+    dense_ffn_g: [MAX_LAYER_ENTRIES]?agx_replay.AgxReplayGraph = .{null} ** MAX_LAYER_ENTRIES,
+    moe_w1_g: [MAX_MOE_LAYERS]?agx_replay.AgxReplayGraph = .{null} ** MAX_MOE_LAYERS,
+    mid_g: [MAX_MOE_LAYERS][2]?agx_replay.AgxReplayGraph = .{.{ null, null }} ** MAX_MOE_LAYERS,
+    moe_w2_g: [MAX_MOE_LAYERS]?agx_replay.AgxReplayGraph = .{null} ** MAX_MOE_LAYERS,
+    join_g: [MAX_MOE_LAYERS]?agx_replay.AgxReplayGraph = .{null} ** MAX_MOE_LAYERS,
+    fb_w1_g: [MAX_MOE_LAYERS]?agx_replay.AgxReplayGraph = .{null} ** MAX_MOE_LAYERS,
+    fb_wo_g: [MAX_MOE_LAYERS]?agx_replay.AgxReplayGraph = .{null} ** MAX_MOE_LAYERS,
+    fb_w2_g: [MAX_MOE_LAYERS]?agx_replay.AgxReplayGraph = .{null} ** MAX_MOE_LAYERS,
+
+    fn deinit(self: *AneS1024Plan, dev: *agx_dev.AgxDevice) void {
+        if (self.embed_g) |*g| {
+            g.deinit(dev);
+            self.embed_g = null;
+        }
+        for (0..MAX_LAYER_ENTRIES) |li| {
+            if (self.gdp_proj_lo_g[li]) |*g| {
+                g.deinit(dev);
+                self.gdp_proj_lo_g[li] = null;
+            }
+            if (self.fb_gdp_hi_g[li]) |*g| {
+                g.deinit(dev);
+                self.fb_gdp_hi_g[li] = null;
+            }
+            if (self.gdp_body_g[li]) |*g| {
+                g.deinit(dev);
+                self.gdp_body_g[li] = null;
+            }
+            if (self.dense_ffn_g[li]) |*g| {
+                g.deinit(dev);
+                self.dense_ffn_g[li] = null;
+            }
+        }
+        for (0..MAX_MOE_LAYERS) |mi| {
+            if (self.moe_w1_g[mi]) |*g| {
+                g.deinit(dev);
+                self.moe_w1_g[mi] = null;
+            }
+            for (0..2) |sp| {
+                if (self.mid_g[mi][sp]) |*g| {
+                    g.deinit(dev);
+                    self.mid_g[mi][sp] = null;
+                }
+            }
+            if (self.moe_w2_g[mi]) |*g| {
+                g.deinit(dev);
+                self.moe_w2_g[mi] = null;
+            }
+            if (self.join_g[mi]) |*g| {
+                g.deinit(dev);
+                self.join_g[mi] = null;
+            }
+            if (self.fb_w1_g[mi]) |*g| {
+                g.deinit(dev);
+                self.fb_w1_g[mi] = null;
+            }
+            if (self.fb_wo_g[mi]) |*g| {
+                g.deinit(dev);
+                self.fb_wo_g[mi] = null;
+            }
+            if (self.fb_w2_g[mi]) |*g| {
+                g.deinit(dev);
+                self.fb_w2_g[mi] = null;
+            }
+        }
+    }
+};
 
 const EXACT_GRAPH_SLOTS: usize = 4;
 
@@ -707,6 +842,8 @@ const ExactMtpEntry = struct {
 };
 
 pub const Mistral5Agx = struct {
+    pub const AneFaultStage = enum { gdp, w1, wo, sh };
+
     allocator: std.mem.Allocator,
     dev: *agx_dev.AgxDevice,
     mod: agx_replay.AgxKernelModule,
@@ -750,6 +887,14 @@ pub const Mistral5Agx = struct {
     save_tail_graph: ?agx_replay.AgxReplayGraph = null,
     head_bf16_s1_graph: ?agx_replay.AgxReplayGraph = null,
     head_bf16_s2_graph: ?agx_replay.AgxReplayGraph = null,
+    ane_plan: ?*AneS1024Plan = null,
+    ane_rig: ?*m5_ane.M5AnePrefillRig = null,
+    ane_uma_reserved: u64 = 0,
+    ane_requested: bool = false,
+    /// Optional debug fault-injection trigger (CLI-only): forces an ANE fallback on chunk 0
+    /// at the specified stage (`gdp`: layer index `li`, `w1`/`wo`/`sh`: MoE index `mi`).
+    ane_inject_fault_mi: ?usize = null,
+    ane_inject_fault_stage: AneFaultStage = .w1,
 
     num_layers: usize,
     num_gdp: usize,
@@ -841,11 +986,15 @@ pub const Mistral5Agx = struct {
         const kernels = try m5_abi.M5AgxKernels.bind(&mod);
 
         const max_ctx = opts.max_ctx;
-        const sl = ScratchLayout.compute(max_ctx);
+        const want_ane = opts.ane_prefill and opts.fp8_dense;
+        if (opts.ane_prefill and !opts.fp8_dense) {
+            std.debug.print("Mistral5Agx: --ane-prefill requires --fp8-dense; falling back to GPU-only\n", .{});
+        }
+        const sl = ScratchLayout.compute(max_ctx, want_ane);
         const io_layout = IoLayout.compute();
 
         // Allocate mutable UMA buffers
-        var scratch_buf = try dev.allocBuffer(sl.total_bytes, false, true, false);
+        var scratch_buf = try dev.allocBuffer(sl.total_bytes, false, true, want_ane);
         errdefer dev.freeBuffer(&scratch_buf);
         // 4 logit slots (4 MiB) for S=4 depth=3 lossless MTP rejection sampling
         var logits_buf = try dev.allocBuffer(@as(u64, VOCAB) * 4 * 4, false, true, true);
@@ -889,6 +1038,7 @@ pub const Mistral5Agx = struct {
         var wstore = AgxM5Weights{
             .allocator = allocator,
             .dev = dev,
+            .dense_writeback = want_ane,
             .num_moe = counts.num_moe,
         };
         errdefer wstore.deinit();
@@ -1064,8 +1214,13 @@ pub const Mistral5Agx = struct {
                     continue;
                 }
 
+                var t_shape: [4]u64 = .{ 0, 0, 0, 0 };
+                const t_ndim: u8 = @intCast(@min(t.shape.len, 4));
+                for (0..t_ndim) |di| t_shape[di] = t.shape[di];
+                const t_is_bf16 = std.mem.eql(u8, t.dtype, "BF16");
+
                 // 3. Dense GPU-RO tensor (optionally quantized on-load to Block-32 FP8 E4M3FN + UE8M0)
-                if (opts.fp8_dense and shouldQuantizeFp8(t.name) and std.mem.eql(u8, t.dtype, "BF16") and (src.len & 63) == 0) {
+                if (opts.fp8_dense and shouldQuantizeFp8(t.name) and t_is_bf16 and (src.len & 63) == 0) {
                     const n_elems = src.len >> 1;
                     const n_blocks = n_elems >> 5;
                     if (fp8_w_tmp.len < n_elems) {
@@ -1087,8 +1242,13 @@ pub const Mistral5Agx = struct {
                     try dense_map.put(key_copy, .{
                         .addr = w_slot.va,
                         .scale_addr = s_slot.va,
+                        .w_host = if (want_ane) w_slot.dst.ptr else null,
+                        .s_host = if (want_ane) s_slot.dst.ptr else null,
                         .bytes = n_elems,
                         .is_f32 = false,
+                        .is_bf16 = true,
+                        .ndim = t_ndim,
+                        .shape = t_shape,
                     });
                 } else {
                     const slot = try wstore.allocDenseSlice(src.len);
@@ -1096,12 +1256,16 @@ pub const Mistral5Agx = struct {
                     try dense_map.put(key_copy, .{
                         .addr = slot.va,
                         .scale_addr = 0,
+                        .w_host = if (want_ane and src.len < AgxM5Weights.DENSE_SLAB_SIZE) slot.dst.ptr else null,
                         .bytes = src.len,
                         .is_f32 = std.mem.eql(u8, t.dtype, "F32"),
+                        .is_bf16 = t_is_bf16,
+                        .ndim = t_ndim,
+                        .shape = t_shape,
                     });
                     // When MTP is enabled, also build a draft-only Block-32 FP8 copy of `output.weight`
                     // (~792 MiB) so MTP drafting runs ~2x faster while the main verifier stays 100% BF16!
-                    if (load_mtp and std.mem.eql(u8, t.name, "output.weight") and std.mem.eql(u8, t.dtype, "BF16") and (src.len & 63) == 0) {
+                    if (load_mtp and std.mem.eql(u8, t.name, "output.weight") and t_is_bf16 and (src.len & 63) == 0) {
                         const n_elems = src.len >> 1;
                         const n_blocks = n_elems >> 5;
                         const dw_tmp = try allocator.alloc(u8, n_elems);
@@ -1120,6 +1284,9 @@ pub const Mistral5Agx = struct {
                             .scale_addr = ds_slot.va,
                             .bytes = n_elems,
                             .is_f32 = false,
+                            .is_bf16 = true,
+                            .ndim = t_ndim,
+                            .shape = t_shape,
                         });
                         // Precompute upward-rounded per-row Cauchy-Schwarz error bounds (1 MiB)
                         // from the exact in-memory BF16 and quantized FP8 bytes for lossless 2-stage LM head!
@@ -1169,9 +1336,9 @@ pub const Mistral5Agx = struct {
                     .wo_gate = try toLinChecked(try reqDense(&dense_map, "layers.{d}.attention.wo_gate.weight", .{st}), GDP_O_DIM, DIM),
                     .w_beta = try toLinChecked(try reqDense(&dense_map, "layers.{d}.attention.w_beta.weight", .{st}), GDP_NH * 3, DIM),
                     .w_decay = try toLinChecked(try reqDense(&dense_map, "layers.{d}.attention.w_decay.weight", .{st}), GDP_NH, DIM),
-                    .q_conv1d = try reqBf16Addr(try reqDense(&dense_map, "layers.{d}.attention.q_conv1d.weight", .{st}), GDP_Q_DIM * 4),
-                    .k_conv1d = try reqBf16Addr(try reqDense(&dense_map, "layers.{d}.attention.k_conv1d.weight", .{st}), GDP_K_DIM * 4),
-                    .v_conv1d = try reqBf16Addr(try reqDense(&dense_map, "layers.{d}.attention.v_conv1d.weight", .{st}), GDP_V_DIM * 4),
+                    .q_conv1d = try reqBf16ConvAddr(try reqDense(&dense_map, "layers.{d}.attention.q_conv1d.weight", .{st}), GDP_Q_DIM, 4),
+                    .k_conv1d = try reqBf16ConvAddr(try reqDense(&dense_map, "layers.{d}.attention.k_conv1d.weight", .{st}), GDP_K_DIM, 4),
+                    .v_conv1d = try reqBf16ConvAddr(try reqDense(&dense_map, "layers.{d}.attention.v_conv1d.weight", .{st}), GDP_V_DIM, 4),
                     .o_norm = try reqBf16Addr(try reqDense(&dense_map, "layers.{d}.attention.o_norm.weight", .{st}), GDP_O_DIM),
                 };
                 var abuf: [128]u8 = undefined;
@@ -1235,7 +1402,11 @@ pub const Mistral5Agx = struct {
                 };
             } else if (d.kind == .gdp_moe or d.kind == .mqa_moe) {
                 const mi: usize = @intCast(d.moe_idx);
-                lw.ffn_norm = try reqBf16Addr(try reqDense(&dense_map, "layers.{d}.ffn_norm.weight", .{st}), DIM);
+                const fn_t = try reqDense(&dense_map, "layers.{d}.ffn_norm.weight", .{st});
+                lw.ffn_norm = try reqBf16Addr(fn_t, DIM);
+                if (fn_t.w_host) |p| {
+                    lw.ffn_norm_host = @ptrCast(@alignCast(p));
+                }
                 lw.ffn_read = try readReadCoeff(&host_map, "layers.{d}.ffn_connection.reader.read_logit", .{st});
                 lw.ffn_write = try readWriteCoeff(&host_map, "layers.{d}.ffn_connection", .{st});
                 const rb_t = try reqDense(&dense_map, "layers.{d}.router_biases", .{st});
@@ -1259,10 +1430,12 @@ pub const Mistral5Agx = struct {
         }
 
         const tok_emb_t = try reqDense(&dense_map, "tok_embeddings.weight", .{});
-        if (tok_emb_t.is_f32 or tok_emb_t.bytes != @as(u64, VOCAB) * DIM * 2) return error.InvalidTensorDtypeOrSize;
+        if (tok_emb_t.scale_addr != 0) return error.InvalidTensorDtypeOrSize;
+        _ = try toLinChecked(tok_emb_t, VOCAB, DIM);
         const output_norm = try reqBf16Addr(try reqDense(&dense_map, "norm.weight", .{}), DIM);
         const out_w_t = try reqDense(&dense_map, "output.weight", .{});
-        if (out_w_t.is_f32 or out_w_t.bytes != @as(u64, VOCAB) * DIM * 2) return error.InvalidTensorDtypeOrSize;
+        if (out_w_t.scale_addr != 0) return error.InvalidTensorDtypeOrSize;
+        _ = try toLinChecked(out_w_t, VOCAB, DIM);
         const readout_read = try readReadCoeff(&host_map, "wide_residual_readout.read_logit", .{});
 
         var mtp_opt: ?MtpWeights = null;
@@ -1301,7 +1474,7 @@ pub const Mistral5Agx = struct {
                     .experts_base_va = mtp_expert_slab.gpu_va,
                 },
                 .final_norm = try reqBf16Addr(try reqDense(&dense_map, "mtp_norm.weight", .{}), DIM),
-                .draft_output_weight = if (dense_map.get("output.weight.mtp_fp8")) |dt| toLin(dt) else toLin(out_w_t),
+                .draft_output_weight = if (dense_map.get("output.weight.mtp_fp8")) |dt| try toLinChecked(dt, VOCAB, DIM) else try toLinChecked(out_w_t, VOCAB, DIM),
                 .kv_slab = mtp_kv_slab,
                 .kv_cache = .{
                     .k_va = kv_base,
@@ -1317,10 +1490,83 @@ pub const Mistral5Agx = struct {
             };
         }
 
+        var ane_rig: ?*m5_ane.M5AnePrefillRig = null;
+        var ane_uma_reserved: u64 = 0;
+        errdefer if (ane_rig) |rig| {
+            const retained = rig.deinit(allocator);
+            allocator.destroy(rig);
+            dev.uma_allocated_bytes -|= (ane_uma_reserved -| retained);
+        };
+        if (want_ane) {
+            // Validate all offloaded FP8 & BF16 norm host pointers upfront so mid-chunk fp8Mat/norm can never fail!
+            var host_ptrs_ok = true;
+            for (0..counts.num_layers) |li| {
+                const lw = &layers[li];
+                if (lw.desc.kind == .gdp_only) {
+                    if (lw.gdp.wq.w_host == null or lw.gdp.wq.s_host == null or
+                        lw.gdp.wk.w_host == null or lw.gdp.wk.s_host == null or
+                        lw.gdp.wv.w_host == null or lw.gdp.wv.s_host == null or
+                        lw.gdp.wo_gate.w_host == null or lw.gdp.wo_gate.s_host == null)
+                    {
+                        host_ptrs_ok = false;
+                        break;
+                    }
+                } else if (lw.desc.kind == .gdp_moe) {
+                    if (lw.gdp.wq.w_host == null or lw.gdp.wq.s_host == null or
+                        lw.gdp.wk.w_host == null or lw.gdp.wk.s_host == null or
+                        lw.gdp.wv.w_host == null or lw.gdp.wv.s_host == null or
+                        lw.gdp.wo_gate.w_host == null or lw.gdp.wo_gate.s_host == null or
+                        lw.gdp.wo.w_host == null or lw.gdp.wo.s_host == null or
+                        lw.ffn_norm_host == null or
+                        lw.moe.sh_w1.w_host == null or lw.moe.sh_w1.s_host == null or
+                        lw.moe.sh_w2.w_host == null or lw.moe.sh_w2.s_host == null)
+                    {
+                        host_ptrs_ok = false;
+                        break;
+                    }
+                } else if (lw.desc.kind == .mqa_moe) {
+                    if (lw.mqa.wq.w_host == null or lw.mqa.wq.s_host == null or
+                        lw.mqa.wo.w_host == null or lw.mqa.wo.s_host == null or
+                        lw.ffn_norm_host == null or
+                        lw.moe.sh_w1.w_host == null or lw.moe.sh_w1.s_host == null or
+                        lw.moe.sh_w2.w_host == null or lw.moe.sh_w2.s_host == null)
+                    {
+                        host_ptrs_ok = false;
+                        break;
+                    }
+                }
+            }
+            const need_ane = ane_tmpls.totalDualDieBytes();
+            if (!host_ptrs_ok) {
+                std.debug.print("Mistral5Agx: --ane-prefill missing FP8 host pointers; falling back to GPU-only\n", .{});
+            } else if (dev.uma_allocated_bytes + need_ane > dev.uma_budget_bytes) {
+                std.debug.print(
+                    "Mistral5Agx: --ane-prefill needs {d} MiB but only {d} MiB UMA budget remains; falling back to GPU-only\n",
+                    .{
+                        need_ane / (1024 * 1024),
+                        (dev.uma_budget_bytes -| dev.uma_allocated_bytes) / (1024 * 1024),
+                    },
+                );
+            } else {
+                const rig = try allocator.create(m5_ane.M5AnePrefillRig);
+                if (rig.init(allocator)) |_| {
+                    ane_rig = rig;
+                    ane_uma_reserved = rig.total_bytes;
+                    dev.uma_allocated_bytes += ane_uma_reserved;
+                } else |err| {
+                    allocator.destroy(rig);
+                    std.debug.print(
+                        "Mistral5Agx: --ane-prefill unavailable ({s}); falling back to GPU-only\n",
+                        .{@errorName(err)},
+                    );
+                }
+            }
+        }
+
         capabilities.cpuStoreFence();
         const load_s = @as(f64, @floatFromInt(agx_dev.clockMonotonicNs() - t_load0)) / 1e9;
         std.debug.print(
-            "Mistral5Agx loaded in {d:.1}s: {d} dense tensors ({d} MiB [{s}]) + {d} MXFP4 experts ({d} MiB, mtp={s}, 100% UMA resident, {d} BOs, ue8m0_zero={d}, ue8m0_ff={d})\n",
+            "Mistral5Agx loaded in {d:.1}s: {d} dense tensors ({d} MiB [{s}]) + {d} MXFP4 experts ({d} MiB, mtp={s}, ane_prefill={s}, 100% UMA resident, {d} BOs, ue8m0_zero={d}, ue8m0_ff={d})\n",
             .{
                 load_s,
                 n_dense,
@@ -1329,6 +1575,7 @@ pub const Mistral5Agx = struct {
                 total_moe_slabs * MOE_NUM_EXPERTS,
                 (wstore.expert_bytes + mtp_expert_slab.size) / (1024 * 1024),
                 if (mtp_opt != null) "on" else "off",
+                if (ane_rig != null) "on" else "off",
                 dev.live_binds.items.len,
                 wstore.ue8m0_zero_count,
                 wstore.ue8m0_ff_count,
@@ -1353,6 +1600,9 @@ pub const Mistral5Agx = struct {
             .gdp_state_bytes = gdp_state_bytes,
             .gdp_conv_bytes = gdp_conv_bytes,
             .mqa_kv_bytes = mqa_kv_bytes,
+            .ane_rig = ane_rig,
+            .ane_uma_reserved = ane_uma_reserved,
+            .ane_requested = opts.ane_prefill,
             .num_layers = counts.num_layers,
             .num_gdp = counts.num_gdp,
             .num_mqa = counts.num_mqa,
@@ -1440,6 +1690,11 @@ pub const Mistral5Agx = struct {
                 slot.* = null;
             }
         }
+        if (self.ane_plan) |p| {
+            p.deinit(self.dev);
+            self.allocator.destroy(p);
+            self.ane_plan = null;
+        }
     }
 
     pub fn deinitChecked(self: *Mistral5Agx) !void {
@@ -1522,6 +1777,20 @@ pub const Mistral5Agx = struct {
             hg.deinit(self.dev);
             self.head_bf16_s2_graph = null;
         }
+        if (self.ane_plan) |p| {
+            p.deinit(self.dev);
+            self.allocator.destroy(p);
+            self.ane_plan = null;
+        }
+        var ane_err: ?anyerror = null;
+        if (self.ane_rig) |rig| {
+            const res = rig.deinitAndReport(self.allocator);
+            self.allocator.destroy(rig);
+            self.dev.uma_allocated_bytes -|= (self.ane_uma_reserved -| res.retained_bytes);
+            self.ane_uma_reserved = res.retained_bytes;
+            self.ane_rig = null;
+            if (res.quarantined or res.retained_bos > 0) ane_err = error.AneTeardownIncomplete;
+        }
         if (self.mtp) |*m| {
             self.dev.freeBuffer(&m.logits_buf);
             self.dev.freeBuffer(&m.kv_slab);
@@ -1539,6 +1808,7 @@ pub const Mistral5Agx = struct {
         self.dev.freeBuffer(&self.scratch_buf);
         self.wstore.deinit();
         self.mod.deinit(self.dev);
+        if (ane_err) |e| return e;
     }
 
     pub fn deinit(self: *Mistral5Agx) void {
@@ -1557,6 +1827,43 @@ pub const Mistral5Agx = struct {
     pub fn setLmForceFull(self: *Mistral5Agx, force: bool) void {
         if (self.isDeviceFaulted() or self.poisoned) return;
         self.lm_force_full = force;
+    }
+
+    pub fn isAnePrefillActive(self: *const Mistral5Agx) bool {
+        if (self.num_moe == 0) return false;
+        const rig = self.ane_rig orelse return false;
+        return !rig.quarantined;
+    }
+
+    pub fn aneChunksExecuted(self: *const Mistral5Agx) u64 {
+        const rig = self.ane_rig orelse return 0;
+        return rig.chunks_executed;
+    }
+
+    pub fn aneStats(self: *const Mistral5Agx) AneStats {
+        if (self.ane_rig) |rig| {
+            return .{
+                .requested = self.ane_requested,
+                .active = !rig.quarantined and self.num_moe > 0,
+                .quarantined = rig.quarantined,
+                .chunks_executed = rig.chunks_executed,
+                .max_abs_x = rig.max_abs_x,
+                .max_abs_y = rig.max_abs_y,
+                .total_non_finite = rig.total_non_finite,
+                .ane_bytes = rig.total_bytes,
+                .active_bos = rig.activeBos(),
+                .prof_open_ns = rig.prof_open_ns,
+                .prof_gdp_split_ns = rig.prof_gdp_split_ns,
+                .prof_gdp_ane_ns = rig.prof_gdp_ane_ns,
+                .prof_w1_ane_ns = rig.prof_w1_ane_ns,
+                .prof_w1_total_ns = rig.prof_w1_total_ns,
+                .prof_mid_ns = rig.prof_mid_ns,
+                .prof_w2_ane_ns = rig.prof_w2_ane_ns,
+                .prof_w2_total_ns = rig.prof_w2_total_ns,
+                .prof_post_ns = rig.prof_post_ns,
+            };
+        }
+        return .{ .requested = self.ane_requested };
     }
 
     pub fn resetState(self: *Mistral5Agx) !void {
@@ -1594,6 +1901,7 @@ pub const Mistral5Agx = struct {
         std.crypto.secureZero(u8, self.scratch_buf.hostSlice().?);
         std.crypto.secureZero(u8, self.logits_buf.hostSlice().?);
         std.crypto.secureZero(u8, self.io_buf.hostSlice().?);
+        if (self.ane_rig) |rig| rig.scrubActivationBuffers();
         capabilities.cpuStoreFence();
         self.pos = 0;
         self.gdp_bank_idx = 0;
@@ -1908,6 +2216,18 @@ pub const Mistral5Agx = struct {
     inline fn ioPtr(self: *Mistral5Agx, comptime T: type, off: u64) *T {
         const raw = self.io_buf.hostSlice().?;
         return @ptrCast(@alignCast(raw.ptr + @as(usize, @intCast(off))));
+    }
+
+    inline fn scratchBf16Ptr(self: *const Mistral5Agx, off: u64) [*]u16 {
+        const raw = self.scratch_buf.hostSlice().?;
+        return @ptrCast(@alignCast(raw.ptr + @as(usize, @intCast(off))));
+    }
+
+    fn fp8Mat(lin: DenseLinear) !m5_ane.Fp8HostMat {
+        return .{
+            .w = lin.w_host orelse return error.MissingFp8HostPtr,
+            .s = lin.s_host orelse return error.MissingFp8HostPtr,
+        };
     }
 
     inline fn bar(self: *const Mistral5Agx, want_barrier: bool) agx_replay.BarrierKind {
@@ -2886,13 +3206,13 @@ pub const Mistral5Agx = struct {
         // 1. mtp_linear: [S, 6144] -> [S, 3072]
         try self.emitLinear(g, self.dAddr(self.sl.mtp_eh), mtp.eh_linear, self.dAddr(self.sl.mtp_x), 0, DIM, DIM * 2, S, 0, true);
 
-        // 2. Dual 1-stream RMSNorm: attention_norm -> x_norm, shortcut_moe_pre_norm -> shortcut!
+        // 2. Dual 1-stream RMSNorm: attention_norm -> x_norm; shortcut_moe_pre_norm -> shortcut ONLY when drafting!
         const rn_pre = m5_abi.WideReadNormArgs{
             .streams_addr = self.dAddr(self.sl.mtp_x),
             .norm1_w_addr = mtp.attn_norm,
             .out1_addr = self.dAddr(self.sl.x_norm),
-            .norm2_w_addr = mtp.moe.shortcut_norm,
-            .out2_addr = self.dAddr(self.sl.shortcut),
+            .norm2_w_addr = if (compute_draft) mtp.moe.shortcut_norm else 0,
+            .out2_addr = if (compute_draft) self.dAddr(self.sl.shortcut) else 0,
             .eps = NORM_EPS,
             .dim = DIM,
             .num_streams = 1,
@@ -3585,6 +3905,711 @@ pub const Mistral5Agx = struct {
         return &self.mtp_draft3_graphs[obs_cnt][sp_idx][dd_idx].?;
     }
 
+    fn getOrCompileAnePlan(self: *Mistral5Agx, need_sparse: bool) !*AneS1024Plan {
+        const S: u32 = MAX_BATCH;
+        const HALF_S: u32 = MAX_BATCH / 2;
+        const gdp_bank: u2 = 0;
+        const pos_va = self.ioAddr(self.io_layout.cur_pos);
+        const tok_ids_va = self.ioAddr(self.io_layout.tok_ids);
+        const moe_tile_t: u32 = 32;
+        const launch_tiles = @min(MAX_MOE_TILES, @min(S * MOE_TOP_K, (S * MOE_TOP_K + moe_tile_t - 1) / moe_tile_t + MOE_NUM_EXPERTS));
+        const dsa_wgs_x: u32 = @max(@as(u32, 1), @min(@as(u32, 256), (self.max_ctx + 7) / 8));
+
+        var plan = self.ane_plan;
+        if (plan == null) {
+            const p = try self.allocator.create(AneS1024Plan);
+            p.* = .{};
+            errdefer {
+                p.deinit(self.dev);
+                self.allocator.destroy(p);
+            }
+
+            // 1. embed_g: embed_wide + open_norm(0) -> streams + x_norm (+ shortcut if layer 0 is MoE)
+            {
+                var g = agx_replay.AgxReplayGraph.init(self.allocator);
+                errdefer g.deinit(self.dev);
+                g.leading_barrier = .g13x;
+                const emb = m5_abi.EmbedWideArgs{
+                    .w_addr = self.tok_embeddings,
+                    .out_bf16 = self.dAddr(self.sl.streams),
+                    .tok_ids_addr = tok_ids_va,
+                    .tok_id = 0,
+                    .dim = DIM,
+                    .vocab_size = VOCAB,
+                    .tile_count = NUM_STREAMS,
+                };
+                try g.addDispatch(self.kernels.embed_wide, .{ S, 1, 1 }, std.mem.asBytes(&emb), .g13x);
+                const l0 = self.layerOpenNorm(0);
+                const rn0 = m5_abi.WideReadNormArgs{
+                    .streams_addr = self.dAddr(self.sl.streams),
+                    .norm1_w_addr = l0.norm1_w,
+                    .out1_addr = l0.out1,
+                    .norm2_w_addr = l0.norm2_w,
+                    .out2_addr = l0.out2,
+                    .r1_0 = l0.r1.r[0],
+                    .r1_1 = l0.r1.r[1],
+                    .r1_2 = l0.r1.r[2],
+                    .r2_0 = l0.r2.r[0],
+                    .r2_1 = l0.r2.r[1],
+                    .r2_2 = l0.r2.r[2],
+                    .eps = NORM_EPS,
+                    .dim = DIM,
+                    .num_streams = NUM_STREAMS,
+                };
+                try g.addDispatch(self.kernels.wide_read_norm, .{ S, 1, 1 }, std.mem.asBytes(&rn0), .g13x);
+                try g.compile(self.dev, &self.mod, false);
+                p.embed_g = g;
+            }
+
+            // 2. Per-layer static segments for all 44 layer entries (bank 0 only -> 1/4 plan BOs!)
+            for (0..self.num_layers) |li| {
+                const lw = &self.layers[li];
+                const d = lw.desc;
+                const next_norm: ?LayerOpenNorm = if (li + 1 < self.num_layers) self.layerOpenNorm(li + 1) else null;
+
+                if (d.kind == .gdp_only) {
+                    const gi: usize = @intCast(d.gdp_idx);
+                    const gc = &self.gdp_caches[gdp_bank][gi];
+                    const gw = &lw.gdp;
+
+                    // 50/50 split: GPU handles tok 0..511 (wq/wk/wv/wo_gate) + full S=1024 w_beta/w_decay
+                    {
+                        var g = agx_replay.AgxReplayGraph.init(self.allocator);
+                        errdefer g.deinit(self.dev);
+                        g.leading_barrier = .g13x;
+                        try self.emitLinear(&g, self.dAddr(self.sl.x_norm), gw.wq, self.dAddr(self.sl.q_buf), 0, GDP_Q_DIM, DIM, HALF_S, 0, false);
+                        try self.emitLinear(&g, self.dAddr(self.sl.x_norm), gw.wk, self.dAddr(self.sl.k_buf), 0, GDP_K_DIM, DIM, HALF_S, 0, false);
+                        try self.emitLinear(&g, self.dAddr(self.sl.x_norm), gw.wv, self.dAddr(self.sl.v_buf), 0, GDP_V_DIM, DIM, HALF_S, 0, false);
+                        try self.emitLinear(&g, self.dAddr(self.sl.x_norm), gw.wo_gate, self.dAddr(self.sl.z_buf), 0, GDP_O_DIM, DIM, HALF_S, 0, false);
+                        try self.emitLinear(&g, self.dAddr(self.sl.x_norm), gw.w_beta, self.dAddr(self.sl.beta_f32), 0, GDP_BETA_DIM, DIM, S, 2, false);
+                        try self.emitLinear(&g, self.dAddr(self.sl.x_norm), gw.w_decay, self.dAddr(self.sl.decay_f32), 0, GDP_NH, DIM, S, 2, true);
+                        try g.compile(self.dev, &self.mod, false);
+                        p.gdp_proj_lo_g[li] = g;
+                    }
+                    // Precompiled fallback for tok 512..1023 on ANE fault/quarantine
+                    {
+                        var g = agx_replay.AgxReplayGraph.init(self.allocator);
+                        errdefer g.deinit(self.dev);
+                        g.leading_barrier = .g13x;
+                        const x_hi = self.dAddr(self.sl.x_norm) + @as(u64, HALF_S) * DIM * 2;
+                        const q_hi = self.dAddr(self.sl.q_buf) + @as(u64, HALF_S) * GDP_Q_DIM * 2;
+                        const k_hi = self.dAddr(self.sl.k_buf) + @as(u64, HALF_S) * GDP_K_DIM * 2;
+                        const v_hi = self.dAddr(self.sl.v_buf) + @as(u64, HALF_S) * GDP_V_DIM * 2;
+                        const z_hi = self.dAddr(self.sl.z_buf) + @as(u64, HALF_S) * GDP_O_DIM * 2;
+                        try self.emitLinear(&g, x_hi, gw.wq, q_hi, 0, GDP_Q_DIM, DIM, HALF_S, 0, false);
+                        try self.emitLinear(&g, x_hi, gw.wk, k_hi, 0, GDP_K_DIM, DIM, HALF_S, 0, false);
+                        try self.emitLinear(&g, x_hi, gw.wv, v_hi, 0, GDP_V_DIM, DIM, HALF_S, 0, false);
+                        try self.emitLinear(&g, x_hi, gw.wo_gate, z_hi, 0, GDP_O_DIM, DIM, HALF_S, 0, true);
+                        try g.compile(self.dev, &self.mod, false);
+                        p.fb_gdp_hi_g[li] = g;
+                    }
+                    // GDP recurrence body + wo + wide_write_read_norm(next_norm)
+                    {
+                        var g = agx_replay.AgxReplayGraph.init(self.allocator);
+                        errdefer g.deinit(self.dev);
+                        g.leading_barrier = .g13x;
+                        const cq = m5_abi.GdpConvArgs{
+                            .x_addr = self.dAddr(self.sl.q_buf),
+                            .state_addr = gc.q_conv_va,
+                            .w_addr = gw.q_conv1d,
+                            .out_addr = self.dAddr(self.sl.q_conv),
+                            .C = GDP_Q_DIM,
+                            .S = S,
+                        };
+                        const ck = m5_abi.GdpConvArgs{
+                            .x_addr = self.dAddr(self.sl.k_buf),
+                            .state_addr = gc.k_conv_va,
+                            .w_addr = gw.k_conv1d,
+                            .out_addr = self.dAddr(self.sl.k_conv),
+                            .C = GDP_K_DIM,
+                            .S = S,
+                        };
+                        const cv = m5_abi.GdpConvArgs{
+                            .x_addr = self.dAddr(self.sl.v_buf),
+                            .state_addr = gc.v_conv_va,
+                            .w_addr = gw.v_conv1d,
+                            .out_addr = self.dAddr(self.sl.v_conv),
+                            .C = GDP_V_DIM,
+                            .S = S,
+                        };
+                        try g.addDispatch(self.kernels.gdp_conv, .{ (GDP_Q_DIM + 255) / 256, 1, 1 }, std.mem.asBytes(&cq), self.bar(false));
+                        try g.addDispatch(self.kernels.gdp_conv, .{ (GDP_K_DIM + 255) / 256, 1, 1 }, std.mem.asBytes(&ck), self.bar(false));
+                        try g.addDispatch(self.kernels.gdp_conv, .{ (GDP_V_DIM + 255) / 256, 1, 1 }, std.mem.asBytes(&cv), .g13x);
+
+                        const da = m5_abi.GdpDeltaH3Args{
+                            .q_addr = self.dAddr(self.sl.q_conv),
+                            .k_addr = self.dAddr(self.sl.k_conv),
+                            .v_addr = self.dAddr(self.sl.v_conv),
+                            .beta_addr = self.dAddr(self.sl.beta_f32),
+                            .decay_addr = self.dAddr(self.sl.decay_f32),
+                            .neg_exp_a_addr = gw.neg_exp_a_va,
+                            .dt_bias_addr = gw.dt_bias_va,
+                            .z_addr = self.dAddr(self.sl.z_buf),
+                            .o_norm_addr = gw.o_norm,
+                            .state_addr = gc.state_va,
+                            .out_addr = self.dAddr(self.sl.gdp_yg),
+                            .S = S,
+                            .norm_eps = NORM_EPS,
+                        };
+                        try g.addDispatch(self.kernels.gdp_delta_h3_split, .{ GDP_NH, GDP_SPLIT_Y, 1 }, std.mem.asBytes(&da), .g13x);
+                        const no = m5_abi.GdpNormOutArgs{
+                            .yg_addr = self.dAddr(self.sl.gdp_yg),
+                            .o_norm_addr = gw.o_norm,
+                            .out_addr = self.dAddr(self.sl.attn_mid),
+                            .S = S,
+                            .norm_eps = NORM_EPS,
+                        };
+                        try g.addDispatch(self.kernels.gdp_norm_out, .{ 3, S, 1 }, std.mem.asBytes(&no), .g13x);
+                        try self.emitLinear(&g, self.dAddr(self.sl.attn_mid), gw.wo, self.dAddr(self.sl.attn_out), 0, DIM, GDP_O_DIM, S, 0, true);
+                        try self.emitWideWriteMaybeFuse(&g, S, self.dAddr(self.sl.attn_out), 0, lw.attn_write, next_norm, true);
+                        try g.compile(self.dev, &self.mod, false);
+                        p.gdp_body_g[li] = g;
+                    }
+                } else if (d.kind == .dense_ffn_only) {
+                    const fw = &lw.dense_ffn;
+                    var g = agx_replay.AgxReplayGraph.init(self.allocator);
+                    errdefer g.deinit(self.dev);
+                    g.leading_barrier = .g13x;
+                    try self.emitLinear(&g, self.dAddr(self.sl.x_norm), fw.w1, self.dAddr(self.sl.ffn_mid), 0, DENSE_FFN_INTER, DIM, S, 1, true);
+                    try self.emitLinear(&g, self.dAddr(self.sl.ffn_mid), fw.w2, self.dAddr(self.sl.sh_out), 0, DIM, DENSE_FFN_INTER, S, 0, true);
+                    try self.emitWideWriteMaybeFuse(&g, S, self.dAddr(self.sl.sh_out), 0, lw.ffn_write, next_norm, true);
+                    try g.compile(self.dev, &self.mod, false);
+                    p.dense_ffn_g[li] = g;
+                } else {
+                    // gdp_moe or mqa_moe
+                    const mi: usize = @intCast(d.moe_idx);
+                    const mw = &lw.moe;
+
+                    // moe_w1_g[mi]
+                    {
+                        var g = agx_replay.AgxReplayGraph.init(self.allocator);
+                        errdefer g.deinit(self.dev);
+                        g.leading_barrier = .g13x;
+                        try self.emitLinear(&g, self.dAddr(self.sl.shortcut), mw.gate_w, self.dAddr(self.sl.moe_logits), 0, MOE_NUM_EXPERTS, DIM, S, 2, false);
+                        try self.emitLinear(&g, self.dAddr(self.sl.shortcut), mw.down_proj, self.dAddr(self.sl.lat_in), 0, MOE_LATENT, DIM, S, 0, true);
+                        const rt = m5_abi.MoeRouterArgs{
+                            .logits_f32_addr = self.dAddr(self.sl.moe_logits),
+                            .bias_f32_addr = mw.router_biases,
+                            .idx_out_addr = self.dAddr(self.sl.moe_idx),
+                            .w_out_addr = self.dAddr(self.sl.moe_w),
+                            .num_experts = MOE_NUM_EXPERTS,
+                            .top_k = MOE_TOP_K,
+                            .routed_scale = MOE_ROUTED_SCALE,
+                        };
+                        try g.addDispatch(self.kernels.moe_router, .{ S, 1, 1 }, std.mem.asBytes(&rt), .g13x);
+                        const grp = m5_abi.MoeGroupArgs{
+                            .idx_addr = self.dAddr(self.sl.moe_idx),
+                            .tile_expert_addr = self.dAddr(self.sl.tile_expert),
+                            .tile_count_addr = self.dAddr(self.sl.tile_count),
+                            .tile_sk_addr = self.dAddr(self.sl.tile_sk),
+                            .num_tiles_addr = self.dAddr(self.sl.num_tiles),
+                            .total_pairs = S * MOE_TOP_K,
+                            .max_tiles = MAX_MOE_TILES,
+                            .tile_t = moe_tile_t,
+                        };
+                        try g.addDispatch(self.kernels.moe_group, .{ 1, 1, 1 }, std.mem.asBytes(&grp), .g13x);
+                        const w1g = m5_abi.MoeW1GroupedArgs{
+                            .x_addr = self.dAddr(self.sl.lat_in),
+                            .experts_base_va = mw.experts_base_va,
+                            .tile_expert_addr = self.dAddr(self.sl.tile_expert),
+                            .tile_count_addr = self.dAddr(self.sl.tile_count),
+                            .tile_sk_addr = self.dAddr(self.sl.tile_sk),
+                            .num_tiles_addr = self.dAddr(self.sl.num_tiles),
+                            .out_addr = self.dAddr(self.sl.moe_mid),
+                            .H = MOE_INTER,
+                            .K = MOE_LATENT,
+                        };
+                        try g.addDispatch(self.kernels.mxfp4_moe_w1_grouped_t32, .{ (MOE_INTER + 127) / 128, launch_tiles, 1 }, std.mem.asBytes(&w1g), .g13x);
+                        try g.compile(self.dev, &self.mod, false);
+                        p.moe_w1_g[mi] = g;
+                    }
+
+                    // moe_w2_g[mi]
+                    {
+                        var g = agx_replay.AgxReplayGraph.init(self.allocator);
+                        errdefer g.deinit(self.dev);
+                        g.leading_barrier = .g13x;
+                        const w2g = m5_abi.MoeW2GroupedArgs{
+                            .mid_addr = self.dAddr(self.sl.moe_mid),
+                            .experts_base_va = mw.experts_base_va,
+                            .tile_expert_addr = self.dAddr(self.sl.tile_expert),
+                            .tile_count_addr = self.dAddr(self.sl.tile_count),
+                            .tile_sk_addr = self.dAddr(self.sl.tile_sk),
+                            .num_tiles_addr = self.dAddr(self.sl.num_tiles),
+                            .out_addr = self.dAddr(self.sl.moe_w2_out),
+                            .M = MOE_LATENT,
+                            .K = MOE_INTER,
+                        };
+                        try g.addDispatch(self.kernels.mxfp4_moe_w2_grouped_t32, .{ (MOE_LATENT + 127) / 128, launch_tiles, 1 }, std.mem.asBytes(&w2g), .g13x);
+                        const comb_n = m5_abi.MoeCombineNormArgs{
+                            .moe_out_addr = self.dAddr(self.sl.moe_w2_out),
+                            .idx_addr = self.dAddr(self.sl.moe_idx),
+                            .rw_addr = self.dAddr(self.sl.moe_w),
+                            .norm_w_addr = mw.routed_norm,
+                            .out_addr = self.dAddr(self.sl.lat_norm),
+                            .M = MOE_LATENT,
+                            .top_k = MOE_TOP_K,
+                            .eps = NORM_EPS,
+                        };
+                        try g.addDispatch(self.kernels.moe_combine_norm, .{ S, 1, 1 }, std.mem.asBytes(&comb_n), .g13x);
+                        try self.emitLinear(&g, self.dAddr(self.sl.lat_norm), mw.up_proj, self.dAddr(self.sl.routed_out), 0, DIM, MOE_LATENT, S, 0, true);
+                        try g.compile(self.dev, &self.mod, false);
+                        p.moe_w2_g[mi] = g;
+                    }
+
+                    // join_g[mi]: join(sh_out + routed_out -> streams + next_layer_norm)
+                    {
+                        var g = agx_replay.AgxReplayGraph.init(self.allocator);
+                        errdefer g.deinit(self.dev);
+                        g.leading_barrier = .g13x;
+                        try self.emitWideWriteMaybeFuse(&g, S, self.dAddr(self.sl.sh_out), self.dAddr(self.sl.routed_out), lw.ffn_write, next_norm, true);
+                        try g.compile(self.dev, &self.mod, false);
+                        p.join_g[mi] = g;
+                    }
+
+                    // Precompiled GPU fallback graphs (zero allocation/compile on mid-chunk recovery!)
+                    {
+                        var g = agx_replay.AgxReplayGraph.init(self.allocator);
+                        errdefer g.deinit(self.dev);
+                        g.leading_barrier = .g13x;
+                        if (d.kind == .gdp_moe) {
+                            const gw = &lw.gdp;
+                            try self.emitLinear(&g, self.dAddr(self.sl.x_norm), gw.wq, self.dAddr(self.sl.q_buf), 0, GDP_Q_DIM, DIM, S, 0, false);
+                            try self.emitLinear(&g, self.dAddr(self.sl.x_norm), gw.wk, self.dAddr(self.sl.k_buf), 0, GDP_K_DIM, DIM, S, 0, false);
+                            try self.emitLinear(&g, self.dAddr(self.sl.x_norm), gw.wv, self.dAddr(self.sl.v_buf), 0, GDP_V_DIM, DIM, S, 0, false);
+                            try self.emitLinear(&g, self.dAddr(self.sl.x_norm), gw.wo_gate, self.dAddr(self.sl.z_buf), 0, GDP_O_DIM, DIM, S, 0, true);
+                        } else {
+                            try self.emitLinear(&g, self.dAddr(self.sl.x_norm), lw.mqa.wq, self.dAddr(self.sl.q_buf), 0, MQA_Q_DIM, DIM, S, 0, true);
+                        }
+                        try g.compile(self.dev, &self.mod, false);
+                        p.fb_w1_g[mi] = g;
+                    }
+                    {
+                        var g = agx_replay.AgxReplayGraph.init(self.allocator);
+                        errdefer g.deinit(self.dev);
+                        g.leading_barrier = .g13x;
+                        if (d.kind == .gdp_moe) {
+                            try self.emitLinear(&g, self.dAddr(self.sl.attn_mid), lw.gdp.wo, self.dAddr(self.sl.attn_out), 0, DIM, GDP_O_DIM, S, 0, true);
+                        } else {
+                            try self.emitLinear(&g, self.dAddr(self.sl.attn_mid), lw.mqa.wo, self.dAddr(self.sl.attn_out), 0, DIM, MQA_Q_DIM, S, 0, true);
+                        }
+                        try self.emitWideWriteMaybeFuse(&g, S, self.dAddr(self.sl.attn_out), 0, lw.attn_write, .{
+                            .norm1_w = lw.ffn_norm,
+                            .out1 = self.dAddr(self.sl.x_norm),
+                            .r1 = lw.ffn_read,
+                        }, true);
+                        try g.compile(self.dev, &self.mod, false);
+                        p.fb_wo_g[mi] = g;
+                    }
+                    {
+                        var g = agx_replay.AgxReplayGraph.init(self.allocator);
+                        errdefer g.deinit(self.dev);
+                        g.leading_barrier = .g13x;
+                        try self.emitLinear(&g, self.dAddr(self.sl.x_norm), mw.sh_w1, self.dAddr(self.sl.ffn_mid), 0, MOE_SHARED_INTER, DIM, S, 1, true);
+                        try self.emitLinear(&g, self.dAddr(self.sl.ffn_mid), mw.sh_w2, self.dAddr(self.sl.sh_out), 0, DIM, MOE_SHARED_INTER, S, 0, true);
+                        try g.compile(self.dev, &self.mod, false);
+                        p.fb_w2_g[mi] = g;
+                    }
+                }
+            }
+
+            self.ane_plan = p;
+            plan = p;
+        }
+
+        const p = plan.?;
+        // 3. Lazily compile mid_g[mi][mid_sp] (WITHOUT wo or wide_write_read_norm — those moved to Window 2!)
+        for (0..self.num_layers) |li| {
+            const lw = &self.layers[li];
+            const d = lw.desc;
+            if (d.kind != .gdp_moe and d.kind != .mqa_moe) continue;
+            const mi: usize = @intCast(d.moe_idx);
+            const mid_sp: usize = if (d.kind == .mqa_moe) @intFromBool(need_sparse) else 0;
+            if (p.mid_g[mi][mid_sp] != null) continue;
+
+            var g = agx_replay.AgxReplayGraph.init(self.allocator);
+            errdefer g.deinit(self.dev);
+            g.leading_barrier = .g13x;
+
+            if (d.kind == .gdp_moe) {
+                const gi: usize = @intCast(d.gdp_idx);
+                const gc = &self.gdp_caches[gdp_bank][gi];
+                const gw = &lw.gdp;
+
+                try self.emitLinear(&g, self.dAddr(self.sl.x_norm), gw.w_beta, self.dAddr(self.sl.beta_f32), 0, GDP_BETA_DIM, DIM, S, 2, false);
+                try self.emitLinear(&g, self.dAddr(self.sl.x_norm), gw.w_decay, self.dAddr(self.sl.decay_f32), 0, GDP_NH, DIM, S, 2, false);
+                const cq = m5_abi.GdpConvArgs{
+                    .x_addr = self.dAddr(self.sl.q_buf),
+                    .state_addr = gc.q_conv_va,
+                    .w_addr = gw.q_conv1d,
+                    .out_addr = self.dAddr(self.sl.q_conv),
+                    .C = GDP_Q_DIM,
+                    .S = S,
+                };
+                const ck = m5_abi.GdpConvArgs{
+                    .x_addr = self.dAddr(self.sl.k_buf),
+                    .state_addr = gc.k_conv_va,
+                    .w_addr = gw.k_conv1d,
+                    .out_addr = self.dAddr(self.sl.k_conv),
+                    .C = GDP_K_DIM,
+                    .S = S,
+                };
+                const cv = m5_abi.GdpConvArgs{
+                    .x_addr = self.dAddr(self.sl.v_buf),
+                    .state_addr = gc.v_conv_va,
+                    .w_addr = gw.v_conv1d,
+                    .out_addr = self.dAddr(self.sl.v_conv),
+                    .C = GDP_V_DIM,
+                    .S = S,
+                };
+                try g.addDispatch(self.kernels.gdp_conv, .{ (GDP_Q_DIM + 255) / 256, 1, 1 }, std.mem.asBytes(&cq), self.bar(false));
+                try g.addDispatch(self.kernels.gdp_conv, .{ (GDP_K_DIM + 255) / 256, 1, 1 }, std.mem.asBytes(&ck), self.bar(false));
+                try g.addDispatch(self.kernels.gdp_conv, .{ (GDP_V_DIM + 255) / 256, 1, 1 }, std.mem.asBytes(&cv), .g13x);
+
+                const da = m5_abi.GdpDeltaH3Args{
+                    .q_addr = self.dAddr(self.sl.q_conv),
+                    .k_addr = self.dAddr(self.sl.k_conv),
+                    .v_addr = self.dAddr(self.sl.v_conv),
+                    .beta_addr = self.dAddr(self.sl.beta_f32),
+                    .decay_addr = self.dAddr(self.sl.decay_f32),
+                    .neg_exp_a_addr = gw.neg_exp_a_va,
+                    .dt_bias_addr = gw.dt_bias_va,
+                    .z_addr = self.dAddr(self.sl.z_buf),
+                    .o_norm_addr = gw.o_norm,
+                    .state_addr = gc.state_va,
+                    .out_addr = self.dAddr(self.sl.gdp_yg),
+                    .S = S,
+                    .norm_eps = NORM_EPS,
+                };
+                try g.addDispatch(self.kernels.gdp_delta_h3_split, .{ GDP_NH, GDP_SPLIT_Y, 1 }, std.mem.asBytes(&da), .g13x);
+                const no = m5_abi.GdpNormOutArgs{
+                    .yg_addr = self.dAddr(self.sl.gdp_yg),
+                    .o_norm_addr = gw.o_norm,
+                    .out_addr = self.dAddr(self.sl.attn_mid),
+                    .S = S,
+                    .norm_eps = NORM_EPS,
+                };
+                try g.addDispatch(self.kernels.gdp_norm_out, .{ 3, S, 1 }, std.mem.asBytes(&no), .g13x);
+            } else {
+                const ai: usize = @intCast(d.mqa_idx);
+                const ac = &self.mqa_caches[ai];
+                const mw = &lw.mqa;
+
+                try self.emitLinear(&g, self.dAddr(self.sl.x_norm), mw.wk, self.dAddr(self.sl.k_buf), 0, MQA_KV_DIM, DIM, S, 0, false);
+                try self.emitLinear(&g, self.dAddr(self.sl.x_norm), mw.wv, self.dAddr(self.sl.v_buf), 0, MQA_KV_DIM, DIM, S, 0, false);
+                try self.emitLinear(&g, self.dAddr(self.sl.x_norm), mw.idx_wk, self.dAddr(self.sl.dsa_k), 0, DSA_HD, DIM, S, 0, !need_sparse);
+                if (need_sparse) {
+                    const qln = m5_abi.LayerNormArgs{
+                        .x_addr = self.dAddr(self.sl.x_norm),
+                        .w_addr = mw.idx_q_norm_w,
+                        .b_addr = mw.idx_q_norm_b,
+                        .out_addr = self.dAddr(self.sl.dsa_q_norm),
+                        .dim = DIM,
+                        .dst_pos0 = 0,
+                        .eps = DSA_EPS,
+                    };
+                    try g.addDispatch(self.kernels.layernorm, .{ S, 1, 1 }, std.mem.asBytes(&qln), self.bar(false));
+                    try self.emitLinear(&g, self.dAddr(self.sl.x_norm), mw.idx_weights_proj, self.dAddr(self.sl.dsa_w), 0, DSA_NH, DIM, S, 2, true);
+                }
+
+                const kvs = m5_abi.KvStoreArgs{
+                    .k_in_addr = self.dAddr(self.sl.k_buf),
+                    .v_in_addr = self.dAddr(self.sl.v_buf),
+                    .k_cache_addr = ac.k_va,
+                    .v_cache_addr = ac.v_va,
+                    .pos_addr = pos_va,
+                    .pos0 = 0,
+                    .S = S,
+                };
+                try g.addDispatch(self.kernels.kv_store, .{ S, 1, 1 }, std.mem.asBytes(&kvs), self.bar(false));
+                const kln = m5_abi.LayerNormArgs{
+                    .x_addr = self.dAddr(self.sl.dsa_k),
+                    .w_addr = mw.idx_k_norm_w,
+                    .b_addr = mw.idx_k_norm_b,
+                    .out_addr = ac.k_idx_va,
+                    .pos_addr = pos_va,
+                    .dim = DSA_HD,
+                    .dst_pos0 = 0,
+                    .eps = DSA_EPS,
+                };
+                try g.addDispatch(self.kernels.layernorm, .{ S, 1, 1 }, std.mem.asBytes(&kln), self.bar(!need_sparse));
+                if (need_sparse) {
+                    try self.emitLinear(&g, self.dAddr(self.sl.dsa_q_norm), mw.idx_wq_b, self.dAddr(self.sl.dsa_q), 0, DSA_Q_DIM, DIM, S, 0, true);
+                    try self.emitDsaScoreAndTopk(&g, S, ac.k_idx_va, pos_va, dsa_wgs_x);
+                }
+
+                const sdpa = m5_abi.SparseMqaSdpaArgs{
+                    .q_addr = self.dAddr(self.sl.q_buf),
+                    .k_cache_addr = ac.k_va,
+                    .v_cache_addr = ac.v_va,
+                    .topk_addr = if (need_sparse) self.dAddr(self.sl.dsa_topk) else 0,
+                    .out_addr = self.dAddr(self.sl.attn_mid),
+                    .pos_addr = pos_va,
+                    .pos0 = 0,
+                    .topk = DSA_TOPK,
+                    .scale = MQA_SCALE,
+                    .num_splits = 1,
+                    .phase = 0,
+                };
+                try g.addDispatch(self.kernels.sparse_mqa_sdpa_cm, .{ S, 1, 1 }, std.mem.asBytes(&sdpa), .g13x);
+            }
+
+            try g.compile(self.dev, &self.mod, false);
+            p.mid_g[mi][mid_sp] = g;
+        }
+        return p;
+    }
+
+    fn runAneFbGraph(self: *Mistral5Agx, g: *agx_replay.AgxReplayGraph) !u32 {
+        _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+        return @intCast(g.ops.items.len);
+    }
+
+    /// Execute one S=1024 bulk prefill chunk using v20 Dual-ANE Hybrid A+:
+    ///   - 12 `gdp_only` layers: 50/50 GPU (tok 0..511) || Dual-ANE (tok 512..1023)
+    ///   - 28 MoE layers: Window 1 (GPU MoE W1 || ANE Mixer Projs), Mid (GPU Mixer body || CPU prepack),
+    ///     Window 2 (GPU MoE W2 || ANE wo -> NEON wide_write_read_norm -> ANE Shared Expert), Join.
+    /// Guarantees zero double-GDP-advance, zero double-stream-update, and zero-alloc mid-chunk fallback.
+    fn executeAneS1024Chunk(self: *Mistral5Agx, need_sparse: bool) !u32 {
+        const rig = self.ane_rig orelse return error.AneQuarantined;
+
+        // Normalize GDP bank to 0 so we only ever compile/retain ONE bank-0 ANE plan!
+        if (self.gdp_bank_idx != 0) {
+            const bank = self.gdp_bank_idx;
+            const gdp_s_len: usize = @intCast(self.gdp_state_bytes);
+            const gdp_c_len: usize = @intCast(self.gdp_conv_bytes);
+            capabilities.cpuLoadFence();
+            @memcpy(self.gdp_state_banks[0].hostSlice().?[0..gdp_s_len], self.gdp_state_banks[bank].hostSlice().?[0..gdp_s_len]);
+            @memcpy(self.gdp_conv_banks[0].hostSlice().?[0..gdp_c_len], self.gdp_conv_banks[bank].hostSlice().?[0..gdp_c_len]);
+            capabilities.cpuStoreFence();
+            self.gdp_bank_idx = 0;
+        }
+
+        const plan = try self.getOrCompileAnePlan(need_sparse);
+
+        rig.setHot(true);
+        defer rig.setHot(false);
+        defer rig.finishPrepackSharedW1();
+
+        var dispatches: u32 = 0;
+
+        // 1. Opening embed + wide_read_norm(0)
+        {
+            const to0 = agx_dev.clockMonotonicNs();
+            const eg = &plan.embed_g.?;
+            _ = try eg.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+            dispatches += @intCast(eg.ops.items.len);
+            capabilities.cpuLoadFence();
+            rig.prof_open_ns += agx_dev.clockMonotonicNs() -| to0;
+        }
+
+        const streams_ptr = self.scratchBf16Ptr(self.sl.streams);
+        const x_norm_ptr = self.scratchBf16Ptr(self.sl.x_norm);
+        const q_ptr = self.scratchBf16Ptr(self.sl.q_buf);
+        const k_ptr = self.scratchBf16Ptr(self.sl.k_buf);
+        const v_ptr = self.scratchBf16Ptr(self.sl.v_buf);
+        const z_ptr = self.scratchBf16Ptr(self.sl.z_buf);
+        const attn_mid_ptr = self.scratchBf16Ptr(self.sl.attn_mid);
+        const attn_out_ptr = self.scratchBf16Ptr(self.sl.attn_out);
+        const sh_out_ptr = self.scratchBf16Ptr(self.sl.sh_out);
+
+        for (0..self.num_layers) |li| {
+            const lw = &self.layers[li];
+            const d = lw.desc;
+
+            if (d.kind == .gdp_only) {
+                // --- (B) 50/50 Token-Split: GPU tok 0..511 (+ w_beta/w_decay) || Dual-ANE tok 512..1023 ---
+                const ts0 = agx_dev.clockMonotonicNs();
+                const lo_g = &plan.gdp_proj_lo_g[li].?;
+                if (!rig.quarantined) {
+                    const gm = [4]m5_ane.Fp8HostMat{
+                        try fp8Mat(lw.gdp.wq),
+                        try fp8Mat(lw.gdp.wk),
+                        try fp8Mat(lw.gdp.wv),
+                        try fp8Mat(lw.gdp.wo_gate),
+                    };
+                    const t0 = try lo_g.submitAsync(self.dev);
+                    const ta0 = agx_dev.clockMonotonicNs();
+                    const ane_res = if (self.ane_inject_fault_stage == .gdp and self.ane_inject_fault_mi != null and self.ane_inject_fault_mi.? == li and rig.chunks_executed == 0)
+                        @as(anyerror!m5_ane.WindowStats, error.AneInjectedFault)
+                    else
+                        rig.runGdpMixerProjsHalf(x_norm_ptr, gm[0], gm[1], gm[2], gm[3], q_ptr, k_ptr, v_ptr, z_ptr, 512);
+                    rig.prof_gdp_ane_ns += agx_dev.clockMonotonicNs() -| ta0;
+
+                    _ = try lo_g.wait(self.dev, t0, STEP_TIMEOUT_NS);
+                    dispatches += @intCast(lo_g.ops.items.len);
+
+                    if (ane_res) |_| {
+                        capabilities.cpuStoreFence();
+                    } else |err| {
+                        rig.quarantined = true;
+                        capabilities.cpuStoreFence();
+                        std.debug.print("Mistral5Agx: ANE gdp_only fallback at layer {d} ({s}); quarantining ANE\n", .{ li, @errorName(err) });
+                        dispatches += try self.runAneFbGraph(&plan.fb_gdp_hi_g[li].?);
+                    }
+                } else {
+                    _ = try lo_g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+                    dispatches += @intCast(lo_g.ops.items.len);
+                    dispatches += try self.runAneFbGraph(&plan.fb_gdp_hi_g[li].?);
+                }
+                const bg = &plan.gdp_body_g[li].?;
+                _ = try bg.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+                dispatches += @intCast(bg.ops.items.len);
+                capabilities.cpuLoadFence();
+                rig.prof_gdp_split_ns += agx_dev.clockMonotonicNs() -| ts0;
+                continue;
+            }
+
+            if (d.kind == .dense_ffn_only) {
+                const tp0 = agx_dev.clockMonotonicNs();
+                const fg = &plan.dense_ffn_g[li].?;
+                _ = try fg.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+                dispatches += @intCast(fg.ops.items.len);
+                capabilities.cpuLoadFence();
+                rig.prof_post_ns += agx_dev.clockMonotonicNs() -| tp0;
+                continue;
+            }
+
+            // MoE layer (.gdp_moe or .mqa_moe)
+            const mi: usize = @intCast(d.moe_idx);
+            const mw = &lw.moe;
+            const is_mqa = (d.kind == .mqa_moe);
+            const mid_sp: usize = if (is_mqa) @intFromBool(need_sparse) else 0;
+
+            const wo_mat = if (is_mqa) try fp8Mat(lw.mqa.wo) else try fp8Mat(lw.gdp.wo);
+            const sh_w1_mat = try fp8Mat(mw.sh_w1);
+            const sh_w2_mat = try fp8Mat(mw.sh_w2);
+
+            // --- Window 1: GPU routed MoE W1 || Dual-ANE Mixer Projs ---
+            {
+                const w1g = &plan.moe_w1_g[mi].?;
+                if (!rig.quarantined) {
+                    const gdp_mats: ?[4]m5_ane.Fp8HostMat = if (!is_mqa) .{
+                        try fp8Mat(lw.gdp.wq),
+                        try fp8Mat(lw.gdp.wk),
+                        try fp8Mat(lw.gdp.wv),
+                        try fp8Mat(lw.gdp.wo_gate),
+                    } else null;
+                    const mqa_wq_mat: ?m5_ane.Fp8HostMat = if (is_mqa) try fp8Mat(lw.mqa.wq) else null;
+
+                    const t0 = try w1g.submitAsync(self.dev);
+                    const ta0 = agx_dev.clockMonotonicNs();
+                    const ane_res = if (self.ane_inject_fault_stage == .w1 and self.ane_inject_fault_mi != null and self.ane_inject_fault_mi.? == mi and rig.chunks_executed == 0)
+                        @as(anyerror!m5_ane.WindowStats, error.AneInjectedFault)
+                    else if (gdp_mats) |gm|
+                        rig.runGdpMixerProjs(x_norm_ptr, gm[0], gm[1], gm[2], gm[3], q_ptr, k_ptr, v_ptr, z_ptr)
+                    else
+                        rig.runMqaQProj(x_norm_ptr, mqa_wq_mat.?, q_ptr);
+                    rig.prof_w1_ane_ns += agx_dev.clockMonotonicNs() -| ta0;
+
+                    _ = try w1g.wait(self.dev, t0, STEP_TIMEOUT_NS);
+                    rig.prof_w1_total_ns += agx_dev.clockMonotonicNs() -| t0;
+                    dispatches += @intCast(w1g.ops.items.len);
+
+                    if (ane_res) |_| {
+                        capabilities.cpuStoreFence();
+                    } else |err| {
+                        rig.quarantined = true;
+                        std.debug.print("Mistral5Agx: ANE W1 fallback at layer {d} ({s}); quarantining ANE\n", .{ li, @errorName(err) });
+                        dispatches += try self.runAneFbGraph(&plan.fb_w1_g[mi].?);
+                    }
+                } else {
+                    _ = try w1g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+                    dispatches += @intCast(w1g.ops.items.len);
+                    dispatches += try self.runAneFbGraph(&plan.fb_w1_g[mi].?);
+                }
+            }
+
+            // --- Mid: GPU Mixer body (without wo/ffn_norm!) || CPU pre-pack wo + sh_w1 ---
+            {
+                const mg = &plan.mid_g[mi][mid_sp].?;
+                const t0 = try mg.submitAsync(self.dev);
+                if (!rig.quarantined) {
+                    rig.prepackWindow2DuringMid(sh_w1_mat, wo_mat, is_mqa);
+                }
+                const wait_res = mg.wait(self.dev, t0, STEP_TIMEOUT_NS);
+                rig.finishPrepackSharedW1();
+                _ = try wait_res;
+                rig.prof_mid_ns += agx_dev.clockMonotonicNs() -| t0;
+                dispatches += @intCast(mg.ops.items.len);
+                capabilities.cpuLoadFence();
+            }
+
+            // --- Window 2 (G_wo): GPU routed MoE W2 + combine + up_proj || ANE wo -> NEON wide_write_read_norm -> ANE Shared Expert ---
+            {
+                const w2g = &plan.moe_w2_g[mi].?;
+                if (!rig.quarantined) {
+                    const t0 = try w2g.submitAsync(self.dev);
+                    const ta0 = agx_dev.clockMonotonicNs();
+                    const wo_res = if (self.ane_inject_fault_stage == .wo and self.ane_inject_fault_mi != null and self.ane_inject_fault_mi.? == mi and rig.chunks_executed == 0)
+                        @as(anyerror!m5_ane.WindowStats, error.AneInjectedFault)
+                    else
+                        rig.runWo(attn_mid_ptr, wo_mat, is_mqa, attn_out_ptr);
+                    var sh_res: anyerror!m5_ane.WindowStats = error.AneQuarantined;
+                    if (wo_res) |_| {
+                        rig.runWideWriteReadNorm(
+                            streams_ptr,
+                            attn_out_ptr,
+                            lw.ffn_norm_host.?,
+                            x_norm_ptr,
+                            lw.attn_write.w,
+                            lw.attn_write.ret,
+                            lw.ffn_read.r,
+                            NORM_EPS,
+                        );
+                        sh_res = if (self.ane_inject_fault_stage == .sh and self.ane_inject_fault_mi != null and self.ane_inject_fault_mi.? == mi and rig.chunks_executed == 0)
+                            @as(anyerror!m5_ane.WindowStats, error.AneInjectedFault)
+                        else
+                            rig.runSharedExpert(x_norm_ptr, sh_w1_mat, sh_w2_mat, sh_out_ptr);
+                    } else |_| {}
+                    rig.prof_w2_ane_ns += agx_dev.clockMonotonicNs() -| ta0;
+
+                    // ALWAYS wait in-flight GPU submit before handling ANE result or fallback!
+                    _ = try w2g.wait(self.dev, t0, STEP_TIMEOUT_NS);
+                    rig.prof_w2_total_ns += agx_dev.clockMonotonicNs() -| t0;
+                    dispatches += @intCast(w2g.ops.items.len);
+
+                    if (wo_res) |_| {
+                        if (sh_res) |_| {
+                            capabilities.cpuStoreFence();
+                        } else |err| {
+                            // streams & x_norm were already updated ONCE by NEON; flush and replay ONLY sh_w1+sh_w2!
+                            rig.quarantined = true;
+                            capabilities.cpuStoreFence();
+                            std.debug.print("Mistral5Agx: ANE W2 shared-expert fallback at layer {d} ({s}); quarantining ANE\n", .{ li, @errorName(err) });
+                            dispatches += try self.runAneFbGraph(&plan.fb_w2_g[mi].?);
+                        }
+                    } else |err| {
+                        // runWo never touched streams; replay BOTH wo+wide_write_read_norm and sh_w1+sh_w2!
+                        rig.quarantined = true;
+                        capabilities.cpuStoreFence();
+                        std.debug.print("Mistral5Agx: ANE W2 wo fallback at layer {d} ({s}); quarantining ANE\n", .{ li, @errorName(err) });
+                        dispatches += try self.runAneFbGraph(&plan.fb_wo_g[mi].?);
+                        dispatches += try self.runAneFbGraph(&plan.fb_w2_g[mi].?);
+                    }
+                } else {
+                    _ = try w2g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+                    dispatches += @intCast(w2g.ops.items.len);
+                    dispatches += try self.runAneFbGraph(&plan.fb_wo_g[mi].?);
+                    dispatches += try self.runAneFbGraph(&plan.fb_w2_g[mi].?);
+                }
+            }
+
+            // --- Join: GPU wide_write_read_norm(sh_out + routed_out -> streams + next_layer_norm) ---
+            {
+                const tp0 = agx_dev.clockMonotonicNs();
+                const jg = &plan.join_g[mi].?;
+                _ = try jg.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+                dispatches += @intCast(jg.ops.items.len);
+                capabilities.cpuLoadFence();
+                rig.prof_post_ns += agx_dev.clockMonotonicNs() -| tp0;
+            }
+        }
+
+        rig.chunks_executed += 1;
+        return dispatches;
+    }
+
     /// Execute one batch (`S in {1,2,4}` or exact `S in [8..1024]`) in ONE single AGX submit!
     fn forwardSingle(
         self: *Mistral5Agx,
@@ -3635,8 +4660,12 @@ pub const Mistral5Agx = struct {
 
         errdefer self.poisoned = true;
 
-        const g = try self.getOrCompileGraphExact(S, self.gdp_bank_idx, need_sparse, compute_logits, force_full);
-        _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+        if (S == MAX_BATCH and !compute_logits and self.isAnePrefillActive()) {
+            _ = try self.executeAneS1024Chunk(need_sparse);
+        } else {
+            const g = try self.getOrCompileGraphExact(S, self.gdp_bank_idx, need_sparse, compute_logits, force_full);
+            _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+        }
         capabilities.cpuLoadFence();
 
         self.pos += S;
@@ -3885,9 +4914,13 @@ pub const Mistral5Agx = struct {
                 self.ioPtr(f32, self.io_layout.cand_delta).* = 0.0;
                 capabilities.cpuStoreFence();
 
-                const g = try self.getOrCompileGraphExact(@intCast(take), self.gdp_bank_idx, need_sparse, false, false);
-                _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
-                total_dispatches += @intCast(g.ops.items.len);
+                if (take == MAX_BATCH and self.isAnePrefillActive()) {
+                    total_dispatches += try self.executeAneS1024Chunk(need_sparse);
+                } else {
+                    const g = try self.getOrCompileGraphExact(@intCast(take), self.gdp_bank_idx, need_sparse, false, false);
+                    _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+                    total_dispatches += @intCast(g.ops.items.len);
+                }
                 self.pos += @intCast(take);
                 self.total_tokens += take;
 
@@ -3934,9 +4967,13 @@ pub const Mistral5Agx = struct {
                 self.ioPtr(f32, self.io_layout.cand_delta).* = 0.0;
                 capabilities.cpuStoreFence();
 
-                const g = try self.getOrCompileGraphExact(take, self.gdp_bank_idx, need_sparse, false, false);
-                _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
-                total_dispatches += @intCast(g.ops.items.len);
+                if (take == MAX_BATCH and self.isAnePrefillActive()) {
+                    total_dispatches += try self.executeAneS1024Chunk(need_sparse);
+                } else {
+                    const g = try self.getOrCompileGraphExact(take, self.gdp_bank_idx, need_sparse, false, false);
+                    _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+                    total_dispatches += @intCast(g.ops.items.len);
+                }
                 self.pos += take;
                 self.total_tokens += take;
 
@@ -3979,9 +5016,13 @@ pub const Mistral5Agx = struct {
             self.ioPtr(f32, self.io_layout.cand_delta).* = 0.0;
             capabilities.cpuStoreFence();
 
-            const g = try self.getOrCompileGraphExact(@intCast(take), self.gdp_bank_idx, need_sparse, false, false);
-            _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
-            total_dispatches += @intCast(g.ops.items.len);
+            if (take == MAX_BATCH and self.isAnePrefillActive()) {
+                total_dispatches += try self.executeAneS1024Chunk(need_sparse);
+            } else {
+                const g = try self.getOrCompileGraphExact(@intCast(take), self.gdp_bank_idx, need_sparse, false, false);
+                _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+                total_dispatches += @intCast(g.ops.items.len);
+            }
             self.pos += @intCast(take);
             self.total_tokens += take;
 
@@ -4501,7 +5542,7 @@ pub fn computeLmErrCoeffs(
 }
 
 test "Mistral5Agx ScratchLayout and IoLayout alignment invariants" {
-    const sl = ScratchLayout.compute(65536);
+    const sl = ScratchLayout.compute(65536, false);
     const io = IoLayout.compute();
     try std.testing.expect(sl.total_bytes > 0 and (sl.total_bytes & 255) == 0);
     // B=1024 + max_ctx=65536 with DSA_STRIPE=48, SDPA_SPLITS=32 & Phase A/B aliasing must stay < 220 MiB!
@@ -4526,4 +5567,12 @@ test "Mistral5Agx ScratchLayout and IoLayout alignment invariants" {
     try std.testing.expect(sl.dsa_q_norm >= common_a_end);
     try std.testing.expect(sl.sh_out >= sl.ffn_mid + @as(u64, MAX_BATCH) * DENSE_FFN_INTER * 2);
     try std.testing.expect((io.cur_pos & 255) == 0);
+
+    // Disjoint-MoE scratch mode (used by opt-in Dual-ANE Hybrid A+): Phase B MUST NOT alias Phase A!
+    const sl_disj = ScratchLayout.compute(65536, true);
+    const a1_end = sl_disj.gdp_yg + @as(u64, MAX_BATCH) * GDP_O_DIM * 4;
+    const a2_end = sl_disj.sdpa_split + 4 * @as(u64, MQA_NQ) * SDPA_SPLITS * 258 * 4;
+    try std.testing.expect(sl_disj.ffn_mid >= @max(a1_end, a2_end));
+    try std.testing.expect(sl_disj.sh_out >= sl_disj.ffn_mid + @as(u64, MAX_BATCH) * DENSE_FFN_INTER * 2);
+    try std.testing.expect(sl_disj.total_bytes < 360 * 1024 * 1024);
 }

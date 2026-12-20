@@ -1,0 +1,130 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Dedicated S=2 8-bit Affine Quantized MatMul (128-bit Uvec4BufRO + 4-at-a-time low-reg unpack!)
+// Bit-for-bit identical 8+8 FMA reduction order to qmm_affine8.comp and qmm_affine8_s8.comp!
+// Dispatch: (ceil(M / 4), 1, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;
+    uint64_t w_addr;
+    uint64_t s_addr;
+    uint64_t b_addr;
+    uint64_t y_addr;
+    uint64_t extra_addr;
+    uint M;
+    uint K;
+    uint group_size;
+    uint S;
+    uint out_mode;        // 0=bf16, 1=f32, 2=bf16(silu(v*0.25)), 3=f32(2*sig(v*0.25)), 4=fuse hc_inject
+} p;
+
+void store_s2(uint s_idx, uint row, float acc) {
+    float rs = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) {
+        uint out_idx = s_idx * p.M + row;
+        if (p.out_mode == 0u) {
+            U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(rs);
+        } else if (p.out_mode == 1u) {
+            F32BufWO(p.y_addr).v[out_idx] = rs;
+        } else if (p.out_mode == 2u) {
+            float v = bf16_to_f32(f32_to_bf16(rs)) * 0.25;
+            U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(v / (1.0 + exp(-v)));
+        } else if (p.out_mode == 3u) {
+            float v = bf16_to_f32(f32_to_bf16(rs)) * 0.25;
+            F32BufWO(p.y_addr).v[out_idx] = 2.0 / (1.0 + exp(-v));
+        } else {
+            float xv = bf16_to_f32(f32_to_bf16(rs));
+            F32BufRO inj = F32BufRO(p.extra_addr);
+            U16BufRW hyp = U16BufRW(p.y_addr);
+            uint hb = s_idx * (4u * p.M) + row;
+            for (uint c = 0u; c < 4u; ++c) {
+                float hv = bf16_to_f32(hyp.v[hb + c * p.M]);
+                hyp.v[hb + c * p.M] = f32_to_bf16(fma(xv, inj.v[s_idx * 4u + c], hv));
+            }
+        }
+    }
+}
+
+#define HALF8_S2(WLO, WHI, XOFF) { \
+    uvec4 xv0 = x_v4.v[(XOFF)]; \
+    uvec4 xv1 = x_v4.v[v4x_per_row + (XOFF)]; \
+    float d0_a, s0_a, d1_a, s1_a; \
+    { \
+        float q0 = float(((WLO) >>  0u) & 0xFFu); \
+        float q1 = float(((WLO) >>  8u) & 0xFFu); \
+        float q2 = float(((WLO) >> 16u) & 0xFFu); \
+        float q3 = float(((WLO) >> 24u) & 0xFFu); \
+        float x0 = uintBitsToFloat((xv0.x & 0xFFFFu) << 16u); \
+        float x1 = uintBitsToFloat(xv0.x & 0xFFFF0000u); \
+        float x2 = uintBitsToFloat((xv0.y & 0xFFFFu) << 16u); \
+        float x3 = uintBitsToFloat(xv0.y & 0xFFFF0000u); \
+        d0_a = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s0_a = x0 + x1 + x2 + x3; \
+        x0 = uintBitsToFloat((xv1.x & 0xFFFFu) << 16u); \
+        x1 = uintBitsToFloat(xv1.x & 0xFFFF0000u); \
+        x2 = uintBitsToFloat((xv1.y & 0xFFFFu) << 16u); \
+        x3 = uintBitsToFloat(xv1.y & 0xFFFF0000u); \
+        d1_a = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s1_a = x0 + x1 + x2 + x3; \
+    } \
+    float d0_b, s0_b, d1_b, s1_b; \
+    { \
+        float q0 = float(((WHI) >>  0u) & 0xFFu); \
+        float q1 = float(((WHI) >>  8u) & 0xFFu); \
+        float q2 = float(((WHI) >> 16u) & 0xFFu); \
+        float q3 = float(((WHI) >> 24u) & 0xFFu); \
+        float x0 = uintBitsToFloat((xv0.z & 0xFFFFu) << 16u); \
+        float x1 = uintBitsToFloat(xv0.z & 0xFFFF0000u); \
+        float x2 = uintBitsToFloat((xv0.w & 0xFFFFu) << 16u); \
+        float x3 = uintBitsToFloat(xv0.w & 0xFFFF0000u); \
+        d0_b = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s0_b = x0 + x1 + x2 + x3; \
+        x0 = uintBitsToFloat((xv1.z & 0xFFFFu) << 16u); \
+        x1 = uintBitsToFloat(xv1.z & 0xFFFF0000u); \
+        x2 = uintBitsToFloat((xv1.w & 0xFFFFu) << 16u); \
+        x3 = uintBitsToFloat(xv1.w & 0xFFFF0000u); \
+        d1_b = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s1_b = x0 + x1 + x2 + x3; \
+    } \
+    a0 = fma(d0_a + d0_b, sc, fma(s0_a + s0_b, bi, a0)); \
+    a1 = fma(d1_a + d1_b, sc, fma(s1_a + s1_b, bi, a1)); \
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= p.M) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint v4w_per_row = p.K >> 4u;
+    uint v4x_per_row = p.K >> 3u;
+    uint g_shift = (p.group_size == 128u) ? 3u : 2u;
+    uint groups_per_row = v4w_per_row >> g_shift;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
+    U16BufRO s_buf = U16BufRO(p.s_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+
+    uint w_base = row * v4w_per_row;
+    uint g_base = row * groups_per_row;
+
+    float a0 = 0.0;
+    float a1 = 0.0;
+
+    for (uint vi = lane; vi < v4w_per_row; vi += gl_SubgroupSize) {
+        uvec4 ww = w_v4.v[w_base + vi];
+        uint g = vi >> g_shift;
+        float sc = bf16_to_f32(s_buf.v[g_base + g]);
+        float bi = bf16_to_f32(b_buf.v[g_base + g]);
+        uint xi = vi << 1u;
+
+        HALF8_S2(ww.x, ww.y, xi)
+        HALF8_S2(ww.z, ww.w, xi + 1u)
+    }
+
+    store_s2(0u, row, a0);
+    store_s2(1u, row, a1);
+}

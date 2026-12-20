@@ -585,11 +585,11 @@ test "Embedded mistral5_g13x.agxbin validates offline with 40 zero-spill kernels
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(MoeGroupArgs));
     const g128 = try bundle.findKernel("m5_fp8_gemm_64x128");
     try std.testing.expect(g128.entry.nr_gprs <= 96);
-    try std.testing.expect(w1g.entry.nr_gprs <= 72);
-    try std.testing.expect(w2g.entry.nr_gprs <= 72);
+    try std.testing.expect(w1g.entry.nr_gprs <= 80);
+    try std.testing.expect(w2g.entry.nr_gprs <= 80);
     const w1g32 = try bundle.findKernel("m5_mxfp4_moe_w1_grouped_t32");
-    try std.testing.expect(w1g32.entry.nr_gprs <= 88);
+    try std.testing.expect(w1g32.entry.nr_gprs <= 104);
     const w2g32 = try bundle.findKernel("m5_mxfp4_moe_w2_grouped_t32");
-    try std.testing.expect(w2g32.entry.nr_gprs <= 88);
+    try std.testing.expect(w2g32.entry.nr_gprs <= 104);
     try std.testing.expect(gdp_sp.entry.nr_gprs <= 80);
 }

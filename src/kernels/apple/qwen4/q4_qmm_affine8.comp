@@ -1,0 +1,112 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA 8-bit Affine Quantized MatVec (lean S=1 path, 128-bit Uvec4BufRO weight loads!)
+// Uses exact 8+8 FMA reduction order matching qmm_affine8_s2 and qmm_affine8_s8 bit-for-bit!
+// Dispatch: (ceil(M / 4), S, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;      // bf16 [S, K]
+    uint64_t w_addr;      // uint32 [M, K/4] (16 x uint8 per uvec4)
+    uint64_t s_addr;      // bf16 [M, K/group_size]
+    uint64_t b_addr;      // bf16 [M, K/group_size]
+    uint64_t y_addr;      // bf16 or f32 [S, M] (or hyper [S, 4, M] when out_mode==4)
+    uint64_t extra_addr;  // f32 [S, 4] hc_inject when out_mode==4, else 0
+    uint M;
+    uint K;               // multiple of 64
+    uint group_size;      // 64 or 128
+    uint S;
+    uint out_mode;        // 0..4
+} p;
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint batch = gl_WorkGroupID.y;
+    if (row >= p.M) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint v4w_per_row = p.K >> 4u;
+    uint v4x_per_row = p.K >> 3u;
+    uint g_shift = (p.group_size == 128u) ? 3u : 2u;
+    uint groups_per_row = v4w_per_row >> g_shift;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
+    U16BufRO s_buf = U16BufRO(p.s_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+
+    uint x_base = batch * v4x_per_row;
+    uint w_base = row * v4w_per_row;
+    uint g_base = row * groups_per_row;
+
+    float acc = 0.0;
+    for (uint vi = lane; vi < v4w_per_row; vi += gl_SubgroupSize) {
+        uvec4 ww = w_v4.v[w_base + vi];
+        uint g = vi >> g_shift;
+        float sc = bf16_to_f32(s_buf.v[g_base + g]);
+        float bi = bf16_to_f32(b_buf.v[g_base + g]);
+        uint xi = x_base + (vi << 1u);
+
+        {
+            uvec4 xv = x_v4.v[xi];
+            float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+            float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+            float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+            float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+            float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u);
+            float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+            float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u);
+            float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+            float dot = (x0 * float((ww.x >>  0u) & 0xFFu) + x1 * float((ww.x >>  8u) & 0xFFu)
+                       + x2 * float((ww.x >> 16u) & 0xFFu) + x3 * float((ww.x >> 24u) & 0xFFu))
+                      + (x4 * float((ww.y >>  0u) & 0xFFu) + x5 * float((ww.y >>  8u) & 0xFFu)
+                       + x6 * float((ww.y >> 16u) & 0xFFu) + x7 * float((ww.y >> 24u) & 0xFFu));
+            float xsum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+            acc = fma(dot, sc, fma(xsum, bi, acc));
+        }
+        {
+            uvec4 xv = x_v4.v[xi + 1u];
+            float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+            float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+            float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+            float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+            float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u);
+            float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+            float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u);
+            float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+            float dot = (x0 * float((ww.z >>  0u) & 0xFFu) + x1 * float((ww.z >>  8u) & 0xFFu)
+                       + x2 * float((ww.z >> 16u) & 0xFFu) + x3 * float((ww.z >> 24u) & 0xFFu))
+                      + (x4 * float((ww.w >>  0u) & 0xFFu) + x5 * float((ww.w >>  8u) & 0xFFu)
+                       + x6 * float((ww.w >> 16u) & 0xFFu) + x7 * float((ww.w >> 24u) & 0xFFu));
+            float xsum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+            acc = fma(dot, sc, fma(xsum, bi, acc));
+        }
+    }
+
+    float row_sum = subgroupAdd(acc);
+    if (lane == 0u) {
+        uint out_idx = batch * p.M + row;
+        if (p.out_mode == 0u) {
+            U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(row_sum);
+        } else if (p.out_mode == 1u) {
+            F32BufWO(p.y_addr).v[out_idx] = row_sum;
+        } else if (p.out_mode == 2u) {
+            float v = bf16_to_f32(f32_to_bf16(row_sum)) * 0.25;
+            U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(v / (1.0 + exp(-v)));
+        } else if (p.out_mode == 3u) {
+            float v = bf16_to_f32(f32_to_bf16(row_sum)) * 0.25;
+            F32BufWO(p.y_addr).v[out_idx] = 2.0 / (1.0 + exp(-v));
+        } else {
+            float xv = bf16_to_f32(f32_to_bf16(row_sum));
+            F32BufRO inj = F32BufRO(p.extra_addr);
+            U16BufRW hyp = U16BufRW(p.y_addr);
+            uint hb = batch * (4u * p.M) + row;
+            for (uint c = 0u; c < 4u; ++c) {
+                float hv = bf16_to_f32(hyp.v[hb + c * p.M]);
+                hyp.v[hb + c * p.M] = f32_to_bf16(fma(xv, inj.v[batch * 4u + c], hv));
+            }
+        }
+    }
+}

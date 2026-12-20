@@ -1,0 +1,106 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Qwen4 Fused Shared Expert Affine8 (g=128) Gate + Up + SiLU*Up!
+// 128-bit Uvec4BufRO weight loads (4 iters/lane vs 8, halves gw/uw/gs/gb/us/ub loads!).
+// Dispatch: (ceil(H / 4), S, 1) = (128, S, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;   // bf16 [S, K] (K=2048)
+    uint64_t gw_addr;  // u32  [H, K/4] (affine8 g=128)
+    uint64_t gs_addr;  // bf16 [H, K/128]
+    uint64_t gb_addr;  // bf16 [H, K/128]
+    uint64_t uw_addr;  // u32  [H, K/4]
+    uint64_t us_addr;  // bf16 [H, K/128]
+    uint64_t ub_addr;  // bf16 [H, K/128]
+    uint64_t out_addr; // bf16 [S, H] (H=512)
+    uint H;
+    uint K;
+} p;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint s = gl_WorkGroupID.y;
+    if (row >= p.H) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint v4w_per_row = p.K >> 4u;          // 128
+    uint v4x_per_row = p.K >> 3u;          // 256
+    uint groups_per_row = v4w_per_row >> 3u; // 16 (g=128)
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO gw_v4 = Uvec4BufRO(p.gw_addr);
+    U16BufRO gs_b = U16BufRO(p.gs_addr);
+    U16BufRO gb_b = U16BufRO(p.gb_addr);
+    Uvec4BufRO uw_v4 = Uvec4BufRO(p.uw_addr);
+    U16BufRO us_b = U16BufRO(p.us_addr);
+    U16BufRO ub_b = U16BufRO(p.ub_addr);
+
+    uint x_base = s * v4x_per_row;
+    uint w_base = row * v4w_per_row;
+    uint g_base = row * groups_per_row;
+
+    float acc_g = 0.0;
+    float acc_u = 0.0;
+    for (uint vi = lane; vi < v4w_per_row; vi += 32u) {
+        uint g = vi >> 3u;
+        uvec4 gw = gw_v4.v[w_base + vi];
+        uvec4 uw = uw_v4.v[w_base + vi];
+        float sc_g = bf16_to_f32(gs_b.v[g_base + g]);
+        float bi_g = bf16_to_f32(gb_b.v[g_base + g]);
+        float sc_u = bf16_to_f32(us_b.v[g_base + g]);
+        float bi_u = bf16_to_f32(ub_b.v[g_base + g]);
+
+        uint xi = x_base + (vi << 1u);
+        uvec4 xv = x_v4.v[xi];
+        float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+        float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+        float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+        float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+        float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u);
+        float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+        float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u);
+        float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+        float xsum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+        float dg = x0 * float((gw.x >>  0u) & 0xFFu) + x1 * float((gw.x >>  8u) & 0xFFu)
+                 + x2 * float((gw.x >> 16u) & 0xFFu) + x3 * float((gw.x >> 24u) & 0xFFu)
+                 + x4 * float((gw.y >>  0u) & 0xFFu) + x5 * float((gw.y >>  8u) & 0xFFu)
+                 + x6 * float((gw.y >> 16u) & 0xFFu) + x7 * float((gw.y >> 24u) & 0xFFu);
+        float du = x0 * float((uw.x >>  0u) & 0xFFu) + x1 * float((uw.x >>  8u) & 0xFFu)
+                 + x2 * float((uw.x >> 16u) & 0xFFu) + x3 * float((uw.x >> 24u) & 0xFFu)
+                 + x4 * float((uw.y >>  0u) & 0xFFu) + x5 * float((uw.y >>  8u) & 0xFFu)
+                 + x6 * float((uw.y >> 16u) & 0xFFu) + x7 * float((uw.y >> 24u) & 0xFFu);
+
+        xv = x_v4.v[xi + 1u];
+        x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+        x1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+        x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+        x3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+        x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u);
+        x5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+        x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u);
+        x7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+        xsum += (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+        dg += x0 * float((gw.z >>  0u) & 0xFFu) + x1 * float((gw.z >>  8u) & 0xFFu)
+            + x2 * float((gw.z >> 16u) & 0xFFu) + x3 * float((gw.z >> 24u) & 0xFFu)
+            + x4 * float((gw.w >>  0u) & 0xFFu) + x5 * float((gw.w >>  8u) & 0xFFu)
+            + x6 * float((gw.w >> 16u) & 0xFFu) + x7 * float((gw.w >> 24u) & 0xFFu);
+        du += x0 * float((uw.z >>  0u) & 0xFFu) + x1 * float((uw.z >>  8u) & 0xFFu)
+            + x2 * float((uw.z >> 16u) & 0xFFu) + x3 * float((uw.z >> 24u) & 0xFFu)
+            + x4 * float((uw.w >>  0u) & 0xFFu) + x5 * float((uw.w >>  8u) & 0xFFu)
+            + x6 * float((uw.w >> 16u) & 0xFFu) + x7 * float((uw.w >> 24u) & 0xFFu);
+
+        acc_g = fma(dg, sc_g, fma(xsum, bi_g, acc_g));
+        acc_u = fma(du, sc_u, fma(xsum, bi_u, acc_u));
+    }
+
+    float gv = subgroupAdd(acc_g);
+    float uv = subgroupAdd(acc_u);
+    if (lane == 0u) {
+        float gf = bf16_to_f32(f32_to_bf16(gv));
+        float uf = bf16_to_f32(f32_to_bf16(uv));
+        U16BufWO(p.out_addr).v[s * p.H + row] = f32_to_bf16((gf / (1.0 + exp(-gf))) * uf);
+    }
+}

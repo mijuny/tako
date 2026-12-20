@@ -20,8 +20,10 @@
  *        }
  *
  * Features:
- *   - Auto-discovers real `max_ctx`, device, backend, MTP, and hybrid_moe mode from `/health`
+ *   - Auto-discovers real `max_ctx`, model family (qwen4 | mistral5), device, backend, MTP, and hybrid_moe mode from `/health`
  *   - Injects `X-Tako-Session` on every request so `tako serve` pins the active session's KV+GDN prefix slot
+ *   - Moves Pi's trailing `<cwd>` system-prompt block into the first user message so system + tools
+ *     stay byte-identical across directories and share one cached prefix (opt out: TAKO_KEEP_CWD_IN_SYSTEM=1)
  *   - Displays live decode tok/s and prompt cache hit % in Pi's footer status bar
  *   - Adds `/tako` command to inspect live server status and refresh discovered models
  */
@@ -37,6 +39,7 @@ interface TakoHealth {
   device?: string;
   isa?: string;
   model?: string;
+  family?: string;
   kv_cache?: string;
   mtp?: boolean;
   hybrid_moe?: boolean;
@@ -80,11 +83,13 @@ const QWEN4_COMPAT = {
   thinkingFormat: "openai" as const,
 };
 
+// Qwen4 template effort levels: none/off, low (minimal = low + 1024-token soft cap), high
+// (medium = high effort + 2048-token soft cap via tako's ThinkingBudget), xhigh.
 const QWEN4_THINKING_MAP = {
   off: "none",
-  minimal: null,
+  minimal: "minimal",
   low: "low",
-  medium: null,
+  medium: "medium",
   high: "high",
   xhigh: "xhigh",
 } as const;
@@ -98,6 +103,15 @@ const MISTRAL5_THINKING_MAP = {
   xhigh: "max",
 } as const;
 
+type TakoFamily = "qwen4" | "mistral5";
+
+/** Prefer the server-reported `family` (tako >= Qwen4 AGX refactor); fall back to the model id for older servers. */
+function resolveFamily(h: TakoHealth | null, modelId: string): TakoFamily {
+  const f = h?.family?.trim().toLowerCase();
+  if (f === "qwen4" || f === "mistral5") return f;
+  return isMistral5Model(modelId) ? "mistral5" : "qwen4";
+}
+
 function isMistral5Model(modelId: string): boolean {
   const s = modelId.toLowerCase();
   return s.includes("mistral5") || s.includes("nemochonk") || s.includes("95b");
@@ -105,6 +119,39 @@ function isMistral5Model(modelId: string): boolean {
 
 function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "").replace(/\/v1$/, "");
+}
+
+const TRAILING_CWD_RE = /\s*(<cwd>\n[^\n]*\n<\/cwd>)\s*$/;
+
+/**
+ * Move a trailing `<cwd>...</cwd>` block from the system message to the start of the first
+ * user message. Returns a new payload, or undefined (leave unchanged) when the shape is not
+ * the expected one. `tako serve` joins text parts with "\n\n", the same as the string form below.
+ */
+function moveCwdToFirstUserMessage(payload: unknown): unknown {
+  const p = payload as { messages?: Array<{ role?: string; content?: unknown }> } | null;
+  const msgs = p?.messages;
+  if (!Array.isArray(msgs) || msgs.length < 2) return undefined;
+  const sys = msgs[0];
+  if (!sys || (sys.role !== "system" && sys.role !== "developer") || typeof sys.content !== "string") return undefined;
+  const m = TRAILING_CWD_RE.exec(sys.content);
+  if (!m) return undefined;
+  const userIdx = msgs.findIndex((msg, i) => i > 0 && msg?.role === "user");
+  if (userIdx < 0) return undefined;
+  const cwdBlock = m[1];
+  const user = msgs[userIdx];
+  let newUserContent: unknown;
+  if (typeof user.content === "string") {
+    newUserContent = user.content.length > 0 ? `${cwdBlock}\n\n${user.content}` : cwdBlock;
+  } else if (Array.isArray(user.content)) {
+    newUserContent = [{ type: "text", text: cwdBlock }, ...user.content];
+  } else {
+    return undefined;
+  }
+  const out = msgs.slice();
+  out[0] = { ...sys, content: sys.content.slice(0, m.index) };
+  out[userIdx] = { ...user, content: newUserContent };
+  return { ...p, messages: out };
 }
 
 function resolveKeyRef(raw: string | undefined, fallback: string): string {
@@ -213,7 +260,7 @@ function buildModeLabel(h: TakoHealth | null, tag: string, multi: boolean): stri
 
 function buildModelEntry(ep: EndpointSpec, h: TakoHealth | null, multi: boolean) {
   const baseId = h?.model?.trim() || "qwen4-35b-a3b";
-  const isM5 = isMistral5Model(baseId);
+  const isM5 = resolveFamily(h, baseId) === "mistral5";
   const id = multi ? `${ep.tag}/${baseId}` : baseId;
   const ctxWin =
     typeof h?.max_ctx === "number" && h.max_ctx >= 1024
@@ -297,6 +344,20 @@ export default async function (pi: ExtensionAPI) {
   }
 
   registerTakoProvider(initial.models);
+
+  // Pi appends `<cwd>...</cwd>` as the LAST block of its system prompt, and the Mistral
+  // template renders [AVAILABLE_TOOLS] after [/SYSTEM_PROMPT]. A fresh session in another
+  // directory therefore diverges just before the tools block and re-prefills ~780 tokens.
+  // Moving the cwd block to the head of the first user message keeps system + tools
+  // byte-identical across directories, so every fresh session hits the shared prefix.
+  // The rewrite is deterministic on every request, so in-session prefixes stay stable.
+  // Opt out with TAKO_KEEP_CWD_IN_SYSTEM=1.
+  pi.on("before_provider_request", (event, ctx) => {
+    const model = ctx?.model;
+    if (!model || model.provider !== "tako") return;
+    if (process.env.TAKO_KEEP_CWD_IN_SYSTEM === "1") return;
+    return moveCwdToFirstUserMessage(event.payload);
+  });
 
   // Pin active Pi session ID to tako's prefix cache slot on every request
   pi.on("before_provider_headers", (event, ctx) => {

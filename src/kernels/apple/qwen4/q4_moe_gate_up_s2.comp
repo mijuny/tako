@@ -1,0 +1,142 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Qwen4 S=2..8 Expert-Deduplicated MoE Fused Affine4 (g=64) Gate + Up + SiLU*Up!
+// Single unified token loop -> zero register spills on Apple G13X while loading weights ONCE per expert.
+// Dispatch: (ceil(H / 4), S * 8, 1) = (128, S * 8, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;       // bf16 [S, K] (K = 2048)
+    uint64_t gw_addr;      // u32 [256, H, K/8]
+    uint64_t gs_addr;      // bf16 [256, H, K/64]
+    uint64_t gb_addr;      // bf16 [256, H, K/64]
+    uint64_t uw_addr;      // u32 [256, H, K/8]
+    uint64_t us_addr;      // bf16 [256, H, K/64]
+    uint64_t ub_addr;      // bf16 [256, H, K/64]
+    uint64_t idx_addr;     // u32 [S, 8]
+    uint64_t out_addr;     // bf16 [S, 8, H] (H = 512)
+    uint H;                // 512
+    uint K;                // 2048
+    uint top_k;            // 8
+    uint group_size;       // 64
+    uint64_t cache_slot_addr; // optional u64[256] hot-expert pool ptr (0 on UMA)
+    uint64_t cache_pool_addr; // unused on UMA
+    uint S;                // batch size (2..8)
+    uint _pad0;
+} p;
+
+void main() {
+    uint j = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (j >= p.H) return;
+
+    uint slot = gl_WorkGroupID.y; // 0 .. S*8 - 1
+    uint S = p.S;
+    uint s_primary = slot >> 3u;
+    UintBufRO idx_b = UintBufRO(p.idx_addr);
+    uint expert = idx_b.v[slot];
+
+    // If any earlier token already selected this expert, exit immediately (zero weight reads!)
+    uint prior_end = s_primary << 3u;
+    for (uint k0 = 0u; k0 < prior_end; ++k0) {
+        if (idx_b.v[k0] == expert) return;
+    }
+
+    uint lane = gl_SubgroupInvocationID;
+    uint wpr = p.K >> 3u;               // 256 uvec4/row
+    uint gpr = p.K >> 6u;               // 32 groups/row
+
+    uint row = expert * p.H + j;
+    uint w_v4_base = row * (wpr >> 2u); // 64 uvec4/row
+    uint g_base = row * gpr;
+
+    // 1 group (64 elements = 8 u32 = 2 uvec4) per lane — bit-for-bit identical FP32 reduction order to q4_moe_gate_up.comp!
+    float sc_g = bf16_to_f32(U16BufRO(p.gs_addr).v[g_base + lane]);
+    float bi_g = bf16_to_f32(U16BufRO(p.gb_addr).v[g_base + lane]);
+    float sc_u = bf16_to_f32(U16BufRO(p.us_addr).v[g_base + lane]);
+    float bi_u = bf16_to_f32(U16BufRO(p.ub_addr).v[g_base + lane]);
+
+    // Loaded ONCE, reused across all matching tokens in S!
+    uvec4 gwa = Uvec4BufRO(p.gw_addr).v[w_v4_base + lane * 2u + 0u];
+    uvec4 gwb = Uvec4BufRO(p.gw_addr).v[w_v4_base + lane * 2u + 1u];
+    uvec4 uwa = Uvec4BufRO(p.uw_addr).v[w_v4_base + lane * 2u + 0u];
+    uvec4 uwb = Uvec4BufRO(p.uw_addr).v[w_v4_base + lane * 2u + 1u];
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    U16BufWO out_b = U16BufWO(p.out_addr);
+
+    uint cur_s = s_primary;
+    uint cur_slot = slot;
+    for (;;) {
+        uint x_grp = cur_s * wpr + lane * 8u;
+        float dg = 0.0, du = 0.0, xsum = 0.0;
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            uint pg = gwa[wi];
+            uint pu = uwa[wi];
+            uvec4 xv = x_v4.v[x_grp + wi];
+            float x0 = uintBitsToFloat(xv.x << 16u);
+            float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+            float x2 = uintBitsToFloat(xv.y << 16u);
+            float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+            float x4 = uintBitsToFloat(xv.z << 16u);
+            float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+            float x6 = uintBitsToFloat(xv.w << 16u);
+            float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+            xsum += (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+            dg += x0 * float((pg >>  0u) & 0xFu) + x1 * float((pg >>  4u) & 0xFu)
+                + x2 * float((pg >>  8u) & 0xFu) + x3 * float((pg >> 12u) & 0xFu)
+                + x4 * float((pg >> 16u) & 0xFu) + x5 * float((pg >> 20u) & 0xFu)
+                + x6 * float((pg >> 24u) & 0xFu) + x7 * float((pg >> 28u) & 0xFu);
+            du += x0 * float((pu >>  0u) & 0xFu) + x1 * float((pu >>  4u) & 0xFu)
+                + x2 * float((pu >>  8u) & 0xFu) + x3 * float((pu >> 12u) & 0xFu)
+                + x4 * float((pu >> 16u) & 0xFu) + x5 * float((pu >> 20u) & 0xFu)
+                + x6 * float((pu >> 24u) & 0xFu) + x7 * float((pu >> 28u) & 0xFu);
+        }
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            uint pg = gwb[wi];
+            uint pu = uwb[wi];
+            uvec4 xv = x_v4.v[x_grp + 4u + wi];
+            float x0 = uintBitsToFloat(xv.x << 16u);
+            float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+            float x2 = uintBitsToFloat(xv.y << 16u);
+            float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+            float x4 = uintBitsToFloat(xv.z << 16u);
+            float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+            float x6 = uintBitsToFloat(xv.w << 16u);
+            float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+            xsum += (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+            dg += x0 * float((pg >>  0u) & 0xFu) + x1 * float((pg >>  4u) & 0xFu)
+                + x2 * float((pg >>  8u) & 0xFu) + x3 * float((pg >> 12u) & 0xFu)
+                + x4 * float((pg >> 16u) & 0xFu) + x5 * float((pg >> 20u) & 0xFu)
+                + x6 * float((pg >> 24u) & 0xFu) + x7 * float((pg >> 28u) & 0xFu);
+            du += x0 * float((pu >>  0u) & 0xFu) + x1 * float((pu >>  4u) & 0xFu)
+                + x2 * float((pu >>  8u) & 0xFu) + x3 * float((pu >> 12u) & 0xFu)
+                + x4 * float((pu >> 16u) & 0xFu) + x5 * float((pu >> 20u) & 0xFu)
+                + x6 * float((pu >> 24u) & 0xFu) + x7 * float((pu >> 28u) & 0xFu);
+        }
+        float gv = subgroupAdd(fma(dg, sc_g, xsum * bi_g));
+        float uv = subgroupAdd(fma(du, sc_u, xsum * bi_u));
+        if (lane == 0u) {
+            float gf = bf16_to_f32(f32_to_bf16(gv));
+            float uf = bf16_to_f32(f32_to_bf16(uv));
+            out_b.v[cur_slot * p.H + j] = f32_to_bf16((gf / (1.0 + exp(-gf))) * uf);
+        }
+
+        // Advance to next matching token in [cur_s+1 .. S-1]
+        bool found = false;
+        for (uint s2 = cur_s + 1u; s2 < S; ++s2) {
+            uint base2 = s2 << 3u;
+            for (uint k2 = 0u; k2 < 8u; ++k2) {
+                if (idx_b.v[base2 + k2] == expert) {
+                    cur_s = s2;
+                    cur_slot = base2 + k2;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+        if (!found) break;
+    }
+}

@@ -1,0 +1,128 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Apple G13D Super-Tile Online Softmax Pass (between QK_GEMM and pure PV_GEMM)!
+// 1 subgroup (32 lanes) per Q-row: computes exact FP32 row max, updates running (m, l),
+// stores alpha for PV online rescale, and writes pre-scaled FP16 P = exp2((s-m)*LOG2E)*(v_scale*64)
+// ONCE into a 16 MiB SLC-resident buffer [2, S*8, 1024]! Zero SMEM, ~32 GPRs, 0 spills!
+// Dispatch: (ceil(S * 8 / 8), 2, 1), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4BufRO {
+    vec4 v[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2BufWO {
+    uvec2 v[];
+};
+
+layout(push_constant) uniform Params {
+    uint64_t scores_addr;    // f32  [2, S*8, k_stride] (32 MiB SLC)
+    uint64_t v_scale_addr;   // f32  [2, max_ctx]
+    uint64_t p_addr;         // f16  [2, S*8, k_stride] (16 MiB SLC)
+    uint64_t ml_addr;        // f32  [2, S*8, 2] (m, l)
+    uint64_t alpha_addr;     // f32  [2, S*8]
+    uint pos0;
+    uint max_ctx;
+    uint S;
+    uint k_start;
+    uint k_len;              // <= 1024
+    uint k_stride;           // 1024 (multiple of 4)
+    uint _pad;
+} p;
+
+const float LOG2E = 1.4426950408889634;
+
+void main() {
+    uint q_rows_total = p.S * 8u;
+    uint q_row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    uint hkv = gl_WorkGroupID.y;
+    if (q_row >= q_rows_total) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint s_tok = q_row >> 3u;
+    uint row_vk = (p.pos0 + s_tok + 1u > p.k_start)
+        ? min(p.k_len, (p.pos0 + s_tok + 1u) - p.k_start)
+        : 0u;
+
+    uint hkv_row_base = hkv * q_rows_total + q_row;
+    uint score_row_base = hkv_row_base * p.k_stride;
+
+    F32BufRO sc_f32 = F32BufRO(p.scores_addr);
+    Vec4BufRO sc_v4 = Vec4BufRO(p.scores_addr);
+    F32BufRO v_sc = F32BufRO(p.v_scale_addr);
+    Uvec2BufWO p_u2 = Uvec2BufWO(p.p_addr);
+    F32BufRW ml_rw = F32BufRW(p.ml_addr);
+
+    // Pass 1: exact per-row max using vec4 loads!
+    float mx = -1e30;
+    uint full4 = row_vk & ~3u;
+    uint score_v4_base = score_row_base >> 2u;
+    for (uint kl = lane * 4u; kl < full4; kl += 128u) {
+        vec4 sv = sc_v4.v[score_v4_base + (kl >> 2u)];
+        mx = max(mx, max(max(sv.x, sv.y), max(sv.z, sv.w)));
+    }
+    if (lane < (row_vk - full4)) {
+        mx = max(mx, sc_f32.v[score_row_base + full4 + lane]);
+    }
+    mx = subgroupMax(mx);
+
+    uint ml_idx = hkv_row_base * 2u;
+    float m_prev = (p.k_start == 0u) ? -1e30 : ml_rw.v[ml_idx + 0u];
+    float l_prev = (p.k_start == 0u) ? 0.0   : ml_rw.v[ml_idx + 1u];
+    float m_n = max(m_prev, mx);
+    float alpha = (p.k_start == 0u || m_prev <= -1e20) ? 0.0 : exp2((m_prev - m_n) * LOG2E);
+    if (lane == 0u) {
+        F32BufWO(p.alpha_addr).v[hkv_row_base] = alpha;
+    }
+
+    // Pass 2: exp2 + v_scale*64 -> packed FP16 uvec2 (4 halfs/store) + row sum l!
+    // Zero-pads up to next multiple of 32 (max k_stride) so pure PV_GEMM needs zero causal checks!
+    uint pad_len = min(p.k_stride, (p.k_len + 31u) & ~31u);
+    float m_log2 = m_n * LOG2E;
+    uint v_sc_base = hkv * p.max_ctx;
+    uint p_u2_base = score_row_base >> 2u; // 4 fp16 = 1 uvec2 (same index as 4 f32 = 1 vec4!)
+
+    float l_acc = 0.0;
+    for (uint kl = lane * 4u; kl < pad_len; kl += 128u) {
+        uint kg = p.k_start + kl;
+        if (kl + 3u < row_vk) {
+            vec4 sv = sc_v4.v[score_v4_base + (kl >> 2u)];
+            float e0 = exp2(sv.x * LOG2E - m_log2);
+            float e1 = exp2(sv.y * LOG2E - m_log2);
+            float e2 = exp2(sv.z * LOG2E - m_log2);
+            float e3 = exp2(sv.w * LOG2E - m_log2);
+            l_acc += (e0 + e1) + (e2 + e3);
+            float s0 = v_sc.v[v_sc_base + kg + 0u] * 64.0;
+            float s1 = v_sc.v[v_sc_base + kg + 1u] * 64.0;
+            float s2 = v_sc.v[v_sc_base + kg + 2u] * 64.0;
+            float s3 = v_sc.v[v_sc_base + kg + 3u] * 64.0;
+            p_u2.v[p_u2_base + (kl >> 2u)] = uvec2(
+                packHalf2x16(vec2(e0 * s0, e1 * s1)),
+                packHalf2x16(vec2(e2 * s2, e3 * s3))
+            );
+        } else if (kl < row_vk) {
+            float e0 = exp2(sc_f32.v[score_row_base + kl + 0u] * LOG2E - m_log2);
+            float e1 = (kl + 1u < row_vk) ? exp2(sc_f32.v[score_row_base + kl + 1u] * LOG2E - m_log2) : 0.0;
+            float e2 = (kl + 2u < row_vk) ? exp2(sc_f32.v[score_row_base + kl + 2u] * LOG2E - m_log2) : 0.0;
+            l_acc += e0 + e1 + e2;
+            float s0 = v_sc.v[v_sc_base + kg + 0u] * 64.0;
+            float s1 = (kl + 1u < row_vk) ? (v_sc.v[v_sc_base + kg + 1u] * 64.0) : 0.0;
+            float s2 = (kl + 2u < row_vk) ? (v_sc.v[v_sc_base + kg + 2u] * 64.0) : 0.0;
+            p_u2.v[p_u2_base + (kl >> 2u)] = uvec2(
+                packHalf2x16(vec2(e0 * s0, e1 * s1)),
+                packHalf2x16(vec2(e2 * s2, 0.0))
+            );
+        } else {
+            p_u2.v[p_u2_base + (kl >> 2u)] = uvec2(0u, 0u);
+        }
+    }
+
+    float l_new = l_prev * alpha + subgroupAdd(l_acc);
+    if (lane == 0u) {
+        ml_rw.v[ml_idx + 0u] = m_n;
+        ml_rw.v[ml_idx + 1u] = l_new;
+    }
+}

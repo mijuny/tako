@@ -1,0 +1,53 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Qwen4 GDN Zero-Barrier Zero-Smem Vectorized RMSNormGated (1 subgroup = 1 head of 128 elems!)
+// 32 lanes x 4 bf16 (uvec2) -> subgroupAdd with ZERO shared memory and ZERO barrier()!
+// Dispatch: (32, S, 1) with local_size_x = 32.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;     // bf16 [S, 32, 128]
+    uint64_t z_addr;     // bf16 [S, 32, 128]
+    uint64_t w_addr;     // bf16 [128] (unfolded linear_attn.norm.weight!)
+    uint64_t out_addr;   // bf16 [S, 32, 128]
+    float eps;           // 1e-6
+} p;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2BufWO {
+    uvec2 v[];
+};
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint lane = gl_SubgroupInvocationID; // 0..31 (4 bf16/lane = 128/head!)
+    uint v2_idx = s * 1024u + h * 32u + lane;
+
+    uvec2 xv = Uvec2BufRO(p.x_addr).v[v2_idx];
+    float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+    float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+    float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+    float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+
+    float sum_sq = subgroupAdd((x0 * x0 + x1 * x1) + (x2 * x2 + x3 * x3));
+    float inv_r = inversesqrt(sum_sq * (1.0 / 128.0) + p.eps);
+
+    uvec2 wv = Uvec2BufRO(p.w_addr).v[lane];
+    uvec2 zv = Uvec2BufRO(p.z_addr).v[v2_idx];
+
+    float n0 = bf16_to_f32(f32_to_bf16((x0 * inv_r) * uintBitsToFloat((wv.x & 0xFFFFu) << 16u)));
+    float n1 = bf16_to_f32(f32_to_bf16((x1 * inv_r) * uintBitsToFloat(wv.x & 0xFFFF0000u)));
+    float n2 = bf16_to_f32(f32_to_bf16((x2 * inv_r) * uintBitsToFloat((wv.y & 0xFFFFu) << 16u)));
+    float n3 = bf16_to_f32(f32_to_bf16((x3 * inv_r) * uintBitsToFloat(wv.y & 0xFFFF0000u)));
+
+    float z0 = uintBitsToFloat((zv.x & 0xFFFFu) << 16u);
+    float z1 = uintBitsToFloat(zv.x & 0xFFFF0000u);
+    float z2 = uintBitsToFloat((zv.y & 0xFFFFu) << 16u);
+    float z3 = uintBitsToFloat(zv.y & 0xFFFF0000u);
+
+    uint o01 = uint(f32_to_bf16(n0 / (1.0 + exp(-z0)))) | (uint(f32_to_bf16(n1 / (1.0 + exp(-z1)))) << 16u);
+    uint o23 = uint(f32_to_bf16(n2 / (1.0 + exp(-z2)))) | (uint(f32_to_bf16(n3 / (1.0 + exp(-z3)))) << 16u);
+    Uvec2BufWO(p.out_addr).v[v2_idx] = uvec2(o01, o23);
+}

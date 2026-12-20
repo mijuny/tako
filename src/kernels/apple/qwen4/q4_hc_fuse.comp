@@ -1,0 +1,172 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Fused Qwen4 Hyper-Connection (Rapid-MLX #6031 fusion! 81x per token!)
+//   mode=0 (group_rmsnorm): dispatch (4, S, 1), local_size_x=256
+//     4 independent RMSNorm(dim=2048, eps=1e-6) on hyper[s, c, :] * hc_norm_folded[c, :] -> normed[s, c, :]
+//   mode=1 (fused up_proj affine8 g=64 + sigmoid * normed + mean_4): dispatch (ceil(dim / 4), S, 1), local_size_x=128
+//     4 subgroups = 4 `d` outputs/WG! Computes up[c, d] for c=0..3 from down_act[s, 256] (ONLY 1 iter/lane!),
+//     applies 0.25 * sum_c(sigmoid(up_c) * normed[s, c, d]) -> mixed[s, d]! ZERO up[8192] buffer!
+//   mode=2 (hc_inject): dispatch (ceil(dim / 256), S, 1), local_size_x=256
+//     hyper[s, c, d] += x[s, d] * inject[s, c] for c=0..3!
+//   mode=4 (S=2 weight-sharing mode=1): dispatch (ceil(dim / 4), S / 2, 1), local_size_x=128
+//     Shares up_proj weights across s0 = wg.y*2 and s1 = s0+1!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t a_addr;      // m0: hyper bf16[S,8192]; m1: down_act bf16[S,256]; m2: hyper bf16[S,8192] (RW)
+    uint64_t b_addr;      // m0: hc_norm_w bf16[8192]; m1: up_w u32[8192,64];  m2: x bf16[S,2048]
+    uint64_t c_addr;      // m0: normed bf16[S,8192]; m1: up_s bf16[8192,4];   m2: inject f32[S,4]
+    uint64_t d_addr;      // m0: 0;                   m1: up_b bf16[8192,4];   m2: 0
+    uint64_t e_addr;      // m0: 0;                   m1: normed bf16[S,8192]; m2: 0
+    uint64_t f_addr;      // m0: 0;                   m1: mixed bf16[S,2048];  m2: 0
+    uint dim;             // 2048
+    uint lowrank;         // 256
+    float eps;            // 1e-6
+    uint mode;            // 0, 1, 2, 3, 4
+} p;
+
+shared float sg_sq[4];
+shared float s_inv_rms;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint s = gl_WorkGroupID.y;
+
+    if (p.mode == 0u) {
+        // Vectorized uvec4 (8 bf16/load) Group RMSNorm: wg.x = stream c in 0..3, wg.y = token s
+        uint c = gl_WorkGroupID.x;
+        uint v4_dim = p.dim >> 3u; // 256 uvec4 for dim=2048 -> 2 uvec4 per thread!
+        uint base = s * (4u * v4_dim) + c * v4_dim;
+        uint w_base = c * v4_dim;
+        Uvec4BufRO h_v4 = Uvec4BufRO(p.a_addr);
+        uvec4 h0 = h_v4.v[base + tid];
+        uvec4 h1 = h_v4.v[base + tid + 128u];
+
+        vec4 a0 = vec4(uintBitsToFloat((h0.x & 0xFFFFu) << 16u), uintBitsToFloat(h0.x & 0xFFFF0000u),
+                       uintBitsToFloat((h0.y & 0xFFFFu) << 16u), uintBitsToFloat(h0.y & 0xFFFF0000u));
+        vec4 a1 = vec4(uintBitsToFloat((h0.z & 0xFFFFu) << 16u), uintBitsToFloat(h0.z & 0xFFFF0000u),
+                       uintBitsToFloat((h0.w & 0xFFFFu) << 16u), uintBitsToFloat(h0.w & 0xFFFF0000u));
+        vec4 b0 = vec4(uintBitsToFloat((h1.x & 0xFFFFu) << 16u), uintBitsToFloat(h1.x & 0xFFFF0000u),
+                       uintBitsToFloat((h1.y & 0xFFFFu) << 16u), uintBitsToFloat(h1.y & 0xFFFF0000u));
+        vec4 b1 = vec4(uintBitsToFloat((h1.z & 0xFFFFu) << 16u), uintBitsToFloat(h1.z & 0xFFFF0000u),
+                       uintBitsToFloat((h1.w & 0xFFFFu) << 16u), uintBitsToFloat(h1.w & 0xFFFF0000u));
+
+        float sum_sq = dot(a0, a0) + dot(a1, a1) + dot(b0, b0) + dot(b1, b1);
+        float sg = subgroupAdd(sum_sq);
+        if (subgroupElect()) sg_sq[gl_SubgroupID] = sg;
+        barrier();
+        if (tid == 0u) {
+            float tot = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+            s_inv_rms = inversesqrt(tot / float(p.dim) + p.eps);
+        }
+        barrier();
+        float inv_r = s_inv_rms;
+        Uvec4BufRO nw = Uvec4BufRO(p.b_addr);
+        Uvec4BufWO out_v4 = Uvec4BufWO(p.c_addr);
+
+        uvec4 w0 = nw.v[w_base + tid];
+        vec4 wa0 = vec4(uintBitsToFloat((w0.x & 0xFFFFu) << 16u), uintBitsToFloat(w0.x & 0xFFFF0000u),
+                        uintBitsToFloat((w0.y & 0xFFFFu) << 16u), uintBitsToFloat(w0.y & 0xFFFF0000u));
+        vec4 wa1 = vec4(uintBitsToFloat((w0.z & 0xFFFFu) << 16u), uintBitsToFloat(w0.z & 0xFFFF0000u),
+                        uintBitsToFloat((w0.w & 0xFFFFu) << 16u), uintBitsToFloat(w0.w & 0xFFFF0000u));
+        vec4 oa0 = (a0 * inv_r) * wa0;
+        vec4 oa1 = (a1 * inv_r) * wa1;
+        out_v4.v[base + tid] = uvec4(
+            uint(f32_to_bf16(oa0.x)) | (uint(f32_to_bf16(oa0.y)) << 16u),
+            uint(f32_to_bf16(oa0.z)) | (uint(f32_to_bf16(oa0.w)) << 16u),
+            uint(f32_to_bf16(oa1.x)) | (uint(f32_to_bf16(oa1.y)) << 16u),
+            uint(f32_to_bf16(oa1.z)) | (uint(f32_to_bf16(oa1.w)) << 16u));
+
+        uvec4 w1 = nw.v[w_base + tid + 128u];
+        vec4 wb0 = vec4(uintBitsToFloat((w1.x & 0xFFFFu) << 16u), uintBitsToFloat(w1.x & 0xFFFF0000u),
+                        uintBitsToFloat((w1.y & 0xFFFFu) << 16u), uintBitsToFloat(w1.y & 0xFFFF0000u));
+        vec4 wb1 = vec4(uintBitsToFloat((w1.z & 0xFFFFu) << 16u), uintBitsToFloat(w1.z & 0xFFFF0000u),
+                        uintBitsToFloat((w1.w & 0xFFFFu) << 16u), uintBitsToFloat(w1.w & 0xFFFF0000u));
+        vec4 ob0 = (b0 * inv_r) * wb0;
+        vec4 ob1 = (b1 * inv_r) * wb1;
+        out_v4.v[base + tid + 128u] = uvec4(
+            uint(f32_to_bf16(ob0.x)) | (uint(f32_to_bf16(ob0.y)) << 16u),
+            uint(f32_to_bf16(ob0.z)) | (uint(f32_to_bf16(ob0.w)) << 16u),
+            uint(f32_to_bf16(ob1.x)) | (uint(f32_to_bf16(ob1.y)) << 16u),
+            uint(f32_to_bf16(ob1.z)) | (uint(f32_to_bf16(ob1.w)) << 16u));
+    } else if (p.mode == 1u) {
+        // Fused up_proj (affine8 g=64, lowrank=256 -> 32 uvec4/row == 1 SINGLE ITER PER LANE!) + sigmoid * normed + mean_4!
+        uint d = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+        if (d >= p.dim) return;
+        uint lane = gl_SubgroupInvocationID;
+
+        // Load down_act[s, lane*8 .. lane*8+7] ONCE into registers!
+        uvec4 xv = Uvec4BufRO(p.a_addr).v[s * 32u + lane];
+        float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+        float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+        float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+        float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+        float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u);
+        float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+        float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u);
+        float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+        float xsum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+
+        Uvec2BufRO w_v2 = Uvec2BufRO(p.b_addr);
+        U16BufRO s_buf = U16BufRO(p.c_addr);
+        U16BufRO b_buf = U16BufRO(p.d_addr);
+        U16BufRO norm_buf = U16BufRO(p.e_addr);
+        uint g = lane >> 3u; // group_size=64 -> 8 lanes per group!
+
+        float mixed_acc = 0.0;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint row = c * p.dim + d;
+            uvec2 ww = w_v2.v[row * 32u + lane];
+            float sc = bf16_to_f32(s_buf.v[row * 4u + g]);
+            float bi = bf16_to_f32(b_buf.v[row * 4u + g]);
+            float dot = x0 * float((ww.x >>  0u) & 0xFFu)
+                      + x1 * float((ww.x >>  8u) & 0xFFu)
+                      + x2 * float((ww.x >> 16u) & 0xFFu)
+                      + x3 * float((ww.x >> 24u) & 0xFFu)
+                      + x4 * float((ww.y >>  0u) & 0xFFu)
+                      + x5 * float((ww.y >>  8u) & 0xFFu)
+                      + x6 * float((ww.y >> 16u) & 0xFFu)
+                      + x7 * float((ww.y >> 24u) & 0xFFu);
+            float u_val = subgroupAdd(fma(dot, sc, xsum * bi));
+            if (lane == 0u) {
+                float u_bf = bf16_to_f32(f32_to_bf16(u_val));
+                float sig_u = 1.0 / (1.0 + exp(-u_bf));
+                float n_val = bf16_to_f32(norm_buf.v[s * (4u * p.dim) + row]);
+                mixed_acc = fma(sig_u, n_val, mixed_acc);
+            }
+        }
+        if (lane == 0u) {
+            U16BufWO(p.f_addr).v[s * p.dim + d] = f32_to_bf16(mixed_acc * 0.25);
+        }
+    } else if (p.mode == 2u) {
+        // Mode 2: hyper[s, c, d] += x[s, d] * inject[s, c] for c=0..3
+        uint d = gl_GlobalInvocationID.x;
+        if (d >= p.dim) return;
+        float xv = bf16_to_f32(U16BufRO(p.b_addr).v[s * p.dim + d]);
+        F32BufRO inj = F32BufRO(p.c_addr);
+        U16BufRW h_buf = U16BufRW(p.a_addr);
+        uint h_base = s * (4u * p.dim) + d;
+        for (uint c = 0u; c < 4u; ++c) {
+            float hv = bf16_to_f32(h_buf.v[h_base + c * p.dim]);
+            h_buf.v[h_base + c * p.dim] = f32_to_bf16(fma(xv, inj.v[s * 4u + c], hv));
+        }
+    } else {
+        // Mode 3: Split-K f32 partial reduction -> bf16 (eps > 1.5 applies silu(bf16(val)*0.25) for hc.down!)
+        // a_addr = partials f32[split_k, N], b_addr = out bf16[N], dim = N, lowrank = split_k
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= p.dim) return;
+        F32BufRO parts = F32BufRO(p.a_addr);
+        float acc = 0.0;
+        for (uint k = 0u; k < p.lowrank; ++k) {
+            acc += parts.v[k * p.dim + i];
+        }
+        if (p.eps > 1.5) {
+            float v = bf16_to_f32(f32_to_bf16(acc)) * 0.25;
+            U16BufWO(p.b_addr).v[i] = f32_to_bf16(v / (1.0 + exp(-v)));
+        } else {
+            U16BufWO(p.b_addr).v[i] = f32_to_bf16(acc);
+        }
+    }
+}

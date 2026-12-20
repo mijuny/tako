@@ -16,6 +16,7 @@ const agx_dev = @import("hal/apple/agx_device.zig");
 const agx_replay = @import("hal/apple/replay.zig");
 const agx_m5_test = @import("agx_m5_test.zig");
 const mistral5_agx = @import("models/mistral5_agx.zig");
+const qwen4_agx = @import("models/qwen4_agx.zig");
 const tok_mod = @import("tokenizer.zig");
 const m5_tpl = @import("mistral_chat_template.zig");
 const sampler = @import("sampler.zig");
@@ -528,6 +529,9 @@ pub fn cmdAgxMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u
     var uma_mb: u64 = 0;
     var fp8_dense: bool = true;
     var all_barriers: bool = false;
+    var ane_prefill: bool = false;
+    var ane_fault_mi: ?usize = null;
+    var ane_fault_stage: mistral5_agx.Mistral5Agx.AneFaultStage = .w1;
     var raw_mode: bool = false;
     var effort: m5_tpl.MistralEffort = .low;
     var temperature: f32 = 0.0;
@@ -557,6 +561,25 @@ pub fn cmdAgxMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u
             fp8_dense = false;
         } else if (std.mem.eql(u8, a, "--all-barriers")) {
             all_barriers = true;
+        } else if (std.mem.eql(u8, a, "--ane-prefill")) {
+            ane_prefill = true;
+        } else if (std.mem.eql(u8, a, "--ane-fault-mi") and i + 1 < args.len) {
+            i += 1;
+            ane_fault_mi = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--ane-fault-stage") and i + 1 < args.len) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "gdp")) {
+                ane_fault_stage = .gdp;
+            } else if (std.mem.eql(u8, args[i], "w1")) {
+                ane_fault_stage = .w1;
+            } else if (std.mem.eql(u8, args[i], "wo")) {
+                ane_fault_stage = .wo;
+            } else if (std.mem.eql(u8, args[i], "sh")) {
+                ane_fault_stage = .sh;
+            } else {
+                std.debug.print("unknown --ane-fault-stage: {s} (expected gdp|w1|wo|sh)\n", .{args[i]});
+                return AgxCliError.InvalidCliArg;
+            }
         } else if (std.mem.eql(u8, a, "--raw")) {
             raw_mode = true;
         } else if (std.mem.eql(u8, a, "--effort") and i + 1 < args.len) {
@@ -614,7 +637,10 @@ pub fn cmdAgxMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u
             .max_ctx = max_ctx,
             .fp8_dense = fp8_dense,
             .all_barriers = all_barriers,
+            .ane_prefill = ane_prefill,
         });
+        model.ane_inject_fault_mi = ane_fault_mi;
+        model.ane_inject_fault_stage = ane_fault_stage;
         defer {
             model.deinitChecked() catch |e| {
                 std.debug.print("Mistral5Agx teardown error: {}\n", .{e});
@@ -669,6 +695,311 @@ pub fn cmdAgxMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u
             dec_tps,
             dev.uma_allocated_bytes / (1024 * 1024),
         });
+        const ast = model.aneStats();
+        if (ast.requested) {
+            const c_f: f64 = @floatFromInt(@max(ast.chunks_executed, 1));
+            std.debug.print(
+                "ANE Prefill: active={} quarantined={} chunks={d} max|x|={d:.3} max|y|={d:.3} nf={d} ane_mib={d} active_bos={d}\n",
+                .{
+                    ast.active,
+                    ast.quarantined,
+                    ast.chunks_executed,
+                    ast.max_abs_x,
+                    ast.max_abs_y,
+                    ast.total_non_finite,
+                    ast.ane_bytes / (1024 * 1024),
+                    ast.active_bos,
+                },
+            );
+            std.debug.print(
+                "ANE Phase ms/chunk: open={d:.1} gdp_split={d:.1} (ane={d:.1}) w1_tot={d:.1} (ane={d:.1}) mid={d:.1} w2_tot={d:.1} (ane={d:.1}) post={d:.1}\n",
+                .{
+                    @as(f64, @floatFromInt(ast.prof_open_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_gdp_split_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_gdp_ane_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_w1_total_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_w1_ane_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_mid_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_w2_total_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_w2_ane_ns)) / (1e6 * c_f),
+                    @as(f64, @floatFromInt(ast.prof_post_ns)) / (1e6 * c_f),
+                },
+            );
+        }
+    }
+
+    try dev.deinitChecked();
+    std.debug.print("AGX teardown: active_allocs=0, active_syncobjs=0, live_binds=0 (CLEAN)\n", .{});
+}
+
+/// Gate 1/2 bare-metal Qwen4-35B-A3B inference, S=2 MTP & snapshot parity verifier on Apple AGX.
+pub fn cmdAgxQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
+    var model_dir: ?[]const u8 = null;
+    var render_node: ?[]const u8 = null;
+    var prompt: []const u8 = "What is 2 + 2? Answer in one short sentence.";
+    var max_tokens: usize = 64;
+    var max_ctx: u32 = 8192;
+    var uma_mb: u64 = 48000;
+    var use_mtp: bool = false;
+    var check_parity: bool = false;
+    var do_profile: bool = false;
+    var enable_ane: bool = false;
+    var ane_fault_at: u64 = 0;
+    var repeat_prompt: usize = 1;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a: []const u8 = args[i];
+        if (std.mem.eql(u8, a, "--model") and i + 1 < args.len) {
+            i += 1;
+            model_dir = args[i];
+        } else if (std.mem.eql(u8, a, "--render") and i + 1 < args.len) {
+            i += 1;
+            render_node = args[i];
+        } else if (std.mem.eql(u8, a, "--prompt") and i + 1 < args.len) {
+            i += 1;
+            prompt = args[i];
+        } else if (std.mem.eql(u8, a, "--max-tokens") and i + 1 < args.len) {
+            i += 1;
+            max_tokens = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--max-ctx") and i + 1 < args.len) {
+            i += 1;
+            max_ctx = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--uma-mb") and i + 1 < args.len) {
+            i += 1;
+            uma_mb = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--repeat") and i + 1 < args.len) {
+            i += 1;
+            repeat_prompt = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--mtp")) {
+            use_mtp = true;
+        } else if (std.mem.eql(u8, a, "--ane-prefill")) {
+            enable_ane = true;
+        } else if (std.mem.eql(u8, a, "--ane-fault-at") and i + 1 < args.len) {
+            i += 1;
+            ane_fault_at = try std.fmt.parseInt(u64, args[i], 10);
+            enable_ane = true;
+        } else if (std.mem.eql(u8, a, "--parity")) {
+            check_parity = true;
+            use_mtp = true;
+        } else if (std.mem.eql(u8, a, "--profile")) {
+            do_profile = true;
+            use_mtp = true;
+        } else if (model_dir == null and !std.mem.startsWith(u8, a, "--")) {
+            model_dir = a;
+        }
+    }
+
+    const dir = model_dir orelse {
+        std.debug.print("Usage: tako agx-qwen4-gen --model <dir> [--prompt <text>] [--max-tokens N] [--max-ctx N] [--uma-mb N] [--mtp] [--parity] [--repeat N]\n", .{});
+        return error.InvalidArg;
+    };
+
+    var tok = try tok_mod.Tokenizer.initFromDir(allocator, dir);
+    defer tok.deinit();
+
+    var prompt_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer prompt_buf.deinit(allocator);
+    for (0..@max(repeat_prompt, 1)) |ri| {
+        if (ri > 0) try prompt_buf.append(allocator, '\n');
+        try prompt_buf.appendSlice(allocator, prompt);
+    }
+
+    const formatted = try std.fmt.allocPrint(
+        allocator,
+        "<|im_start|>user\n{s}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        .{prompt_buf.items},
+    );
+    defer allocator.free(formatted);
+    const prompt_ids = try tok.encode(allocator, formatted, true);
+    defer allocator.free(prompt_ids);
+
+    var dev = try agx_dev.AgxDevice.init(allocator, .{
+        .render_node = render_node,
+        .uma_mb = uma_mb,
+    });
+    errdefer dev.deinit();
+    std.debug.print("AGX ready: {s} (chip={s}, cores={d}, uma_budget={d} MiB)\n", .{
+        dev.probe.path(),
+        @tagName(dev.chip),
+        dev.probe.params.activeCoreCount(),
+        dev.uma_budget_bytes / (1024 * 1024),
+    });
+
+    {
+        const t_load0 = agx_dev.clockMonotonicNs();
+        var model = try qwen4_agx.Qwen4Agx.init(allocator, &dev, dir, .{
+            .max_ctx = max_ctx,
+            .load_mtp = use_mtp or check_parity,
+            .enable_ane_prefill = enable_ane,
+        });
+        defer {
+            model.deinitChecked() catch |e| {
+                std.debug.print("Qwen4Agx teardown error: {}\n", .{e});
+            };
+        }
+        if (ane_fault_at != 0) model.setAneFaultInjectAt(ane_fault_at);
+        const load_s = @as(f64, @floatFromInt(agx_dev.clockMonotonicNs() - t_load0)) / 1e9;
+        std.debug.print("Qwen4Agx loaded in {d:.2} s | weights={d} MiB | UMA total={d} MiB | mtp={} | ane={}\n", .{
+            load_s,
+            model.wstore.totalBytes() / (1024 * 1024),
+            dev.uma_allocated_bytes / (1024 * 1024),
+            model.mtp != null,
+            model.isAnePrefillActive(),
+        });
+
+        if (do_profile) {
+            try model.profileBreakdown();
+            return;
+        }
+
+        var s1_out: std.ArrayListUnmanaged(u32) = .empty;
+        defer s1_out.deinit(allocator);
+
+        if (!use_mtp or check_parity) {
+            const t0 = agx_dev.clockMonotonicNs();
+            const pf = try model.prefillBatch(prompt_ids, true);
+            const pf_ns = agx_dev.clockMonotonicNs() - t0;
+            std.debug.print("S=1 Prefill: {d} tok in {d:.1} ms ({d:.1} tok/s), first_tok={d} (max_logit={d:.3})\n", .{
+                prompt_ids.len,
+                @as(f64, @floatFromInt(pf_ns)) / 1e6,
+                @as(f64, @floatFromInt(prompt_ids.len)) / (@as(f64, @floatFromInt(@max(pf_ns, 1))) / 1e9),
+                pf.next_tok,
+                pf.max_logit,
+            });
+
+            var cur = pf.next_tok;
+            const td0 = agx_dev.clockMonotonicNs();
+            var steps: usize = 0;
+            std.debug.print("--- S=1 OUTPUT ---\n", .{});
+            while (s1_out.items.len < max_tokens) {
+                if (cur == qwen4_agx.EOS_TOKEN_ID) break;
+                try s1_out.append(allocator, cur);
+                const piece = tok.tokenBytes(cur);
+                if (piece.len > 0) std.debug.print("{s}", .{piece});
+                if (s1_out.items.len >= max_tokens) break;
+                const st = try model.stepOne(cur);
+                steps += 1;
+                cur = st.next_tok;
+            }
+            const td_ns = agx_dev.clockMonotonicNs() - td0;
+            std.debug.print("\n--- END ---\nS=1 Decode: {d} tok in {d:.1} ms ({d:.2} tok/s)\n", .{
+                steps,
+                @as(f64, @floatFromInt(td_ns)) / 1e6,
+                if (steps > 0 and td_ns > 0) @as(f64, @floatFromInt(steps)) / (@as(f64, @floatFromInt(td_ns)) / 1e9) else 0.0,
+            });
+        }
+
+        if (use_mtp) {
+            model.resetCache();
+            const t0 = agx_dev.clockMonotonicNs();
+            const pf = try model.prefillForMtp(prompt_ids);
+            const pf_ns = agx_dev.clockMonotonicNs() - t0;
+            std.debug.print("MTP Prefill: {d} tok in {d:.1} ms ({d:.1} tok/s), first_tok={d} (max_logit={d:.3})\n", .{
+                prompt_ids.len,
+                @as(f64, @floatFromInt(pf_ns)) / 1e6,
+                @as(f64, @floatFromInt(prompt_ids.len)) / (@as(f64, @floatFromInt(@max(pf_ns, 1))) / 1e9),
+                pf.next_tok,
+                pf.max_logit,
+            });
+
+            // Capture snapshot right after prefill to test snapshot round-trip if --parity!
+            var snap_opt: ?qwen4_agx.AgxQwen4PrefixSnapshot = if (check_parity)
+                try model.captureAgxPrefixSnapshot(allocator, prompt_ids, true)
+            else
+                null;
+            defer if (snap_opt) |*s| s.deinit(allocator);
+
+            var mtp_out: std.ArrayListUnmanaged(u32) = .empty;
+            defer mtp_out.deinit(allocator);
+            var cur = pf.next_tok;
+            var draft = try model.mtpDraftInitial(cur);
+            var accepts: usize = 0;
+            var rounds: usize = 0;
+
+            const td0 = agx_dev.clockMonotonicNs();
+            if (!check_parity) std.debug.print("--- MTP OUTPUT ---\n", .{});
+            while (mtp_out.items.len < max_tokens) {
+                if (cur == qwen4_agx.EOS_TOKEN_ID) break;
+                try mtp_out.append(allocator, cur);
+                if (!check_parity) {
+                    const piece = tok.tokenBytes(cur);
+                    if (piece.len > 0) std.debug.print("{s}", .{piece});
+                }
+                if (mtp_out.items.len >= max_tokens) break;
+
+                const pos0 = model.pos;
+                const vr = try model.stepVerifyAndDraft(cur, draft);
+                rounds += 1;
+                if (vr.tok0 == draft) {
+                    accepts += 1;
+                    model.commitFastAccept(pos0);
+                    if (draft == qwen4_agx.EOS_TOKEN_ID) break;
+                    try mtp_out.append(allocator, draft);
+                    if (!check_parity) {
+                        const piece = tok.tokenBytes(draft);
+                        if (piece.len > 0) std.debug.print("{s}", .{piece});
+                    }
+                    cur = vr.tok1;
+                    draft = vr.spec_next_draft;
+                } else {
+                    const need_more = (mtp_out.items.len + 1 < max_tokens and vr.tok0 != qwen4_agx.EOS_TOKEN_ID);
+                    const next_d = try model.mtpRollbackAndDraft(pos0, vr.tok0, need_more);
+                    cur = vr.tok0;
+                    draft = next_d;
+                }
+            }
+            const td_ns = agx_dev.clockMonotonicNs() - td0;
+            const gen_n = if (mtp_out.items.len > 1) mtp_out.items.len - 1 else 0;
+            std.debug.print("\nMTP Decode: {d} tok in {d:.1} ms ({d:.2} tok/s, acc={d}/{d} = {d:.1}%)\n", .{
+                gen_n,
+                @as(f64, @floatFromInt(td_ns)) / 1e6,
+                if (gen_n > 0 and td_ns > 0) @as(f64, @floatFromInt(gen_n)) / (@as(f64, @floatFromInt(td_ns)) / 1e9) else 0.0,
+                accepts,
+                rounds,
+                if (rounds > 0) 100.0 * @as(f64, @floatFromInt(accepts)) / @as(f64, @floatFromInt(rounds)) else 0.0,
+            });
+
+            if (check_parity) {
+                var mismatches: usize = 0;
+                const n_cmp = @min(s1_out.items.len, mtp_out.items.len);
+                for (0..n_cmp) |idx| {
+                    if (s1_out.items[idx] != mtp_out.items[idx]) {
+                        std.debug.print("MTP PARITY MISMATCH at idx={d}: s1={d} mtp={d}\n", .{ idx, s1_out.items[idx], mtp_out.items[idx] });
+                        mismatches += 1;
+                    }
+                }
+                if (s1_out.items.len != mtp_out.items.len) {
+                    std.debug.print("MTP LENGTH MISMATCH: s1={d} mtp={d}\n", .{ s1_out.items.len, mtp_out.items.len });
+                    mismatches += 1;
+                }
+
+                // Also verify restoreAgxPrefixSnapshot -> continue matches S=1!
+                model.resetCache();
+                try model.restoreAgxPrefixSnapshot(&snap_opt.?);
+                var r_tok = pf.next_tok;
+                var snap_mismatches: usize = 0;
+                const check_k = @min(@as(usize, 16), s1_out.items.len);
+                for (0..check_k) |idx| {
+                    if (r_tok != s1_out.items[idx]) {
+                        std.debug.print("SNAPSHOT PARITY MISMATCH at idx={d}: s1={d} snap={d}\n", .{ idx, s1_out.items[idx], r_tok });
+                        snap_mismatches += 1;
+                    }
+                    if (idx + 1 < check_k) {
+                        const st = try model.stepOne(r_tok);
+                        r_tok = st.next_tok;
+                    }
+                }
+                std.debug.print("PARITY CHECK: mtp_mismatches={d}/{d} snap_mismatches={d}/{d} snap_mib={d:.1}\n", .{
+                    mismatches,
+                    n_cmp,
+                    snap_mismatches,
+                    check_k,
+                    @as(f64, @floatFromInt(snap_opt.?.byteSize())) / (1024.0 * 1024.0),
+                });
+                if (mismatches != 0 or snap_mismatches != 0) return error.ParityMismatch;
+            }
+        }
     }
 
     try dev.deinitChecked();

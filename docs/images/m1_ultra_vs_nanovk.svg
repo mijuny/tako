@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="540" viewBox="0 0 1080 540">
+<defs><style>
+  .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1.5; }
+  .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; }
+  .card { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+  .title { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 19.5px; font-weight: 700; }
+  .subtitle { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 400; }
+  .ptitle { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 700; }
+  .tick { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; }
+  .x1 { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; }
+  .x2 { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10px; font-weight: 400; }
+  .val { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 700; }
+  .valb { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 700; }
+  .badge { fill: #3fb950; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 700; }
+  .hlab { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; }
+  .hsub { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10px; }
+  .leg { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 500; }
+  .foot { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; }
+</style></defs>
+<rect class="bg" x="1" y="1" width="1078" height="538" rx="12" ry="12"/>
+<text class="title" x="28" y="34">Apple M1 Ultra (64 GB UMA) — tako v0.5.0 Bare-Metal vs nanovk (Vulkan + libane.so)</text>
+<text class="subtitle" x="28" y="54">Qwen4-35B-A3B (oQ4e-mtp, Q8_0 KV, 96K ctx) · Identical Hardware, Weights &amp; LAN HTTP/SSE Test Harness · Zero External .anec Files</text>
+<rect x="28" y="68" width="12" height="12" rx="3" fill="#3fb950"/>
+<text class="leg" x="46" y="78.5">tako v0.5.0 (100% Static Zero-Libc ELF · Direct drm_asahi + Resident-BO Dual-ANE)</text>
+<rect x="572" y="68" width="12" height="12" rx="3" fill="#6e7681"/>
+<text class="leg" x="590" y="78.5">nanovk (Vulkan + Mesa Borealis + libane.so + 370 external .anec files)</text>
+<rect class="panel" x="24" y="96" width="512" height="328" rx="8" ry="8"/>
+<text class="ptitle" x="42" y="120">Prefill Throughput Across Context (tok/s)</text>
+<line x1="68" y1="378.0" x2="518" y2="378.0" stroke="#484f58" stroke-width="1"/>
+<text class="tick" x="60" y="382.0" text-anchor="end">0</text>
+<line x1="68" y1="321.0" x2="518" y2="321.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="60" y="325.0" text-anchor="end">300</text>
+<line x1="68" y1="264.0" x2="518" y2="264.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="60" y="268.0" text-anchor="end">600</text>
+<line x1="68" y1="207.0" x2="518" y2="207.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="60" y="211.0" text-anchor="end">900</text>
+<line x1="68" y1="150.0" x2="518" y2="150.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="60" y="154.0" text-anchor="end">1200</text>
+<rect x="93" y="164.9" width="32" height="213.1" rx="3" fill="#3fb950"/>
+<text class="val" x="109.0" y="158.9" text-anchor="middle">1122</text>
+<rect x="131" y="170.5" width="32" height="207.5" rx="3" fill="#6e7681"/>
+<text class="tick" x="147.0" y="164.5" text-anchor="middle">1092</text>
+<text class="x1" x="128" y="395" text-anchor="middle">S=512</text>
+<text class="badge" x="128" y="410" text-anchor="middle">+3%</text>
+<rect x="203" y="224.3" width="32" height="153.7" rx="3" fill="#3fb950"/>
+<text class="val" x="219.0" y="218.3" text-anchor="middle">809</text>
+<rect x="241" y="252.2" width="32" height="125.8" rx="3" fill="#6e7681"/>
+<text class="tick" x="257.0" y="246.2" text-anchor="middle">662</text>
+<text class="x1" x="238" y="395" text-anchor="middle">21K</text>
+<text class="badge" x="238" y="410" text-anchor="middle">+22%</text>
+<rect x="313" y="232.1" width="32" height="145.9" rx="3" fill="#3fb950"/>
+<text class="val" x="329.0" y="226.1" text-anchor="middle">768</text>
+<rect x="351" y="270.5" width="32" height="107.5" rx="3" fill="#6e7681"/>
+<text class="tick" x="367.0" y="264.5" text-anchor="middle">566</text>
+<text class="x1" x="348" y="395" text-anchor="middle">34K</text>
+<text class="badge" x="348" y="410" text-anchor="middle">+36%</text>
+<rect x="423" y="256.0" width="32" height="122.0" rx="3" fill="#3fb950"/>
+<text class="val" x="439.0" y="250.0" text-anchor="middle">642</text>
+<rect x="461" y="296.1" width="32" height="81.9" rx="3" fill="#6e7681"/>
+<text class="tick" x="477.0" y="290.1" text-anchor="middle">431</text>
+<text class="x1" x="458" y="395" text-anchor="middle">56K</text>
+<text class="badge" x="458" y="410" text-anchor="middle">+49%</text>
+<rect class="panel" x="552" y="96" width="504" height="328" rx="8" ry="8"/>
+<text class="ptitle" x="570" y="120">Decode Throughput at Short &amp; Long Context (tok/s)</text>
+<line x1="592" y1="378.0" x2="1038" y2="378.0" stroke="#484f58" stroke-width="1"/>
+<text class="tick" x="584" y="382.0" text-anchor="end">0</text>
+<line x1="592" y1="321.0" x2="1038" y2="321.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="584" y="325.0" text-anchor="end">30</text>
+<line x1="592" y1="264.0" x2="1038" y2="264.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="584" y="268.0" text-anchor="end">60</text>
+<line x1="592" y1="207.0" x2="1038" y2="207.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="584" y="211.0" text-anchor="end">90</text>
+<line x1="592" y1="150.0" x2="1038" y2="150.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="584" y="154.0" text-anchor="end">120</text>
+<rect x="617" y="164.4" width="32" height="213.6" rx="3" fill="#3fb950"/>
+<text class="val" x="633.0" y="158.4" text-anchor="middle">112.4</text>
+<rect x="655" y="197.5" width="32" height="180.5" rx="3" fill="#6e7681"/>
+<text class="tick" x="671.0" y="191.5" text-anchor="middle">95.0</text>
+<text class="x1" x="652" y="395" text-anchor="middle">Fib T=0</text>
+<text class="badge" x="652" y="410" text-anchor="middle">+18%</text>
+<rect x="725" y="215.0" width="32" height="163.0" rx="3" fill="#3fb950"/>
+<text class="val" x="741.0" y="209.0" text-anchor="middle">85.8</text>
+<rect x="763" y="238.5" width="32" height="139.5" rx="3" fill="#6e7681"/>
+<text class="tick" x="779.0" y="232.5" text-anchor="middle">73.4</text>
+<text class="x1" x="760" y="395" text-anchor="middle">21K ctx</text>
+<text class="badge" x="760" y="410" text-anchor="middle">+17%</text>
+<rect x="833" y="233.8" width="32" height="144.2" rx="3" fill="#3fb950"/>
+<text class="val" x="849.0" y="227.8" text-anchor="middle">75.9</text>
+<rect x="871" y="256.2" width="32" height="121.8" rx="3" fill="#6e7681"/>
+<text class="tick" x="887.0" y="250.2" text-anchor="middle">64.1</text>
+<text class="x1" x="868" y="395" text-anchor="middle">34K ctx</text>
+<text class="badge" x="868" y="410" text-anchor="middle">+18%</text>
+<rect x="941" y="241.8" width="32" height="136.2" rx="3" fill="#3fb950"/>
+<text class="val" x="957.0" y="235.8" text-anchor="middle">71.7</text>
+<rect x="979" y="267.0" width="32" height="111.0" rx="3" fill="#6e7681"/>
+<text class="tick" x="995.0" y="261.0" text-anchor="middle">58.4</text>
+<text class="x1" x="976" y="395" text-anchor="middle">56K ctx</text>
+<text class="badge" x="976" y="410" text-anchor="middle">+23%</text>
+<rect class="panel" x="24" y="438" width="246" height="76" rx="8" ry="8"/>
+<text class="hsub" x="38" y="457">Repeat 56K Wall</text>
+<text class="ptitle" x="38" y="479" style="fill:#3fb950;">5.7 s vs 136 s</text>
+<text class="hsub" x="38" y="498">23.9x faster (0.11 s TTFT · 3-prompt coexist)</text>
+<rect class="panel" x="286" y="438" width="246" height="76" rx="8" ry="8"/>
+<text class="hsub" x="300" y="457">Long-Ctx Needle Retrieval</text>
+<text class="ptitle" x="300" y="479" style="fill:#3fb950;">3/3 PASS vs 0/3 FAIL</text>
+<text class="hsub" x="300" y="498">ThinkingBudget prevents runaway CoT loops</text>
+<rect class="panel" x="548" y="438" width="246" height="76" rx="8" ry="8"/>
+<text class="hsub" x="562" y="457">Fresh Agent S2+ Prefill</text>
+<text class="ptitle" x="562" y="479" style="fill:#3fb950;">0.36 s vs 3.08 s</text>
+<text class="hsub" x="562" y="498">8.5x faster (Dynamic LCP PrefixCache)</text>
+<rect class="panel" x="810" y="438" width="246" height="76" rx="8" ry="8"/>
+<text class="hsub" x="824" y="457">Runtime Dependencies</text>
+<text class="ptitle" x="824" y="479" style="fill:#3fb950;">0 Dynamic Libs</text>
+<text class="hsub" x="824" y="498">100% static ELF · 0 .anec · 6.5 s cold load</text>
+<text class="foot" x="28" y="530">tako v0.5.0: 44 zero-spill G13X shaders · 25.5 GiB UMA @ 96K ctx · active_allocs=0, live_binds=0 on teardown · 0 kernel/ANE faults.</text>
+</svg>

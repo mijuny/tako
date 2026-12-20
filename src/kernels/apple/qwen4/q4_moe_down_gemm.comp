@@ -1,0 +1,169 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Apple G13D Hardware simd_matrix_fmadd32 Qwen4 MoE Affine4 (g=64) Down Projection!
+// - BM=128 (8 subgroups = 256 threads/WG) + TILE_T=16: peak AGX occupancy (4.0 KB smem, 1 acc/sg!)
+// - 128-bit Uvec4BufRO weight loads (HALF global weight load instructions vs uvec2!)
+// - Direct-register frag_rc epilogue (ZERO sOut, ZERO epilogue barriers!)
+// Dispatch: (ceil(M / 128), n_tiles, 1) via vkCmdDispatchIndirect, local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t mid_addr;         // bf16 [S * top_k, K] (K = 512 -> uvec2 [S * top_k, K/4])
+    uint64_t w_addr;           // u32 [256, M, K/8] -> uvec4 [256, M, K/32]
+    uint64_t s_addr;           // bf16 [256, M, K/64]
+    uint64_t b_addr;           // bf16 [256, M, K/64]
+    uint64_t tile_expert_addr; // u32 [max_tiles]
+    uint64_t tile_count_addr;  // u32 [max_tiles]
+    uint64_t tile_sk_addr;     // u32 [max_tiles * 16]
+    uint64_t num_tiles_addr;   // u32 [1]
+    uint64_t out_addr;         // bf16 [S * top_k, M] (M = 2048)
+    uint M;                    // 2048
+    uint K;                    // 512
+} p;
+
+const uint SX_STRIDE = 16u;
+
+shared uint s_sk[16];
+shared float16_t sX[2][64 * SX_STRIDE]; // Double-buffered [K=64, S=16] (4.0 KB!)
+
+void store_val(uint s_local, uint m_idx, float val, uint cnt) {
+    if (s_local >= cnt) return;
+    uint sk = s_sk[s_local];
+    U16BufWO(p.out_addr).v[sk * p.M + m_idx] = f32_to_bf16(val);
+}
+
+void main() {
+    uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= UintBufRO(p.num_tiles_addr).v[0]) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint expert = UintBufRO(p.tile_expert_addr).v[tile_id];
+    uint cnt = UintBufRO(p.tile_count_addr).v[tile_id];
+    uint sk_base = tile_id * 16u;
+
+    if (tid < 16u) {
+        s_sk[tid] = (tid < cnt) ? UintBufRO(p.tile_sk_addr).v[sk_base + tid] : 0u;
+    }
+    barrier();
+
+    uint m0 = gl_WorkGroupID.x * 128u;
+    uint x_v2_per_row = p.K >> 2u; // 128
+    uint w_v4_per_row = p.K >> 5u; //  16
+    uint gpr = p.K >> 6u;          //   8
+
+    uint x_row_l = tid >> 4u;      // 0..15
+    uint x_k16 = tid & 15u;        // 0..15
+    uint x_koff = x_k16 * 4u;      // 0..60
+    bool valid_s = (x_row_l < cnt);
+    uint x_row_base = valid_s ? (s_sk[x_row_l] * x_v2_per_row) : 0u;
+
+    uint f_row = ((lane >> 4u) & 1u) * 4u + ((lane >> 1u) & 3u);
+    uint f_col = ((lane >> 3u) & 1u) * 4u + (lane & 1u) * 2u;
+    uint sh0 = f_col << 2u;
+    uint sh1 = sh0 + 4u;
+
+    uint sg_m = sg * 16u;
+    uint gm0 = m0 + sg_m + f_row;
+    uint gm1 = gm0 + 8u;
+    uint e_row0 = expert * p.M + gm0;
+    uint e_row1 = expert * p.M + gm1;
+    uint w_row0 = e_row0 * w_v4_per_row;
+    uint w_row1 = e_row1 * w_v4_per_row;
+    uint g_row0 = e_row0 * gpr;
+    uint g_row1 = e_row1 * gpr;
+
+    Uvec2BufRO x_v2 = Uvec2BufRO(p.mid_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
+    U16BufRO s_b = U16BufRO(p.s_addr);
+    U16BufRO b_b = U16BufRO(p.b_addr);
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+#define LOAD_SX(BUF, GIDX) { \
+        if (valid_s) { \
+            uvec2 xv = x_v2.v[x_row_base + (GIDX) * 16u + x_k16]; \
+            sX[BUF][(x_koff + 0u) * SX_STRIDE + x_row_l] = float16_t(uintBitsToFloat(xv.x << 16u)); \
+            sX[BUF][(x_koff + 1u) * SX_STRIDE + x_row_l] = float16_t(uintBitsToFloat(xv.x & 0xFFFF0000u)); \
+            sX[BUF][(x_koff + 2u) * SX_STRIDE + x_row_l] = float16_t(uintBitsToFloat(xv.y << 16u)); \
+            sX[BUF][(x_koff + 3u) * SX_STRIDE + x_row_l] = float16_t(uintBitsToFloat(xv.y & 0xFFFF0000u)); \
+        } else { \
+            sX[BUF][(x_koff + 0u) * SX_STRIDE + x_row_l] = float16_t(0.0); \
+            sX[BUF][(x_koff + 1u) * SX_STRIDE + x_row_l] = float16_t(0.0); \
+            sX[BUF][(x_koff + 2u) * SX_STRIDE + x_row_l] = float16_t(0.0); \
+            sX[BUF][(x_koff + 3u) * SX_STRIDE + x_row_l] = float16_t(0.0); \
+        } \
+    }
+
+#define STEP_K32(BUF, HALF) { \
+        uint _vi4 = g * 2u + (HALF); \
+        uint _k0 = (HALF) * 32u; \
+        uvec4 _w0 = w_v4.v[w_row0 + _vi4]; \
+        uvec4 _w1 = w_v4.v[w_row1 + _vi4]; \
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0; \
+        coopMatLoad(matB0, sX[BUF], _k0 * SX_STRIDE, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA; \
+        matA[0] = fma(float16_t((_w0.x >> sh0) & 0xFu), sc0, bi0); \
+        matA[1] = fma(float16_t((_w0.x >> sh1) & 0xFu), sc0, bi0); \
+        matA[2] = fma(float16_t((_w0.y >> sh0) & 0xFu), sc0, bi0); \
+        matA[3] = fma(float16_t((_w0.y >> sh1) & 0xFu), sc0, bi0); \
+        matA[4] = fma(float16_t((_w1.x >> sh0) & 0xFu), sc1, bi1); \
+        matA[5] = fma(float16_t((_w1.x >> sh1) & 0xFu), sc1, bi1); \
+        matA[6] = fma(float16_t((_w1.y >> sh0) & 0xFu), sc1, bi1); \
+        matA[7] = fma(float16_t((_w1.y >> sh1) & 0xFu), sc1, bi1); \
+        acc0 = coopMatMulAdd(matA, matB0, acc0); \
+        coopMatLoad(matB0, sX[BUF], (_k0 + 16u) * SX_STRIDE, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+        matA[0] = fma(float16_t((_w0.z >> sh0) & 0xFu), sc0, bi0); \
+        matA[1] = fma(float16_t((_w0.z >> sh1) & 0xFu), sc0, bi0); \
+        matA[2] = fma(float16_t((_w0.w >> sh0) & 0xFu), sc0, bi0); \
+        matA[3] = fma(float16_t((_w0.w >> sh1) & 0xFu), sc0, bi0); \
+        matA[4] = fma(float16_t((_w1.z >> sh0) & 0xFu), sc1, bi1); \
+        matA[5] = fma(float16_t((_w1.z >> sh1) & 0xFu), sc1, bi1); \
+        matA[6] = fma(float16_t((_w1.w >> sh0) & 0xFu), sc1, bi1); \
+        matA[7] = fma(float16_t((_w1.w >> sh1) & 0xFu), sc1, bi1); \
+        acc0 = coopMatMulAdd(matA, matB0, acc0); \
+    }
+
+    LOAD_SX(0u, 0u)
+    barrier();
+
+    for (uint g = 0u; g < gpr; ++g) {
+        uint cur = g & 1u;
+        uint nxt = cur ^ 1u;
+
+        float16_t sc0 = float16_t(bf16_to_f32(s_b.v[g_row0 + g]));
+        float16_t bi0 = float16_t(bf16_to_f32(b_b.v[g_row0 + g]));
+        float16_t sc1 = float16_t(bf16_to_f32(s_b.v[g_row1 + g]));
+        float16_t bi1 = float16_t(bf16_to_f32(b_b.v[g_row1 + g]));
+
+        if (g + 1u < gpr) {
+            LOAD_SX(nxt, g + 1u)
+        }
+
+        STEP_K32(cur, 0u)
+        STEP_K32(cur, 1u)
+
+        if (g + 1u < gpr) {
+            barrier();
+        }
+    }
+#undef STEP_K32
+#undef LOAD_SX
+
+    store_val(f_col + 0u, gm0, acc0[0], cnt);
+    store_val(f_col + 1u, gm0, acc0[1], cnt);
+    store_val(f_col + 8u, gm0, acc0[2], cnt);
+    store_val(f_col + 9u, gm0, acc0[3], cnt);
+    store_val(f_col + 0u, gm1, acc0[4], cnt);
+    store_val(f_col + 1u, gm1, acc0[5], cnt);
+    store_val(f_col + 8u, gm1, acc0[6], cnt);
+    store_val(f_col + 9u, gm1, acc0[7], cnt);
+}

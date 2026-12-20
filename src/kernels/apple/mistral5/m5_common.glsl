@@ -27,6 +27,10 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uve
     uvec2 v[];
 };
 
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2BufWO {
+    vec2 v[];
+};
+
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer UintBufRO {
     uint v[];
 };

@@ -1,0 +1,118 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Apple G13D Tiny-M Wide-Token 8-bit Affine GEMM (M <= 32, S >= 16)!
+// Built for hc.inject (M=4, K=8192), in_proj_a/b (M=32, K=2048), sh_expert_gate (M=1, K=2048):
+// - Parallelizes across S (4 tokens/WG, 1 subgroup/token) and M/4 -> 128..1024 WGs filling all 48 cores!
+//   (Eliminates the 16-WG CoopMat tail stall on M=1/4/32 where 28..31 rows were wasted padding!)
+// - ZERO shared memory, ZERO barriers (pure subgroupAdd!), 128-bit X loads + 64-bit W loads (L1-resident!).
+// Dispatch: (ceil(S / 4), ceil(M / 4), 1), local_size_x = 128. (Requires K % 64 == 0, out_mode <= 3.)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;      // bf16 [S, K]
+    uint64_t w_addr;      // uint32 [M, K/4] -> uvec2 [M, K/8]
+    uint64_t s_addr;      // bf16 [M, K/group_size]
+    uint64_t b_addr;      // bf16 [M, K/group_size]
+    uint64_t y_addr;      // bf16 or f32 [S, M]
+    uint64_t extra_addr;  // unused
+    uint M;
+    uint K;
+    uint group_size;      // 64 or 128
+    uint S;
+    uint out_mode;        // 0=bf16, 1=f32, 2=bf16(silu(v*0.25)), 3=f32(2*sig(v*0.25))
+    uint split_k;         // unused (1)
+} p;
+
+void store_el(uint m_idx, uint s_idx, float val) {
+    uint out_idx = s_idx * p.M + m_idx;
+    if (p.out_mode == 0u) {
+        U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(val);
+    } else if (p.out_mode == 1u) {
+        F32BufWO(p.y_addr).v[out_idx] = val;
+    } else if (p.out_mode == 2u) {
+        float v = bf16_to_f32(f32_to_bf16(val)) * 0.25;
+        U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(v / (1.0 + exp(-v)));
+    } else if (p.out_mode == 3u) {
+        float v = bf16_to_f32(f32_to_bf16(val)) * 0.25;
+        F32BufWO(p.y_addr).v[out_idx] = 2.0 / (1.0 + exp(-v));
+    }
+}
+
+void main() {
+    uint s = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (s >= p.S) return;
+    uint m0 = gl_WorkGroupID.y * 4u;
+    if (m0 >= p.M) return;
+
+    uint lane = gl_SubgroupInvocationID; // 0..31
+    uint v_per_row = p.K >> 3u;          // K / 8 (uvec4 for bf16 X, uvec2 for u8 W)
+    uint g_shift = (p.group_size == 128u) ? 7u : 6u;
+    uint gpr = p.K >> g_shift;
+
+    bool has1 = (m0 + 1u < p.M);
+    bool has2 = (m0 + 2u < p.M);
+    bool has3 = (m0 + 3u < p.M);
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr + uint64_t(s) * uint64_t(p.K) * 2UL);
+    Uvec2BufRO w0_b = Uvec2BufRO(p.w_addr + uint64_t(m0 + 0u) * uint64_t(p.K));
+    Uvec2BufRO w1_b = Uvec2BufRO(p.w_addr + uint64_t(m0 + 1u) * uint64_t(p.K));
+    Uvec2BufRO w2_b = Uvec2BufRO(p.w_addr + uint64_t(m0 + 2u) * uint64_t(p.K));
+    Uvec2BufRO w3_b = Uvec2BufRO(p.w_addr + uint64_t(m0 + 3u) * uint64_t(p.K));
+    U16BufRO s_b = U16BufRO(p.s_addr);
+    U16BufRO b_b = U16BufRO(p.b_addr);
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
+
+    for (uint kv = lane; kv < v_per_row; kv += 32u) {
+        uvec4 xv = x_v4.v[kv];
+        float x0 = float(float16_t(uintBitsToFloat(xv.x << 16u)));
+        float x1 = float(float16_t(uintBitsToFloat(xv.x & 0xFFFF0000u)));
+        float x2 = float(float16_t(uintBitsToFloat(xv.y << 16u)));
+        float x3 = float(float16_t(uintBitsToFloat(xv.y & 0xFFFF0000u)));
+        float x4 = float(float16_t(uintBitsToFloat(xv.z << 16u)));
+        float x5 = float(float16_t(uintBitsToFloat(xv.z & 0xFFFF0000u)));
+        float x6 = float(float16_t(uintBitsToFloat(xv.w << 16u)));
+        float x7 = float(float16_t(uintBitsToFloat(xv.w & 0xFFFF0000u)));
+
+        uint g = (kv << 3u) >> g_shift;
+
+#define ACC_ROW(WBUF, R_IDX, ACC) { \
+            uvec2 _ww = (WBUF).v[kv]; \
+            uint _gi = (m0 + (R_IDX)) * gpr + g; \
+            float16_t _sc = float16_t(bf16_to_f32(s_b.v[_gi])); \
+            float16_t _bi = float16_t(bf16_to_f32(b_b.v[_gi])); \
+            ACC = fma(x0, float(fma(float16_t((_ww.x >>  0u) & 0xFFu), _sc, _bi)), ACC); \
+            ACC = fma(x1, float(fma(float16_t((_ww.x >>  8u) & 0xFFu), _sc, _bi)), ACC); \
+            ACC = fma(x2, float(fma(float16_t((_ww.x >> 16u) & 0xFFu), _sc, _bi)), ACC); \
+            ACC = fma(x3, float(fma(float16_t((_ww.x >> 24u) & 0xFFu), _sc, _bi)), ACC); \
+            ACC = fma(x4, float(fma(float16_t((_ww.y >>  0u) & 0xFFu), _sc, _bi)), ACC); \
+            ACC = fma(x5, float(fma(float16_t((_ww.y >>  8u) & 0xFFu), _sc, _bi)), ACC); \
+            ACC = fma(x6, float(fma(float16_t((_ww.y >> 16u) & 0xFFu), _sc, _bi)), ACC); \
+            ACC = fma(x7, float(fma(float16_t((_ww.y >> 24u) & 0xFFu), _sc, _bi)), ACC); \
+        }
+
+        ACC_ROW(w0_b, 0u, acc0)
+        if (has1) ACC_ROW(w1_b, 1u, acc1)
+        if (has2) ACC_ROW(w2_b, 2u, acc2)
+        if (has3) ACC_ROW(w3_b, 3u, acc3)
+#undef ACC_ROW
+    }
+
+    float r0 = subgroupAdd(acc0);
+    float r1 = has1 ? subgroupAdd(acc1) : 0.0;
+    float r2 = has2 ? subgroupAdd(acc2) : 0.0;
+    float r3 = has3 ? subgroupAdd(acc3) : 0.0;
+
+    if (lane == 0u) {
+        store_el(m0 + 0u, s, r0);
+        if (has1) store_el(m0 + 1u, s, r1);
+        if (has2) store_el(m0 + 2u, s, r2);
+        if (has3) store_el(m0 + 3u, s, r3);
+    }
+}

@@ -1,0 +1,183 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Apple G13D High-Occupancy Long-Ctx Decode Attention Split-K PV GEMM + Reduce v3!
+// phase == 0 (Map): Full-256-dim tile (BM_Q=16, BN_D=256, BK_K=16), 256 threads = 8 subgroups (32 dims/sg -> 2 accums/sg)!
+//   - Reads P ONCE (2x less P bandwidth!), reads ALL 256 bytes of each V key contiguously (16 threads/key x 16B = 100% coalesced!)
+//   - Padded sV[16 * 264] (ZERO bank conflicts, 8.75 KiB SMEM -> 3 WGs/core!)
+//   - Dispatch: (1, 2 KV heads, num_splits), num_splits=72 -> 144 WGs (exact 3.00 WGs/core on 48 cores!)
+// phase == 1 (Reduce + l_part sum + Sigmoid Gate): sums num_splits partials / sum(l_part) * sigmoid(gate)!
+//   - Dispatch: (16 Q-heads, S, 1), local_size_x = 256 (1 thread per dim 0..255).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16BufRO {
+    float16_t v[];
+};
+
+layout(push_constant) uniform Params {
+    uint64_t p_addr;         // f16  [2, S*8, k_stride]
+    uint64_t v_cache_addr;   // i8   [2, max_ctx, 256] as uvec4[2, max_ctx, 16]
+    uint64_t qg_addr;        // bf16 [S, 16, 512] (gate in [256..511], or 0)
+    uint64_t l_part_addr;    // f32  [2, S*8, sm_splits]
+    uint64_t split_addr;     // f32  [S, 16, num_splits, 256]
+    uint64_t out_addr;       // bf16 [S, 16, 256]
+    uint64_t pos_addr;       // optional u32[1] dynamic pos0
+    uint pos0;
+    uint max_ctx;
+    uint S;                  // 1 or 2
+    uint k_stride;           // max_ctx (multiple of 32)
+    uint num_splits;         // 48 or 72 (48-core wave aligned!)
+    uint sm_splits;          // 16
+    uint phase;              // 0 = split-K PV map, 1 = reduce + l_part + sigmoid(gate)
+    uint _pad;
+} p;
+
+shared float16_t sP[16 * 16];  //   512 B: [Q=16, K=16] row-major
+shared float16_t sV[16 * 264]; // 8,448 B: [K=16, D=256] stride 264 (ZERO bank conflicts!)
+// Total = 8,960 B (8.75 KiB -> 3 WGs/core!)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+
+    if (p.phase == 1u) {
+        uint hq = gl_WorkGroupID.x; // 0..15
+        uint s  = gl_WorkGroupID.y; // 0..S-1
+        uint d  = tid;              // 0..255
+        uint hkv = hq >> 3u;
+        uint q_row = s * 8u + (hq & 7u);
+        uint q_rows_total = p.S * 8u;
+
+        F32BufRO sp_b = F32BufRO(p.split_addr);
+        uint base_part = (s * 16u + hq) * p.num_splits;
+        float acc = 0.0;
+        for (uint k = 0u; k < p.num_splits; ++k) {
+            acc += sp_b.v[(base_part + k) * 256u + d];
+        }
+        F32BufRO lp_b = F32BufRO(p.l_part_addr);
+        uint lp_base = (hkv * q_rows_total + q_row) * p.sm_splits;
+        float l_tot = 0.0;
+        for (uint j = 0u; j < p.sm_splits; ++j) {
+            l_tot += lp_b.v[lp_base + j];
+        }
+        float o_val = acc / max(l_tot, 1e-30);
+        if (p.qg_addr != 0ul) {
+            float g_val = bf16_to_f32(U16BufRO(p.qg_addr).v[s * 8192u + hq * 512u + 256u + d]);
+            o_val = o_val / (1.0 + exp(-g_val));
+        }
+        U16BufWO(p.out_addr).v[s * 4096u + hq * 256u + d] = f32_to_bf16(o_val);
+        return;
+    }
+
+    uint hkv = gl_WorkGroupID.y; // 0..1
+    uint sp  = gl_WorkGroupID.z; // 0..num_splits-1
+
+    uint base_pos = (p.pos_addr != 0ul) ? UintBufRO(p.pos_addr).v[0u] : p.pos0;
+    uint total_kv = base_pos + p.S;
+    uint pad_kv   = min(p.k_stride, (total_kv + 31u) & ~31u);
+    uint n_blk16  = pad_kv >> 4u;
+    uint blk_per_sp = (n_blk16 + p.num_splits - 1u) / p.num_splits;
+    uint b_start  = sp * blk_per_sp;
+    uint b_end    = min(b_start + blk_per_sp, n_blk16);
+
+    uint sg    = tid >> 5u;
+    uint lane  = tid & 31u;
+    uint sg_d0 = sg * 32u;
+    uint sg_d1 = sg_d0 + 16u;
+    uint q_rows_total = p.S * 8u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    if (b_start < b_end) {
+        // P load: 256 threads = 16 q_rows x 16 keys (1 float16_t/thread, 100% coalesced!)
+        uint p_r = tid >> 4u; // 0..15
+        uint p_k = tid & 15u; // 0..15
+        bool valid_p = (p_r < q_rows_total);
+        uint p_row_base = (hkv * q_rows_total + p_r) * p.k_stride;
+
+        // V load: 256 threads = 16 keys x 16 uvec4 (256 contiguous bytes/key = 100% coalesced!)
+        uint v_k   = tid >> 4u; // 0..15
+        uint v_d16 = tid & 15u; // 0..15
+        uint v_base_row = hkv * p.max_ctx;
+        uint sv_off = v_k * 264u + v_d16 * 16u;
+
+        F16BufRO   p_f16 = F16BufRO(p.p_addr);
+        Uvec4BufRO v_v4  = Uvec4BufRO(p.v_cache_addr);
+
+        for (uint b = b_start; b < b_end; ++b) {
+            uint kl0 = b << 4u;
+            sP[tid] = valid_p ? p_f16.v[p_row_base + kl0 + p_k] : float16_t(0.0);
+            {
+                uint kg = kl0 + v_k;
+                if (kg < total_kv) {
+                    uvec4 vv = v_v4.v[(v_base_row + kg) * 16u + v_d16];
+                    int w0 = int(vv.x), w1 = int(vv.y), w2 = int(vv.z), w3 = int(vv.w);
+                    sV[sv_off +  0u] = float16_t(bitfieldExtract(w0,  0, 8));
+                    sV[sv_off +  1u] = float16_t(bitfieldExtract(w0,  8, 8));
+                    sV[sv_off +  2u] = float16_t(bitfieldExtract(w0, 16, 8));
+                    sV[sv_off +  3u] = float16_t(bitfieldExtract(w0, 24, 8));
+                    sV[sv_off +  4u] = float16_t(bitfieldExtract(w1,  0, 8));
+                    sV[sv_off +  5u] = float16_t(bitfieldExtract(w1,  8, 8));
+                    sV[sv_off +  6u] = float16_t(bitfieldExtract(w1, 16, 8));
+                    sV[sv_off +  7u] = float16_t(bitfieldExtract(w1, 24, 8));
+                    sV[sv_off +  8u] = float16_t(bitfieldExtract(w2,  0, 8));
+                    sV[sv_off +  9u] = float16_t(bitfieldExtract(w2,  8, 8));
+                    sV[sv_off + 10u] = float16_t(bitfieldExtract(w2, 16, 8));
+                    sV[sv_off + 11u] = float16_t(bitfieldExtract(w2, 24, 8));
+                    sV[sv_off + 12u] = float16_t(bitfieldExtract(w3,  0, 8));
+                    sV[sv_off + 13u] = float16_t(bitfieldExtract(w3,  8, 8));
+                    sV[sv_off + 14u] = float16_t(bitfieldExtract(w3, 16, 8));
+                    sV[sv_off + 15u] = float16_t(bitfieldExtract(w3, 24, 8));
+                } else {
+                    for (uint i = 0u; i < 16u; ++i) sV[sv_off + i] = float16_t(0.0);
+                }
+            }
+            barrier();
+
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+            coopMatLoad(matA, sP, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matB, sV, sg_d0, 264u, gl_CooperativeMatrixLayoutRowMajor);
+            c0 = coopMatMulAdd(matA, matB, c0);
+            coopMatLoad(matB, sV, sg_d1, 264u, gl_CooperativeMatrixLayoutRowMajor);
+            c1 = coopMatMulAdd(matA, matB, c1);
+            barrier();
+        }
+    }
+
+    // Write [S, 16, num_splits, 256] partial sum (undoing 64x v_scale factor!)
+    const float INV_64 = 0.015625;
+    uint f_row = ((lane >> 4u) & 1u) * 4u + ((lane >> 1u) & 3u);
+    uint f_col = ((lane >> 3u) & 1u) * 4u + (lane & 1u) * 2u;
+    uint db0 = sg_d0 + f_col;
+    uint db1 = sg_d1 + f_col;
+    uint hq  = hkv * 8u + f_row;
+
+    F32BufWO sp_w = F32BufWO(p.split_addr);
+    uint p0 = ((0u * 16u + hq) * p.num_splits + sp) * 256u;
+    sp_w.v[p0 + db0 + 0u] = c0[0] * INV_64;
+    sp_w.v[p0 + db0 + 1u] = c0[1] * INV_64;
+    sp_w.v[p0 + db0 + 8u] = c0[2] * INV_64;
+    sp_w.v[p0 + db0 + 9u] = c0[3] * INV_64;
+    sp_w.v[p0 + db1 + 0u] = c1[0] * INV_64;
+    sp_w.v[p0 + db1 + 1u] = c1[1] * INV_64;
+    sp_w.v[p0 + db1 + 8u] = c1[2] * INV_64;
+    sp_w.v[p0 + db1 + 9u] = c1[3] * INV_64;
+    if (p.S > 1u) {
+        uint p1 = ((1u * 16u + hq) * p.num_splits + sp) * 256u;
+        sp_w.v[p1 + db0 + 0u] = c0[4] * INV_64;
+        sp_w.v[p1 + db0 + 1u] = c0[5] * INV_64;
+        sp_w.v[p1 + db0 + 8u] = c0[6] * INV_64;
+        sp_w.v[p1 + db0 + 9u] = c0[7] * INV_64;
+        sp_w.v[p1 + db1 + 0u] = c1[4] * INV_64;
+        sp_w.v[p1 + db1 + 1u] = c1[5] * INV_64;
+        sp_w.v[p1 + db1 + 8u] = c1[6] * INV_64;
+        sp_w.v[p1 + db1 + 9u] = c1[7] * INV_64;
+    }
+}

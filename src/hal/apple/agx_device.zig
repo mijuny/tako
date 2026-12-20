@@ -225,6 +225,74 @@ pub const InitOptions = struct {
     desktop_cushion_bytes: u64 = 4 * 1024 * 1024 * 1024,
 };
 
+pub const VaRange = struct {
+    start: u64,
+    len: u64,
+};
+
+/// 16 KiB-aligned GPU VA arena with mandatory trailing unmapped guard page per BO
+/// and neighbor-coalescing recycling of explicitly unmapped ranges.
+pub const VaArena = struct {
+    cursor: u64 = 0,
+    limit: u64 = 0,
+    free_list: std.ArrayListUnmanaged(VaRange) = .empty,
+
+    pub fn deinit(self: *VaArena, allocator: std.mem.Allocator) void {
+        self.free_list.deinit(allocator);
+    }
+
+    pub fn alloc(self: *VaArena, aligned: u64) AgxError!u64 {
+        const needed = std.math.add(u64, aligned, abi.UAT_PAGE_SIZE) catch return AgxError.VaSpaceExhausted;
+        for (self.free_list.items, 0..) |*r, idx| {
+            if (r.len >= needed) {
+                const va = r.start;
+                if (r.len == needed) {
+                    _ = self.free_list.orderedRemove(idx);
+                } else {
+                    r.start += needed;
+                    r.len -= needed;
+                }
+                return va;
+            }
+        }
+        const va = self.cursor;
+        const next_va = std.math.add(u64, va, needed) catch return AgxError.VaSpaceExhausted;
+        if (va + aligned > self.limit) return AgxError.VaSpaceExhausted;
+        self.cursor = next_va;
+        return va;
+    }
+
+    pub fn release(self: *VaArena, allocator: std.mem.Allocator, va: u64, aligned: u64) void {
+        const span = std.math.add(u64, aligned, abi.UAT_PAGE_SIZE) catch return;
+        if (va + span == self.cursor) {
+            self.cursor = va;
+            while (self.free_list.items.len > 0) {
+                const last = self.free_list.items[self.free_list.items.len - 1];
+                if (last.start + last.len == self.cursor) {
+                    self.cursor = last.start;
+                    _ = self.free_list.pop();
+                } else break;
+            }
+            return;
+        }
+        var pos: usize = 0;
+        while (pos < self.free_list.items.len and self.free_list.items[pos].start < va) : (pos += 1) {}
+        const merge_prev = (pos > 0 and self.free_list.items[pos - 1].start + self.free_list.items[pos - 1].len == va);
+        const merge_next = (pos < self.free_list.items.len and va + span == self.free_list.items[pos].start);
+        if (merge_prev and merge_next) {
+            self.free_list.items[pos - 1].len += span + self.free_list.items[pos].len;
+            _ = self.free_list.orderedRemove(pos);
+        } else if (merge_prev) {
+            self.free_list.items[pos - 1].len += span;
+        } else if (merge_next) {
+            self.free_list.items[pos].start = va;
+            self.free_list.items[pos].len += span;
+        } else {
+            self.free_list.insert(allocator, pos, .{ .start = va, .len = span }) catch {};
+        }
+    }
+};
+
 pub const AgxDevice = struct {
     allocator: std.mem.Allocator,
     fd: i32 = -1,
@@ -234,9 +302,9 @@ pub const AgxDevice = struct {
     vm_id: u32 = 0,
     queue_id: u32 = 0,
 
-    // Monotonic 16 KiB-aligned VA cursors with mandatory 16 KiB unmapped guard page after each BO.
-    usc_cursor: u64 = 0,
-    data_cursor: u64 = 0,
+    // 16 KiB-aligned VA arenas with mandatory 16 KiB unmapped guard page & free-list recycling.
+    usc_arena: VaArena = .{},
+    data_arena: VaArena = .{},
 
     // Memory accounting & live bind table
     uma_budget_bytes: u64 = 0,
@@ -329,8 +397,14 @@ pub const AgxDevice = struct {
             .layout = layout,
             .vm_id = vm_req.vm_id,
             .queue_id = q_req.queue_id,
-            .usc_cursor = layout.usc.start + abi.UAT_PAGE_SIZE, // leave page 0 of USC window unmapped (NULL trap)
-            .data_cursor = layout.data.start,
+            .usc_arena = .{
+                .cursor = layout.usc.start + abi.UAT_PAGE_SIZE, // leave page 0 of USC window unmapped (NULL trap)
+                .limit = layout.usc.end,
+            },
+            .data_arena = .{
+                .cursor = layout.data.start,
+                .limit = layout.data.end,
+            },
             .uma_budget_bytes = budget,
         };
         errdefer self.deinit();
@@ -418,12 +492,11 @@ pub const AgxDevice = struct {
             return AgxError.UmaBudgetExceeded;
         }
 
-        // Reserve VA with mandatory 16 KiB unmapped guard page after the BO.
-        const cursor_ptr = if (in_usc_window) &self.usc_cursor else &self.data_cursor;
-        const limit = if (in_usc_window) self.layout.usc.end else self.layout.data.end;
-        const va = cursor_ptr.*;
-        const next_va = std.math.add(u64, va, aligned + abi.UAT_PAGE_SIZE) catch return AgxError.VaSpaceExhausted;
-        if (va + aligned > limit) return AgxError.VaSpaceExhausted;
+        // Reserve VA with mandatory 16 KiB unmapped guard page after the BO (reuses freed ranges).
+        const arena = if (in_usc_window) &self.usc_arena else &self.data_arena;
+        const va = try arena.alloc(aligned);
+        var va_quarantined = false;
+        errdefer if (!va_quarantined) arena.release(self.allocator, va, aligned);
 
         var gem_flags: u32 = abi.DRM_ASAHI_GEM_VM_PRIVATE;
         if (writeback) gem_flags |= abi.DRM_ASAHI_GEM_WRITEBACK;
@@ -475,7 +548,10 @@ pub const AgxDevice = struct {
                 .stride = @sizeOf(abi.DrmAsahiGemBindOp),
                 .userptr = @intFromPtr(&unbind_op),
             };
-            _ = rawIoctl(self.fd, abi.DRM_IOCTL_ASAHI_VM_BIND, @intFromPtr(&ub));
+            if (rawIoctl(self.fd, abi.DRM_IOCTL_ASAHI_VM_BIND, @intFromPtr(&ub)) < 0) {
+                self.quarantined = true;
+                va_quarantined = true;
+            }
         }
 
         try self.live_binds.append(self.allocator, .{
@@ -486,7 +562,6 @@ pub const AgxDevice = struct {
             .gpu_writable = gpu_writable,
         });
 
-        cursor_ptr.* = next_va;
         self.uma_allocated_bytes += aligned;
         self.active_allocs += 1;
 
@@ -520,7 +595,13 @@ pub const AgxDevice = struct {
             .stride = @sizeOf(abi.DrmAsahiGemBindOp),
             .userptr = @intFromPtr(&unbind_op),
         };
-        _ = rawIoctl(self.fd, abi.DRM_IOCTL_ASAHI_VM_BIND, @intFromPtr(&ub));
+        const unbind_rc = rawIoctl(self.fd, abi.DRM_IOCTL_ASAHI_VM_BIND, @intFromPtr(&ub));
+        const unbind_ok = (unbind_rc >= 0);
+        if (!unbind_ok) {
+            // Quarantine on unexpected unbind failure; never recycle an uncertain VA!
+            self.quarantined = true;
+            return;
+        }
 
         if (buf.host_ptr) |p| {
             _ = linux.munmap(p, @intCast(buf.size));
@@ -534,6 +615,8 @@ pub const AgxDevice = struct {
                 break;
             }
         }
+        const arena = if (buf.in_usc_window) &self.usc_arena else &self.data_arena;
+        arena.release(self.allocator, buf.gpu_va, buf.size);
         self.uma_allocated_bytes -= buf.size;
         self.active_allocs -= 1;
         buf.* = .{};
@@ -615,12 +698,12 @@ pub const AgxDevice = struct {
         }
     }
 
-    /// Submit a pre-validated compute command buffer and wait with finite watchdog.
-    pub fn submitComputeAndWait(
+    /// Submit a pre-validated compute command buffer asynchronously without waiting.
+    /// Caller MUST wait on `out_syncobj` via `waitSyncobj` before reading GPU outputs or freeing BOs.
+    pub fn submitComputeAsync(
         self: *AgxDevice,
         cmdbuf: []const u8,
         out_syncobj: u32,
-        timeout_ns: u64,
     ) !void {
         if (self.quarantined) return AgxError.DeviceQuarantined;
         _ = try abi.validateComputeSubmitBuffer(
@@ -655,6 +738,16 @@ pub const AgxDevice = struct {
             self.quarantined = true;
             return AgxError.IoctlFailed;
         }
+    }
+
+    /// Submit a pre-validated compute command buffer and wait with finite watchdog.
+    pub fn submitComputeAndWait(
+        self: *AgxDevice,
+        cmdbuf: []const u8,
+        out_syncobj: u32,
+        timeout_ns: u64,
+    ) !void {
+        try self.submitComputeAsync(cmdbuf, out_syncobj);
         try self.waitSyncobj(out_syncobj, timeout_ns);
     }
 
@@ -674,7 +767,11 @@ pub const AgxDevice = struct {
     }
 
     pub fn deinitChecked(self: *AgxDevice) AgxError!void {
-        defer self.live_binds.deinit(self.allocator);
+        defer {
+            self.live_binds.deinit(self.allocator);
+            self.usc_arena.deinit(self.allocator);
+            self.data_arena.deinit(self.allocator);
+        }
         if (self.fd < 0) return;
 
         if (self.quarantined) {
@@ -724,3 +821,33 @@ pub const AgxDevice = struct {
         self.deinitChecked() catch {};
     }
 };
+
+test "VaArena recycles unmapped USC spans without exhaustion" {
+    const alloc = std.testing.allocator;
+    const page = abi.UAT_PAGE_SIZE;
+    var arena: VaArena = .{
+        .cursor = 0x10000_0000 + page,
+        .limit = 0x10000_0000 + 256 * page, // 4 MiB tiny window
+    };
+    defer arena.deinit(alloc);
+
+    // 10,000 repeated scratch-graph alloc/free cycles must never exhaust a 4 MiB window.
+    for (0..10_000) |_| {
+        const va = try arena.alloc(16 * page);
+        try std.testing.expectEqual(@as(u64, 0x10000_0000 + page), va);
+        arena.release(alloc, va, 16 * page);
+    }
+    try std.testing.expectEqual(@as(usize, 0), arena.free_list.items.len);
+
+    // Out-of-order release must coalesce adjacent spans and reclaim cursor cleanly.
+    const a = try arena.alloc(4 * page);
+    const b = try arena.alloc(8 * page);
+    const c = try arena.alloc(4 * page);
+    try std.testing.expectEqual(a + 5 * page, b); // 4 pages + 1 guard page
+    try std.testing.expectEqual(b + 9 * page, c); // 8 pages + 1 guard page
+    arena.release(alloc, a, 4 * page);
+    arena.release(alloc, c, 4 * page);
+    arena.release(alloc, b, 8 * page);
+    try std.testing.expectEqual(@as(u64, 0x10000_0000 + page), arena.cursor);
+    try std.testing.expectEqual(@as(usize, 0), arena.free_list.items.len);
+}

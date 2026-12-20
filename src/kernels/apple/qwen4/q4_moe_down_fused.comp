@@ -1,0 +1,106 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Qwen4 Super-Fused MoE Down-Proj (all 8 experts) + Weighted Combine + Shared Expert + HC Inject!
+// Eliminates ALL 40 moe_down_combine(phase=1) dispatches + ALL 40 barriers + moe_down_tmp DRAM traffic!
+// Cuts 4,096 WGs -> 512 WGs (8 WGs/core on 64-core G13D); BIT-IDENTICAL to 2-phase moe_down_combine!
+// Dispatch: (ceil(M / 4), S, 1) = (512, S, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t mid_addr;       // bf16 [S, 8, 512]
+    uint64_t w_addr;         // u32  [256, 2048, 64] (affine4 g=64)
+    uint64_t s_addr;         // bf16 [256, 2048, 8]
+    uint64_t b_addr;         // bf16 [256, 2048, 8]
+    uint64_t idx_addr;       // u32  [S, 8]
+    uint64_t rw_addr;        // f32  [S, 8]
+    uint64_t sh_out_addr;    // bf16 [S, 2048]
+    uint64_t sh_egate_addr;  // bf16 [S, 1]
+    uint64_t hc_inject_addr; // f32  [S, 4]
+    uint64_t hyper_addr;     // bf16 [S, 4, 2048] (RW!)
+    uint M;                  // 2048
+    uint K;                  // 512
+} p;
+
+void main() {
+    uint m = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint s = gl_WorkGroupID.y;
+    if (m >= p.M) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint wpr = p.K >> 3u;   // 64 uvec4/row
+    uint gpr = p.K >> 6u;   // 8 groups/row
+    uint g = lane >> 2u;    // 0..7
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.mid_addr);
+    Uvec2BufRO w_v2 = Uvec2BufRO(p.w_addr);
+    U16BufRO s_b = U16BufRO(p.s_addr);
+    U16BufRO b_b = U16BufRO(p.b_addr);
+    UintBufRO idx_b = UintBufRO(p.idx_addr);
+    F32BufRO rw_b = F32BufRO(p.rw_addr);
+
+    float routed_acc = 0.0;
+    uint base_sk = s * 8u;
+    for (uint k = 0u; k < 8u; ++k) {
+        uint sk = base_sk + k;
+        uint expert = idx_b.v[sk];
+        uint row = expert * p.M + m;
+
+        uvec2 pw = w_v2.v[row * 32u + lane];
+        float sc = bf16_to_f32(s_b.v[row * gpr + g]);
+        float bi = bf16_to_f32(b_b.v[row * gpr + g]);
+
+        uint xb = sk * wpr + lane * 2u;
+        uvec4 xa = x_v4.v[xb + 0u];
+        float x0 = uintBitsToFloat(xa.x << 16u);
+        float x1 = uintBitsToFloat(xa.x & 0xFFFF0000u);
+        float x2 = uintBitsToFloat(xa.y << 16u);
+        float x3 = uintBitsToFloat(xa.y & 0xFFFF0000u);
+        float x4 = uintBitsToFloat(xa.z << 16u);
+        float x5 = uintBitsToFloat(xa.z & 0xFFFF0000u);
+        float x6 = uintBitsToFloat(xa.w << 16u);
+        float x7 = uintBitsToFloat(xa.w & 0xFFFF0000u);
+        float dot = x0 * float((pw.x >>  0u) & 0xFu) + x1 * float((pw.x >>  4u) & 0xFu)
+                  + x2 * float((pw.x >>  8u) & 0xFu) + x3 * float((pw.x >> 12u) & 0xFu)
+                  + x4 * float((pw.x >> 16u) & 0xFu) + x5 * float((pw.x >> 20u) & 0xFu)
+                  + x6 * float((pw.x >> 24u) & 0xFu) + x7 * float((pw.x >> 28u) & 0xFu);
+        float xsum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+
+        uvec4 xb_v = x_v4.v[xb + 1u];
+        x0 = uintBitsToFloat(xb_v.x << 16u);
+        x1 = uintBitsToFloat(xb_v.x & 0xFFFF0000u);
+        x2 = uintBitsToFloat(xb_v.y << 16u);
+        x3 = uintBitsToFloat(xb_v.y & 0xFFFF0000u);
+        x4 = uintBitsToFloat(xb_v.z << 16u);
+        x5 = uintBitsToFloat(xb_v.z & 0xFFFF0000u);
+        x6 = uintBitsToFloat(xb_v.w << 16u);
+        x7 = uintBitsToFloat(xb_v.w & 0xFFFF0000u);
+        dot = (((((((dot + x0 * float((pw.y >>  0u) & 0xFu)) + x1 * float((pw.y >>  4u) & 0xFu))
+                         + x2 * float((pw.y >>  8u) & 0xFu)) + x3 * float((pw.y >> 12u) & 0xFu))
+                         + x4 * float((pw.y >> 16u) & 0xFu)) + x5 * float((pw.y >> 20u) & 0xFu))
+                         + x6 * float((pw.y >> 24u) & 0xFu)) + x7 * float((pw.y >> 28u) & 0xFu);
+        xsum += (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+
+        float val_k = subgroupAdd(fma(dot, sc, xsum * bi));
+        if (lane == 0u) {
+            routed_acc = fma(bf16_to_f32(f32_to_bf16(val_k)), rw_b.v[sk], routed_acc);
+        }
+    }
+
+    if (lane == 0u) {
+        float routed = bf16_to_f32(f32_to_bf16(routed_acc));
+        float sg_logit = bf16_to_f32(U16BufRO(p.sh_egate_addr).v[s]);
+        float sg = 1.0 / (1.0 + exp(-sg_logit));
+        float sh_val = bf16_to_f32(U16BufRO(p.sh_out_addr).v[s * p.M + m]);
+        float mlp_out = bf16_to_f32(f32_to_bf16(fma(sg, sh_val, routed)));
+
+        F32BufRO inj = F32BufRO(p.hc_inject_addr);
+        U16BufRW hyp = U16BufRW(p.hyper_addr);
+        uint h_base = s * (4u * p.M) + m;
+        for (uint c = 0u; c < 4u; ++c) {
+            float hv = bf16_to_f32(hyp.v[h_base + c * p.M]);
+            hyp.v[h_base + c * p.M] = f32_to_bf16(fma(mlp_out, inj.v[s * 4u + c], hv));
+        }
+    }
+}

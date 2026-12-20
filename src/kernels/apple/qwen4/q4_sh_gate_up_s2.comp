@@ -1,0 +1,157 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Pair-Batched Shared Expert Affine8 (g=128) Gate + Up + SiLU*Up (all even S = 2,4,6,8,16)!
+// 128-bit Uvec4BufRO weight loads + 1x unpack for BOTH s0 and s0+1!
+// Dispatch: (ceil(H / 4), S / 2, 1) = (128, S / 2, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;   // bf16 [2, K] (K=2048)
+    uint64_t gw_addr;  // u32  [H, K/4] (affine8 g=128)
+    uint64_t gs_addr;  // bf16 [H, K/128]
+    uint64_t gb_addr;  // bf16 [H, K/128]
+    uint64_t uw_addr;  // u32  [H, K/4]
+    uint64_t us_addr;  // bf16 [H, K/128]
+    uint64_t ub_addr;  // bf16 [H, K/128]
+    uint64_t out_addr; // bf16 [2, H] (H=512)
+    uint H;
+    uint K;
+} p;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (row >= p.H) return;
+
+    uint s0 = gl_WorkGroupID.y * 2u;
+    uint lane = gl_SubgroupInvocationID;
+    uint v4w_per_row = p.K >> 4u;
+    uint v4x_per_row = p.K >> 3u;
+    uint x_base0 = s0 * v4x_per_row;
+    uint x_base1 = x_base0 + v4x_per_row;
+    uint groups_per_row = v4w_per_row >> 3u;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO gw_v4 = Uvec4BufRO(p.gw_addr);
+    U16BufRO gs_b = U16BufRO(p.gs_addr);
+    U16BufRO gb_b = U16BufRO(p.gb_addr);
+    Uvec4BufRO uw_v4 = Uvec4BufRO(p.uw_addr);
+    U16BufRO us_b = U16BufRO(p.us_addr);
+    U16BufRO ub_b = U16BufRO(p.ub_addr);
+
+    uint w_base = row * v4w_per_row;
+    uint g_base = row * groups_per_row;
+
+    float ag0 = 0.0, au0 = 0.0;
+    float ag1 = 0.0, au1 = 0.0;
+    for (uint vi = lane; vi < v4w_per_row; vi += 32u) {
+        uint g = vi >> 3u;
+        uvec4 gw = gw_v4.v[w_base + vi];
+        uvec4 uw = uw_v4.v[w_base + vi];
+        float sc_g = bf16_to_f32(gs_b.v[g_base + g]);
+        float bi_g = bf16_to_f32(gb_b.v[g_base + g]);
+        float sc_u = bf16_to_f32(us_b.v[g_base + g]);
+        float bi_u = bf16_to_f32(ub_b.v[g_base + g]);
+
+        uint xi = vi << 1u;
+        float dg0 = 0.0, dg1 = 0.0, du0 = 0.0, du1 = 0.0;
+        float asum = 0.0, bsum = 0.0;
+
+        // First 8 elements (gw.xy, uw.xy)
+        {
+            uvec4 xv0 = x_v4.v[x_base0 + xi];
+            float a0 = uintBitsToFloat((xv0.x & 0xFFFFu) << 16u);
+            float a1 = uintBitsToFloat(xv0.x & 0xFFFF0000u);
+            float a2 = uintBitsToFloat((xv0.y & 0xFFFFu) << 16u);
+            float a3 = uintBitsToFloat(xv0.y & 0xFFFF0000u);
+            float a4 = uintBitsToFloat((xv0.z & 0xFFFFu) << 16u);
+            float a5 = uintBitsToFloat(xv0.z & 0xFFFF0000u);
+            float a6 = uintBitsToFloat((xv0.w & 0xFFFFu) << 16u);
+            float a7 = uintBitsToFloat(xv0.w & 0xFFFF0000u);
+            asum = (a0 + a1 + a2 + a3) + (a4 + a5 + a6 + a7);
+
+            uvec4 xv1 = x_v4.v[x_base1 + xi];
+            float b0 = uintBitsToFloat((xv1.x & 0xFFFFu) << 16u);
+            float b1 = uintBitsToFloat(xv1.x & 0xFFFF0000u);
+            float b2 = uintBitsToFloat((xv1.y & 0xFFFFu) << 16u);
+            float b3 = uintBitsToFloat(xv1.y & 0xFFFF0000u);
+            float b4 = uintBitsToFloat((xv1.z & 0xFFFFu) << 16u);
+            float b5 = uintBitsToFloat(xv1.z & 0xFFFF0000u);
+            float b6 = uintBitsToFloat((xv1.w & 0xFFFFu) << 16u);
+            float b7 = uintBitsToFloat(xv1.w & 0xFFFF0000u);
+            bsum = (b0 + b1 + b2 + b3) + (b4 + b5 + b6 + b7);
+
+            float w0 = float((gw.x >>  0u) & 0xFFu), w1 = float((gw.x >>  8u) & 0xFFu);
+            float w2 = float((gw.x >> 16u) & 0xFFu), w3 = float((gw.x >> 24u) & 0xFFu);
+            float w4 = float((gw.y >>  0u) & 0xFFu), w5 = float((gw.y >>  8u) & 0xFFu);
+            float w6 = float((gw.y >> 16u) & 0xFFu), w7 = float((gw.y >> 24u) & 0xFFu);
+            dg0 = a0*w0 + a1*w1 + a2*w2 + a3*w3 + a4*w4 + a5*w5 + a6*w6 + a7*w7;
+            dg1 = b0*w0 + b1*w1 + b2*w2 + b3*w3 + b4*w4 + b5*w5 + b6*w6 + b7*w7;
+
+            w0 = float((uw.x >>  0u) & 0xFFu); w1 = float((uw.x >>  8u) & 0xFFu);
+            w2 = float((uw.x >> 16u) & 0xFFu); w3 = float((uw.x >> 24u) & 0xFFu);
+            w4 = float((uw.y >>  0u) & 0xFFu); w5 = float((uw.y >>  8u) & 0xFFu);
+            w6 = float((uw.y >> 16u) & 0xFFu); w7 = float((uw.y >> 24u) & 0xFFu);
+            du0 = a0*w0 + a1*w1 + a2*w2 + a3*w3 + a4*w4 + a5*w5 + a6*w6 + a7*w7;
+            du1 = b0*w0 + b1*w1 + b2*w2 + b3*w3 + b4*w4 + b5*w5 + b6*w6 + b7*w7;
+        }
+        // Second 8 elements (gw.zw, uw.zw)
+        {
+            uvec4 xv0 = x_v4.v[x_base0 + xi + 1u];
+            float a0 = uintBitsToFloat((xv0.x & 0xFFFFu) << 16u);
+            float a1 = uintBitsToFloat(xv0.x & 0xFFFF0000u);
+            float a2 = uintBitsToFloat((xv0.y & 0xFFFFu) << 16u);
+            float a3 = uintBitsToFloat(xv0.y & 0xFFFF0000u);
+            float a4 = uintBitsToFloat((xv0.z & 0xFFFFu) << 16u);
+            float a5 = uintBitsToFloat(xv0.z & 0xFFFF0000u);
+            float a6 = uintBitsToFloat((xv0.w & 0xFFFFu) << 16u);
+            float a7 = uintBitsToFloat(xv0.w & 0xFFFF0000u);
+            asum += (a0 + a1 + a2 + a3) + (a4 + a5 + a6 + a7);
+
+            uvec4 xv1 = x_v4.v[x_base1 + xi + 1u];
+            float b0 = uintBitsToFloat((xv1.x & 0xFFFFu) << 16u);
+            float b1 = uintBitsToFloat(xv1.x & 0xFFFF0000u);
+            float b2 = uintBitsToFloat((xv1.y & 0xFFFFu) << 16u);
+            float b3 = uintBitsToFloat(xv1.y & 0xFFFF0000u);
+            float b4 = uintBitsToFloat((xv1.z & 0xFFFFu) << 16u);
+            float b5 = uintBitsToFloat(xv1.z & 0xFFFF0000u);
+            float b6 = uintBitsToFloat((xv1.w & 0xFFFFu) << 16u);
+            float b7 = uintBitsToFloat(xv1.w & 0xFFFF0000u);
+            bsum += (b0 + b1 + b2 + b3) + (b4 + b5 + b6 + b7);
+
+            float w0 = float((gw.z >>  0u) & 0xFFu), w1 = float((gw.z >>  8u) & 0xFFu);
+            float w2 = float((gw.z >> 16u) & 0xFFu), w3 = float((gw.z >> 24u) & 0xFFu);
+            float w4 = float((gw.w >>  0u) & 0xFFu), w5 = float((gw.w >>  8u) & 0xFFu);
+            float w6 = float((gw.w >> 16u) & 0xFFu), w7 = float((gw.w >> 24u) & 0xFFu);
+            dg0 += a0*w0 + a1*w1 + a2*w2 + a3*w3 + a4*w4 + a5*w5 + a6*w6 + a7*w7;
+            dg1 += b0*w0 + b1*w1 + b2*w2 + b3*w3 + b4*w4 + b5*w5 + b6*w6 + b7*w7;
+
+            w0 = float((uw.z >>  0u) & 0xFFu); w1 = float((uw.z >>  8u) & 0xFFu);
+            w2 = float((uw.z >> 16u) & 0xFFu); w3 = float((uw.z >> 24u) & 0xFFu);
+            w4 = float((uw.w >>  0u) & 0xFFu); w5 = float((uw.w >>  8u) & 0xFFu);
+            w6 = float((uw.w >> 16u) & 0xFFu); w7 = float((uw.w >> 24u) & 0xFFu);
+            du0 += a0*w0 + a1*w1 + a2*w2 + a3*w3 + a4*w4 + a5*w5 + a6*w6 + a7*w7;
+            du1 += b0*w0 + b1*w1 + b2*w2 + b3*w3 + b4*w4 + b5*w5 + b6*w6 + b7*w7;
+        }
+
+        ag0 = fma(dg0, sc_g, fma(asum, bi_g, ag0));
+        ag1 = fma(dg1, sc_g, fma(bsum, bi_g, ag1));
+        au0 = fma(du0, sc_u, fma(asum, bi_u, au0));
+        au1 = fma(du1, sc_u, fma(bsum, bi_u, au1));
+    }
+
+    float gv0 = subgroupAdd(ag0);
+    float uv0 = subgroupAdd(au0);
+    float gv1 = subgroupAdd(ag1);
+    float uv1 = subgroupAdd(au1);
+    if (lane == 0u) {
+        U16BufWO ob = U16BufWO(p.out_addr);
+        float gf0 = bf16_to_f32(f32_to_bf16(gv0));
+        float uf0 = bf16_to_f32(f32_to_bf16(uv0));
+        ob.v[s0 * p.H + row] = f32_to_bf16((gf0 / (1.0 + exp(-gf0))) * uf0);
+        float gf1 = bf16_to_f32(f32_to_bf16(gv1));
+        float uf1 = bf16_to_f32(f32_to_bf16(uv1));
+        ob.v[(s0 + 1u) * p.H + row] = f32_to_bf16((gf1 / (1.0 + exp(-gf1))) * uf1);
+    }
+}

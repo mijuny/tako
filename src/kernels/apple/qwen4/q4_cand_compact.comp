@@ -1,0 +1,77 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA 64-Core Vectorized GPU Candidate Compaction for Fast Temperature / Top-K / Top-P Sampling!
+// Runs immediately after qwen4_argmax_fast (logits are hot in L2 -> ~0.025 ms on 64 cores!).
+// Compacts all tokens with `logit >= max_val[s] - delta` into <= max_cands (512) {id, val} pairs,
+// cutting CPU sampling reads from 496 KB/slot (248,320 bf16) down to ~200 bytes (~20-50 candidates)!
+// Dispatch: (64, S, 1), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t logits_bf16;    // bf16 [S, vocab]
+    uint64_t out_val_addr;   // f32  [S] (max logit from qwen4_argmax_fast)
+    uint64_t cand_cnt_addr;  // u32  [S] (RW atomic counter, zeroed by argmax_fast phase=1)
+    uint64_t cand_ids_addr;  // u32  [S, max_cands]
+    uint64_t cand_vals_addr; // f32  [S, max_cands]
+    uint vocab_size;         // 248320 (multiple of 8)
+    uint max_cands;          // 512
+    float delta;             // threshold window below max_val (e.g. max(10.0, 14.0 * temp))
+    uint _pad0;
+    uint64_t delta_addr;     // optional f32[1] dynamic delta for cached replay graphs
+} p;
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+
+    float dval = (p.delta_addr != 0ul) ? F32BufRO(p.delta_addr).v[0u] : p.delta;
+    if (dval <= 0.0) return;
+    float thresh = F32BufRO(p.out_val_addr).v[s] - dval;
+    uint v4_vocab = p.vocab_size >> 3u;
+    uint base_v4 = s * v4_vocab;
+    uint cand_base = s * p.max_cands;
+
+    Uvec4BufRO in_v4 = Uvec4BufRO(p.logits_bf16);
+    UintBufRW cnt_buf = UintBufRW(p.cand_cnt_addr);
+    UintBufWO ids_out = UintBufWO(p.cand_ids_addr);
+    F32BufWO vals_out = F32BufWO(p.cand_vals_addr);
+
+    uint stride = 64u * 256u;
+    for (uint vi = wg * 256u + tid; vi < v4_vocab; vi += stride) {
+        uvec4 xv = in_v4.v[base_v4 + vi];
+        uint i0 = vi << 3u;
+        float f0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+        float f1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+        float f2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+        float f3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+        float f4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u);
+        float f5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+        float f6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u);
+        float f7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+
+        // Quick 8-way reject: >99.95% of threads skip all atomics completely!
+        float hi = max(max(max(f0, f1), max(f2, f3)), max(max(f4, f5), max(f6, f7)));
+        if (hi < thresh) continue;
+
+#define EMIT_CAND(VAL, OFF) \
+        if ((VAL) >= thresh) { \
+            uint idx = atomicAdd(cnt_buf.v[s], 1u); \
+            if (idx < p.max_cands) { \
+                ids_out.v[cand_base + idx] = i0 + (OFF); \
+                vals_out.v[cand_base + idx] = (VAL); \
+            } \
+        }
+        EMIT_CAND(f0, 0u)
+        EMIT_CAND(f1, 1u)
+        EMIT_CAND(f2, 2u)
+        EMIT_CAND(f3, 3u)
+        EMIT_CAND(f4, 4u)
+        EMIT_CAND(f5, 5u)
+        EMIT_CAND(f6, 6u)
+        EMIT_CAND(f7, 7u)
+#undef EMIT_CAND
+    }
+}

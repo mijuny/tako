@@ -1,0 +1,50 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA 8-bit Affine Embedding Gather + Optional 4x Hyper-Connection Tile (S = 1..16!)
+// Dispatch: (S, 1, 1) with local_size_x = 256
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t w_addr;       // uint32 [vocab, dim/4]
+    uint64_t s_addr;       // bf16 [vocab, dim/group_size]
+    uint64_t b_addr;       // bf16 [vocab, dim/group_size]
+    uint64_t out_bf16;     // bf16 [S, tile_count, dim]
+    uint64_t tok_ids_addr; // u32 [S] (0 to use scalar tok_id)
+    uint tok_id;
+    uint dim;              // 2048
+    uint group_size;       // 64
+    uint tile_count;       // 4 for Qwen4 HC init, 1 for plain embed (e.g. DFlash2/MTP)
+} p;
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint tok = (p.tok_ids_addr != 0ul) ? UintBufRO(p.tok_ids_addr).v[s] : p.tok_id;
+
+    uint words_per_row = p.dim >> 2u;
+    uint groups_per_row = p.dim / p.group_size;
+
+    UintBufRO w_buf = UintBufRO(p.w_addr);
+    U16BufRO s_buf = U16BufRO(p.s_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+    U16BufWO ob = U16BufWO(p.out_bf16);
+
+    uint w_base = tok * words_per_row;
+    uint g_base = tok * groups_per_row;
+    uint out_s_base = s * p.tile_count * p.dim;
+
+    for (uint i = tid; i < p.dim; i += 256u) {
+        uint wi = i >> 2u;
+        uint shift = (i & 3u) * 8u;
+        uint q = (w_buf.v[w_base + wi] >> shift) & 0xFFu;
+        uint g = i / p.group_size;
+        float sc = bf16_to_f32(s_buf.v[g_base + g]);
+        float bi = bf16_to_f32(b_buf.v[g_base + g]);
+        uint16_t val = f32_to_bf16(fma(float(q), sc, bi));
+        for (uint c = 0u; c < p.tile_count; ++c) {
+            ob.v[out_s_base + c * p.dim + i] = val;
+        }
+    }
+}

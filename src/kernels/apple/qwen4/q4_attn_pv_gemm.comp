@@ -1,0 +1,191 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Apple G13D Pure Hardware Cooperative-Matrix PV GEMM (BM_Q=128, BN_D=64, BK_K=32)!
+// Consumes pre-computed FP16 P = exp2((s-m)*LOG2E)*(v_scale*64) from q4_attn_softmax (ZERO exp, ZERO shuffles!),
+// runs pure 128x64x32 coopmat GEMM with DIRECT-REGISTER epilogue (ZERO sOut, ZERO epilogue barriers!):
+// - 512 threads = 16 subgroups (4 along Q x 4 along D; 2 accumulators/sg -> <=96 GPRs, 12,288 B SMEM, 0 spills!)
+// - Per thread per BK=32 step: 1x uvec4 load of P (8 halfs) + 1x uint load of V (4 int8s)!
+// Dispatch: (4, ceil(S * 8 / 128), 2), local_size_x = 512.
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16Vec4BufRO {
+    f16vec4 v[];
+};
+
+layout(push_constant) uniform Params {
+    uint64_t p_addr;         // f16  [2, S*8, k_stride] (pre-scaled by v_scale*64, zero-padded to mult of 32!)
+    uint64_t v_cache_addr;   // i8   [2, max_ctx, 256] as u32[2, max_ctx, 64]
+    uint64_t qg_addr;        // bf16 [S, 16, 512] (gate in [256..511], or 0)
+    uint64_t o_acc_addr;     // f32  [S, 16, 256]
+    uint64_t ml_addr;        // f32  [2, S*8, 2] (updated m, l from q4_attn_softmax!)
+    uint64_t alpha_addr;     // f32  [2, S*8]    (alpha from q4_attn_softmax!)
+    uint64_t out_addr;       // bf16 [S, 16, 256]
+    uint pos0;
+    uint max_ctx;
+    uint S;
+    uint k_start;            // 0 = first super-tile
+    uint k_len;              // <= 1024
+    uint k_stride;           // 1024 (multiple of 32)
+    uint is_last;            // 1 = normalize by 1/l, apply sigmoid(gate), write out_addr
+} p;
+
+shared float16_t sP[128 * 32]; // 8,192 B: [Q=128, K=32] row-major
+shared float16_t sV[32 * 64];  // 4,096 B: [K=32, D=64] row-major
+// Total = 12,288 B (12.0 KiB <= 16 KiB -> 2 WGs/core! ZERO sOut, ZERO epilogue barriers!)
+
+void main() {
+    uint d0  = gl_WorkGroupID.x * 64u;  // 0, 64, 128, 192
+    uint q0  = gl_WorkGroupID.y * 128u;
+    uint hkv = gl_WorkGroupID.z;        // 0..1
+    uint q_rows_total = p.S * 8u;
+    if (q0 >= q_rows_total) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;   // 0..15
+    uint lane = tid & 31u; // 0..31
+
+    // 16 subgroups: 4 along Q (32 rows each -> c0, c1) x 4 along D (16 dims each)
+    uint sg_q = (sg >> 2u) * 32u; // 0, 32, 64, 96
+    uint sg_d = (sg & 3u) * 16u;  // 0, 16, 32, 48
+
+    uint max_q_row = min(q0 + 127u, q_rows_total - 1u);
+    uint max_s_idx = max_q_row >> 3u;
+    uint max_valid_k = (p.pos0 + max_s_idx + 1u > p.k_start)
+        ? min(p.k_len, (p.pos0 + max_s_idx + 1u) - p.k_start)
+        : 0u;
+
+    uint p_q_loc = tid >> 2u; // 0..127
+    uint p_k8    = tid & 3u;  // 0..3 (8 halfs = 1 uvec4)
+    uint gp_row  = q0 + p_q_loc;
+    bool valid_p = (gp_row < q_rows_total);
+    uint p_v4_row = ((hkv * q_rows_total + gp_row) * p.k_stride) >> 2u;
+
+    uint v_k_loc = tid >> 4u; // 0..31 (32 keys)
+    uint v_d4    = tid & 15u; // 0..15 (16 x 4 = 64 dims)
+    uint d0_u32  = d0 >> 2u;  // 0, 16, 32, 48
+    uint v_base_row = hkv * p.max_ctx;
+
+    F16Vec4BufRO p_hv4 = F16Vec4BufRO(p.p_addr);
+    UintBufRO v_u32 = UintBufRO(p.v_cache_addr);
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    // Pure GEMM loop: ZERO exp, ZERO shuffles, ZERO scale reads, ZERO f16->f32->f16!
+    [[dont_unroll]] for (uint kl0 = 0u; kl0 < max_valid_k; kl0 += 32u) {
+        // Load sP[128, 32]: 2x f16vec4 = 8 native FP16s per thread!
+        {
+            uint sp_base = p_q_loc * 32u + p_k8 * 8u;
+            if (valid_p) {
+                uint p_idx = p_v4_row + (kl0 >> 2u) + p_k8 * 2u;
+                f16vec4 ha = p_hv4.v[p_idx + 0u];
+                f16vec4 hb = p_hv4.v[p_idx + 1u];
+                sP[sp_base + 0u] = ha.x;
+                sP[sp_base + 1u] = ha.y;
+                sP[sp_base + 2u] = ha.z;
+                sP[sp_base + 3u] = ha.w;
+                sP[sp_base + 4u] = hb.x;
+                sP[sp_base + 5u] = hb.y;
+                sP[sp_base + 6u] = hb.z;
+                sP[sp_base + 7u] = hb.w;
+            } else {
+                for (uint i = 0u; i < 8u; ++i) sP[sp_base + i] = float16_t(0.0);
+            }
+        }
+        // Load sV[32, 64]: 1x uint = 4 int8s per thread!
+        {
+            uint kl = kl0 + v_k_loc;
+            uint sv_base = v_k_loc * 64u + v_d4 * 4u;
+            if (kl < max_valid_k) {
+                int w = int(v_u32.v[(v_base_row + p.k_start + kl) * 64u + d0_u32 + v_d4]);
+                sV[sv_base + 0u] = float16_t(bitfieldExtract(w,  0, 8));
+                sV[sv_base + 1u] = float16_t(bitfieldExtract(w,  8, 8));
+                sV[sv_base + 2u] = float16_t(bitfieldExtract(w, 16, 8));
+                sV[sv_base + 3u] = float16_t(bitfieldExtract(w, 24, 8));
+            } else {
+                sV[sv_base + 0u] = float16_t(0.0);
+                sV[sv_base + 1u] = float16_t(0.0);
+                sV[sv_base + 2u] = float16_t(0.0);
+                sV[sv_base + 3u] = float16_t(0.0);
+            }
+        }
+        barrier();
+
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+        coopMatLoad(matB, sV,  0u * 64u + sg_d, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matA, sP, (sg_q +  0u) * 32u +  0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        c0 = coopMatMulAdd(matA, matB, c0);
+        coopMatLoad(matA, sP, (sg_q + 16u) * 32u +  0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        c1 = coopMatMulAdd(matA, matB, c1);
+        coopMatLoad(matB, sV, 16u * 64u + sg_d, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matA, sP, (sg_q +  0u) * 32u + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        c0 = coopMatMulAdd(matA, matB, c0);
+        coopMatLoad(matA, sP, (sg_q + 16u) * 32u + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        c1 = coopMatMulAdd(matA, matB, c1);
+        barrier();
+    }
+
+    // Direct-register Apple G13D epilogue: ZERO sOut, ZERO epilogue barriers!
+    uint f_row = ((lane >> 4u) & 1u) * 4u + ((lane >> 1u) & 3u); // 0..7
+    uint f_col = ((lane >> 3u) & 1u) * 4u + (lane & 1u) * 2u;    // 0, 2, 4, 6
+    uint d_a = d0 + sg_d + f_col;
+    uint d_b = d_a + 8u;
+
+    F32BufRW o_acc = F32BufRW(p.o_acc_addr);
+    F32BufRO alpha_b = F32BufRO(p.alpha_addr);
+    F32BufRO ml_b = F32BufRO(p.ml_addr);
+    U16BufRO qg_b = U16BufRO(p.qg_addr);
+    U16BufWO out_b = U16BufWO(p.out_addr);
+    uint hkv_row_off = hkv * q_rows_total;
+
+#define WRITE_EL(QROW, S_TOK, HQ, DIDX, VAL, ALPH, INVL) { \
+        uint _oidx = (S_TOK) * 4096u + (HQ) * 256u + (DIDX); \
+        float _v = (VAL) * (1.0 / 64.0); \
+        if (p.k_start > 0u) _v += o_acc.v[_oidx] * (ALPH); \
+        if (p.is_last == 0u) { \
+            o_acc.v[_oidx] = _v; \
+        } else { \
+            float _o = _v * (INVL); \
+            if (p.qg_addr != 0ul) { \
+                float _g = bf16_to_f32(qg_b.v[(S_TOK) * 8192u + (HQ) * 512u + 256u + (DIDX)]); \
+                _o = _o / (1.0 + exp(-_g)); \
+            } \
+            out_b.v[_oidx] = f32_to_bf16(_o); \
+        } \
+    }
+
+#define WRITE_ROW(QROW, V0, V1, V2, V3) { \
+        if ((QROW) < q_rows_total) { \
+            uint _st = (QROW) >> 3u; \
+            uint _hq = hkv * 8u + ((QROW) & 7u); \
+            uint _hr = hkv_row_off + (QROW); \
+            float _al = (p.k_start > 0u) ? alpha_b.v[_hr] : 0.0; \
+            float _il = (p.is_last != 0u) ? (1.0 / max(ml_b.v[_hr * 2u + 1u], 1e-30)) : 0.0; \
+            WRITE_EL(QROW, _st, _hq, d_a + 0u, V0, _al, _il) \
+            WRITE_EL(QROW, _st, _hq, d_a + 1u, V1, _al, _il) \
+            WRITE_EL(QROW, _st, _hq, d_b + 0u, V2, _al, _il) \
+            WRITE_EL(QROW, _st, _hq, d_b + 1u, V3, _al, _il) \
+        } \
+    }
+
+    uint r0 = q0 + sg_q + f_row;
+    uint r1 = r0 + 8u;
+    uint r2 = r0 + 16u;
+    uint r3 = r0 + 24u;
+
+    WRITE_ROW(r0, c0[0], c0[1], c0[2], c0[3])
+    WRITE_ROW(r1, c0[4], c0[5], c0[6], c0[7])
+    WRITE_ROW(r2, c1[0], c1[1], c1[2], c1[3])
+    WRITE_ROW(r3, c1[4], c1[5], c1[6], c1[7])
+#undef WRITE_ROW
+#undef WRITE_EL
+}

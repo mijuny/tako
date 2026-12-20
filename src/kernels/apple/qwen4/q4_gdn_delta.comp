@@ -1,0 +1,249 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Fused Multi-Token S=1..512 Qwen4 GatedDeltaNet Recurrence (4 dv rows/subgroup, 128-bit Vec4BufRW state!)
+// Each subgroup (32 lanes) owns 4 consecutive (hv, dv0..dv0+3) rows of state[32, 128, 128] in 4 vec4 registers!
+// 128-bit Vec4BufRW cuts 60 MB state loads & stores 4x vs scalar F32BufRW!
+// Dispatch: (8, 32, 1) = (dv/16, Hv=32, 1), local_size_x = 128 (4 subgroups = 16 dv rows per WG -> 256 WGs total!)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t qkv_addr;      // bf16 [S, 8192]: [q(2048), k(2048), v(4096)]
+    uint64_t a_addr;        // bf16 [S, 32]
+    uint64_t b_addr;        // bf16 [S, 32]
+    uint64_t A_log_addr;    // bf16 [32]
+    uint64_t dt_bias_addr;  // bf16 [32]
+    uint64_t state_addr;    // f32  [32, 128, 128] (Hv, Dv, Dk) - input state
+    uint64_t state_out_addr;// f32  [32, 128, 128] - output state (== state_addr or ping-pong alt!)
+    uint64_t y_addr;        // bf16 [S, 4096] (Hv * Dv)
+    uint64_t z_addr;        // bf16 [S, 4096] (fused rmsnorm_gated input, or 0)
+    uint64_t norm_w_addr;   // bf16 [128] (unfolded linear_attn.norm.weight)
+    uint64_t norm_out_addr; // bf16 [S, 4096] (fused rmsnorm_gated output)
+    uint64_t sync_addr;     // [0..1023]: coherent u32 done_cnt[256]; [1024..]: coherent f32 wg_sq[S, 32, n_wx]
+    uint S;                 // 1..512 (fused rmsnorm_gated supports S <= 16)
+    uint flags;             // bit 0: write_y, bit 1: write_state, bit 2: fuse_rmsnorm_gated, bit 3: multi_slot (wg.z=s)
+    float eps;              // 1e-6
+    uint _pad;
+} p;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2BufWO {
+    uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) coherent buffer Uvec2BufCoh {
+    uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer F32BufCoh {
+    float v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer UintBufCoh {
+    uint v[];
+};
+
+shared float s_sg_sq[16][4];
+shared uint s_is_last;
+
+void main() {
+    uint dv0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * 4u; // 0, 4, 8, ..., 124
+    uint hv = gl_WorkGroupID.y;                              // 0..31
+    uint hk = hv >> 1u;                                      // 0..15 (Hv/Hk = 2)
+    uint lane = gl_SubgroupInvocationID;                     // 0..31 (4 dk elements per lane = 1 vec4!)
+    bool multi_slot = (p.flags & 8u) != 0u;
+    uint ms = multi_slot ? gl_WorkGroupID.z : 0u;
+    uint64_t st_in_addr = multi_slot ? (p.state_addr + U64BufRO(p.state_out_addr).v[ms]) : p.state_addr;
+    uint64_t st_out_addr = multi_slot ? st_in_addr : p.state_out_addr;
+
+    Vec4BufRW st_v4 = Vec4BufRW(st_in_addr);
+    uint st0 = (hv * 128u + dv0) * 32u + lane;
+    vec4 a = st_v4.v[st0 +  0u];
+    vec4 b = st_v4.v[st0 + 32u];
+    vec4 c = st_v4.v[st0 + 64u];
+    vec4 d = st_v4.v[st0 + 96u];
+
+    float neg_exp_A_l0 = 0.0;
+    float dt_b_l0 = 0.0;
+    if (lane == 0u) {
+        neg_exp_A_l0 = -exp(bf16_to_f32(U16BufRO(p.A_log_addr).v[hv]));
+        dt_b_l0 = bf16_to_f32(U16BufRO(p.dt_bias_addr).v[hv]);
+    }
+    float neg_exp_A = subgroupShuffle(neg_exp_A_l0, 0u);
+    float dt_b = subgroupShuffle(dt_b_l0, 0u);
+
+    Uvec2BufRO qkv_v2 = Uvec2BufRO(p.qkv_addr);
+    U16BufRO a_buf = U16BufRO(p.a_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+    Uvec2BufWO y_v2 = Uvec2BufWO(p.y_addr);
+    bool do_y = (p.flags & 1u) != 0u;
+    bool do_st = (p.flags & 2u) != 0u;
+    bool do_norm = ((p.flags & 4u) != 0u) && do_y;
+
+    // 4 bf16 = 1 uvec2 (8 bytes) -> 8192 bf16 = 2048 uvec2 per token
+    uint q_v2_off = hk * 32u + lane;
+    uint k_v2_off = 512u + hk * 32u + lane;
+    uint v_v2_off = 1024u + hv * 32u + (dv0 >> 2u);
+    uint y_v2_off = hv * 32u + (dv0 >> 2u);
+
+    float g_block = 0.0;
+    float beta_block = 0.0;
+    uint t_begin = multi_slot ? ms : 0u;
+    uint t_end = multi_slot ? (ms + 1u) : p.S;
+
+    for (uint t = t_begin; t < t_end; ++t) {
+        uint lt = t - t_begin;
+        // Compute 32 tokens of (g, beta) in parallel across all 32 lanes (32x fewer transcendental waves!)
+        uint sub_t = lt & 31u;
+        if (sub_t == 0u) {
+            uint tj = t + lane;
+            if (tj < t_end) {
+                float av = bf16_to_f32(a_buf.v[tj * 32u + hv]) + dt_b;
+                float sp = (av > 20.0) ? av : log(1.0 + exp(av));
+                g_block = exp(neg_exp_A * sp);
+                float bv = bf16_to_f32(b_buf.v[tj * 32u + hv]);
+                beta_block = 1.0 / (1.0 + exp(-bv));
+            }
+        }
+        float g = subgroupShuffle(g_block, sub_t);
+        float beta = subgroupShuffle(beta_block, sub_t);
+
+        uint t_v2 = t * 2048u;
+        uvec2 kv = qkv_v2.v[t_v2 + k_v2_off];
+        uvec2 vv = qkv_v2.v[t_v2 + v_v2_off];
+        uvec2 qv = do_y ? qkv_v2.v[t_v2 + q_v2_off] : uvec2(0u);
+
+        vec4 k = vec4(
+            uintBitsToFloat((kv.x & 0xFFFFu) << 16u),
+            uintBitsToFloat(kv.x & 0xFFFF0000u),
+            uintBitsToFloat((kv.y & 0xFFFFu) << 16u),
+            uintBitsToFloat(kv.y & 0xFFFF0000u)
+        );
+        float v0 = uintBitsToFloat((vv.x & 0xFFFFu) << 16u);
+        float v1 = uintBitsToFloat(vv.x & 0xFFFF0000u);
+        float v2 = uintBitsToFloat((vv.y & 0xFFFFu) << 16u);
+        float v3 = uintBitsToFloat(vv.y & 0xFFFF0000u);
+
+        a *= g;
+        b *= g;
+        c *= g;
+        d *= g;
+
+        float da = (v0 - subgroupAdd(dot(a, k))) * beta;
+        float db = (v1 - subgroupAdd(dot(b, k))) * beta;
+        float dc = (v2 - subgroupAdd(dot(c, k))) * beta;
+        float dd = (v3 - subgroupAdd(dot(d, k))) * beta;
+
+        a = fma(k, vec4(da), a);
+        b = fma(k, vec4(db), b);
+        c = fma(k, vec4(dc), c);
+        d = fma(k, vec4(dd), d);
+
+        if (do_y) {
+            vec4 q = vec4(
+                uintBitsToFloat((qv.x & 0xFFFFu) << 16u),
+                uintBitsToFloat(qv.x & 0xFFFF0000u),
+                uintBitsToFloat((qv.y & 0xFFFFu) << 16u),
+                uintBitsToFloat(qv.y & 0xFFFF0000u)
+            );
+
+            float ya = subgroupAdd(dot(a, q));
+            float yb = subgroupAdd(dot(b, q));
+            float yc = subgroupAdd(dot(c, q));
+            float yd = subgroupAdd(dot(d, q));
+            if (lane == 0u) {
+                uint b0 = uint(f32_to_bf16(ya));
+                uint b1 = uint(f32_to_bf16(yb));
+                uint b2 = uint(f32_to_bf16(yc));
+                uint b3 = uint(f32_to_bf16(yd));
+                uvec2 y_pack = uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+                if (do_norm) {
+                    Uvec2BufCoh(p.y_addr).v[t * 1024u + y_v2_off] = y_pack;
+                    float r0 = uintBitsToFloat(b0 << 16u);
+                    float r1 = uintBitsToFloat(b1 << 16u);
+                    float r2 = uintBitsToFloat(b2 << 16u);
+                    float r3 = uintBitsToFloat(b3 << 16u);
+                    s_sg_sq[lt][gl_SubgroupID] = (r0 * r0 + r1 * r1) + (r2 * r2 + r3 * r3);
+                } else {
+                    y_v2.v[t * 1024u + y_v2_off] = y_pack;
+                }
+            }
+        }
+    }
+
+    if (do_st) {
+        Vec4BufRW st_out = Vec4BufRW(st_out_addr);
+        st_out.v[st0 +  0u] = a;
+        st_out.v[st0 + 32u] = b;
+        st_out.v[st0 + 64u] = c;
+        st_out.v[st0 + 96u] = d;
+    }
+
+    if (do_norm) {
+        memoryBarrierBuffer();
+        barrier();
+        uint tid = gl_LocalInvocationID.x;
+        uint wx = gl_WorkGroupID.x;
+        uint n_wx = 8u;
+        uint cnt_idx = ms * 32u + hv;
+        if (tid == 0u) {
+            F32BufCoh wsq = F32BufCoh(p.sync_addr + 1024ul);
+            for (uint t = t_begin; t < t_end; ++t) {
+                uint lt = t - t_begin;
+                float w_sum = (s_sg_sq[lt][0u] + s_sg_sq[lt][1u]) + (s_sg_sq[lt][2u] + s_sg_sq[lt][3u]);
+                wsq.v[(t * 32u + hv) * n_wx + wx] = w_sum;
+            }
+            memoryBarrierBuffer();
+            uint prev = atomicAdd(UintBufCoh(p.sync_addr).v[cnt_idx], 1u);
+            s_is_last = (prev == (n_wx - 1u)) ? 1u : 0u;
+        }
+        barrier();
+        if (s_is_last != 0u) {
+            memoryBarrierBuffer();
+            F32BufCoh wsq = F32BufCoh(p.sync_addr + 1024ul);
+            Uvec2BufCoh y_coh = Uvec2BufCoh(p.y_addr);
+            Uvec2BufRO w_v2 = Uvec2BufRO(p.norm_w_addr);
+            Uvec2BufRO z_v2 = Uvec2BufRO(p.z_addr);
+            Uvec2BufWO out_v2 = Uvec2BufWO(p.norm_out_addr);
+
+            uvec2 wv = w_v2.v[lane];
+            float w0 = uintBitsToFloat((wv.x & 0xFFFFu) << 16u);
+            float w1 = uintBitsToFloat(wv.x & 0xFFFF0000u);
+            float w2 = uintBitsToFloat((wv.y & 0xFFFFu) << 16u);
+            float w3 = uintBitsToFloat(wv.y & 0xFFFF0000u);
+
+            for (uint t = t_begin + gl_SubgroupID; t < t_end; t += 4u) {
+                float sum_sq = 0.0;
+                uint sq_base = (t * 32u + hv) * n_wx;
+                for (uint wi = 0u; wi < n_wx; ++wi) {
+                    sum_sq += wsq.v[sq_base + wi];
+                }
+                float inv_r = inversesqrt(sum_sq * (1.0 / 128.0) + p.eps);
+
+                uint v2_idx = t * 1024u + hv * 32u + lane;
+                uvec2 xv = y_coh.v[v2_idx];
+                uvec2 zv = z_v2.v[v2_idx];
+
+                float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+                float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+                float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+                float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+
+                float n0 = bf16_to_f32(f32_to_bf16((x0 * inv_r) * w0));
+                float n1 = bf16_to_f32(f32_to_bf16((x1 * inv_r) * w1));
+                float n2 = bf16_to_f32(f32_to_bf16((x2 * inv_r) * w2));
+                float n3 = bf16_to_f32(f32_to_bf16((x3 * inv_r) * w3));
+
+                float z0 = uintBitsToFloat((zv.x & 0xFFFFu) << 16u);
+                float z1 = uintBitsToFloat(zv.x & 0xFFFF0000u);
+                float z2 = uintBitsToFloat((zv.y & 0xFFFFu) << 16u);
+                float z3 = uintBitsToFloat(zv.y & 0xFFFF0000u);
+
+                uint o01 = uint(f32_to_bf16(n0 / (1.0 + exp(-z0)))) | (uint(f32_to_bf16(n1 / (1.0 + exp(-z1)))) << 16u);
+                uint o23 = uint(f32_to_bf16(n2 / (1.0 + exp(-z2)))) | (uint(f32_to_bf16(n3 / (1.0 + exp(-z3)))) << 16u);
+                out_v2.v[v2_idx] = uvec2(o01, o23);
+            }
+            barrier();
+            if (tid == 0u) {
+                UintBufCoh(p.sync_addr).v[cnt_idx] = 0u;
+            }
+        }
+    }
+}

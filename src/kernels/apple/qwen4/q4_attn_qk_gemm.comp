@@ -1,0 +1,180 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Apple G13D Hardware Cooperative-Matrix GQA-8 Attention QK^T GEMM (BM_Q=128, BN_K=64, BK_D=32)
+// Transposed [Q=128, K=64] accumulator with DIRECT-REGISTER vec2 epilogue (ZERO sOut, ZERO epilogue barriers!).
+// 512 threads = 16 subgroups (4 along Q x 4 along K; 2 accumulators/sg -> <=96 GPRs, 12,288 B SMEM, 0 spills!).
+// Writes exact FP32 scores into fixed 32 MiB SLC-resident buffer [2, S*8, 1024].
+// Dispatch: (ceil(k_len / 64), ceil(S * 8 / 128), 2), local_size_x = 512.
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2BufWO {
+    vec2 v[];
+};
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;         // bf16 [S, 16, 256]
+    uint64_t k_cache_addr;   // i8   [2, max_ctx, 256] as u32[2, max_ctx, 64]
+    uint64_t k_scale_addr;   // f32  [2, max_ctx]
+    uint64_t scores_addr;    // f32  [2, S*8, k_stride] (k_stride = 1024)
+    uint pos0;
+    uint max_ctx;
+    uint S;
+    uint k_start;            // start key index of this super-tile
+    uint k_len;              // number of keys in this super-tile (<= 1024)
+    uint k_stride;           // 1024 (multiple of 2)
+    float scale;             // 1 / sqrt(256) = 0.0625
+    uint _pad;
+} p;
+
+shared float16_t sQ[128 * 32]; // 8,192 B: [Q=128, D=32] row-major
+shared float16_t sK[32 * 64];  // 4,096 B: [D=32, K=64] row-major
+// Total = 12,288 B (12.0 KiB <= 16 KiB -> 2 WGs/core! ZERO sOut, ZERO epilogue barriers!)
+
+void main() {
+    uint kl0 = gl_WorkGroupID.x * 64u;
+    uint q0  = gl_WorkGroupID.y * 128u;
+    uint hkv = gl_WorkGroupID.z; // 0..1
+
+    uint q_rows_total = p.S * 8u;
+    if (kl0 >= p.k_len || q0 >= q_rows_total) return;
+
+    uint max_q_row = min(q0 + 127u, q_rows_total - 1u);
+    uint max_s_idx = max_q_row >> 3u;
+    if (p.k_start + kl0 > p.pos0 + max_s_idx) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;   // 0..15
+    uint lane = tid & 31u; // 0..31
+
+    // 16 subgroups: 4 along Q (32 rows each -> c0, c1) x 4 along K (16 keys each)
+    uint sg_q = (sg >> 2u) * 32u; // 0, 32, 64, 96
+    uint sg_k = (sg & 3u) * 16u;  // 0, 16, 32, 48
+
+    uint q_loc = tid >> 2u; // 0..127
+    uint q_d4  = tid & 3u;  // 0..3 (8 bf16 = 1 uvec4)
+    uint gq_row = q0 + q_loc;
+    bool valid_q = (gq_row < q_rows_total);
+    uint q_s_idx = gq_row >> 3u;
+    uint q_head  = hkv * 8u + (gq_row & 7u);
+    uint q_v4_row = (q_s_idx * 16u + q_head) * 32u;
+
+    uint k_loc_r = tid >> 3u; // 0..63
+    uint k_d8    = tid & 7u;  // 0..7 (4 i8 = 1 u32)
+    uint gk_loc  = kl0 + k_loc_r;
+    bool valid_k = (gk_loc < p.k_len);
+    uint gk_pos  = p.k_start + gk_loc;
+    uint k_u32_row = (hkv * p.max_ctx + gk_pos) * 64u;
+
+    Uvec4BufRO q_v4 = Uvec4BufRO(p.q_addr);
+    UintBufRO k_u32 = UintBufRO(p.k_cache_addr);
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    // HD = 256 -> 8 blocks of 32 dims
+    for (uint blk = 0u; blk < 8u; ++blk) {
+        {
+            uint sq_base = q_loc * 32u + q_d4 * 8u;
+            if (valid_q) {
+                uvec4 qv = q_v4.v[q_v4_row + blk * 4u + q_d4];
+                sQ[sq_base + 0u] = float16_t(uintBitsToFloat(qv.x << 16u));
+                sQ[sq_base + 1u] = float16_t(uintBitsToFloat(qv.x & 0xffff0000u));
+                sQ[sq_base + 2u] = float16_t(uintBitsToFloat(qv.y << 16u));
+                sQ[sq_base + 3u] = float16_t(uintBitsToFloat(qv.y & 0xffff0000u));
+                sQ[sq_base + 4u] = float16_t(uintBitsToFloat(qv.z << 16u));
+                sQ[sq_base + 5u] = float16_t(uintBitsToFloat(qv.z & 0xffff0000u));
+                sQ[sq_base + 6u] = float16_t(uintBitsToFloat(qv.w << 16u));
+                sQ[sq_base + 7u] = float16_t(uintBitsToFloat(qv.w & 0xffff0000u));
+            } else {
+                for (uint i = 0u; i < 8u; ++i) sQ[sq_base + i] = float16_t(0.0);
+            }
+        }
+        {
+            uint d_base = k_d8 * 4u;
+            if (valid_k) {
+                int w = int(k_u32.v[k_u32_row + blk * 8u + k_d8]);
+                sK[(d_base + 0u) * 64u + k_loc_r] = float16_t(bitfieldExtract(w,  0, 8));
+                sK[(d_base + 1u) * 64u + k_loc_r] = float16_t(bitfieldExtract(w,  8, 8));
+                sK[(d_base + 2u) * 64u + k_loc_r] = float16_t(bitfieldExtract(w, 16, 8));
+                sK[(d_base + 3u) * 64u + k_loc_r] = float16_t(bitfieldExtract(w, 24, 8));
+            } else {
+                sK[(d_base + 0u) * 64u + k_loc_r] = float16_t(0.0);
+                sK[(d_base + 1u) * 64u + k_loc_r] = float16_t(0.0);
+                sK[(d_base + 2u) * 64u + k_loc_r] = float16_t(0.0);
+                sK[(d_base + 3u) * 64u + k_loc_r] = float16_t(0.0);
+            }
+        }
+        barrier();
+
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+        coopMatLoad(matB, sK,  0u * 64u + sg_k, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matA, sQ, (sg_q +  0u) * 32u +  0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        c0 = coopMatMulAdd(matA, matB, c0);
+        coopMatLoad(matA, sQ, (sg_q + 16u) * 32u +  0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        c1 = coopMatMulAdd(matA, matB, c1);
+        coopMatLoad(matB, sK, 16u * 64u + sg_k, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matA, sQ, (sg_q +  0u) * 32u + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        c0 = coopMatMulAdd(matA, matB, c0);
+        coopMatLoad(matA, sQ, (sg_q + 16u) * 32u + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        c1 = coopMatMulAdd(matA, matB, c1);
+        barrier();
+    }
+
+    // Direct-register Apple G13D epilogue: ZERO sOut, ZERO epilogue barriers, coalesced vec2 stores!
+    uint f_row = ((lane >> 4u) & 1u) * 4u + ((lane >> 1u) & 3u); // 0..7
+    uint f_col = ((lane >> 3u) & 1u) * 4u + (lane & 1u) * 2u;    // 0, 2, 4, 6
+
+    uint kl_a = kl0 + sg_k + f_col;
+    uint kl_b = kl_a + 8u;
+    uint kg_a = p.k_start + kl_a;
+    uint kg_b = p.k_start + kl_b;
+
+    F32BufRO k_sc = F32BufRO(p.k_scale_addr);
+    uint k_sc_base = hkv * p.max_ctx;
+    float m_a0 = (kl_a + 0u < p.k_len) ? (k_sc.v[k_sc_base + kg_a + 0u] * p.scale) : 0.0;
+    float m_a1 = (kl_a + 1u < p.k_len) ? (k_sc.v[k_sc_base + kg_a + 1u] * p.scale) : 0.0;
+    float m_b0 = (kl_b + 0u < p.k_len) ? (k_sc.v[k_sc_base + kg_b + 0u] * p.scale) : 0.0;
+    float m_b1 = (kl_b + 1u < p.k_len) ? (k_sc.v[k_sc_base + kg_b + 1u] * p.scale) : 0.0;
+
+    F32BufWO sc_f32 = F32BufWO(p.scores_addr);
+    Vec2BufWO sc_v2 = Vec2BufWO(p.scores_addr);
+    uint hkv_score_base = hkv * q_rows_total * p.k_stride;
+
+#define STORE_PAIR(QROW, V0, V1, KL, KG, M0, M1) { \
+        if ((QROW) < q_rows_total && (KL) < p.k_len) { \
+            uint _lim = p.pos0 + ((QROW) >> 3u); \
+            uint _off = hkv_score_base + (QROW) * p.k_stride + (KL); \
+            float _r0 = ((KG) + 0u <= _lim) ? ((V0) * (M0)) : -1e30; \
+            if ((KL) + 1u < p.k_len) { \
+                float _r1 = ((KG) + 1u <= _lim) ? ((V1) * (M1)) : -1e30; \
+                sc_v2.v[_off >> 1u] = vec2(_r0, _r1); \
+            } else { \
+                sc_f32.v[_off] = _r0; \
+            } \
+        } \
+    }
+
+    uint r0 = q0 + sg_q + f_row;
+    uint r1 = r0 + 8u;
+    uint r2 = r0 + 16u;
+    uint r3 = r0 + 24u;
+
+    STORE_PAIR(r0, c0[0], c0[1], kl_a, kg_a, m_a0, m_a1)
+    STORE_PAIR(r0, c0[2], c0[3], kl_b, kg_b, m_b0, m_b1)
+    STORE_PAIR(r1, c0[4], c0[5], kl_a, kg_a, m_a0, m_a1)
+    STORE_PAIR(r1, c0[6], c0[7], kl_b, kg_b, m_b0, m_b1)
+    STORE_PAIR(r2, c1[0], c1[1], kl_a, kg_a, m_a0, m_a1)
+    STORE_PAIR(r2, c1[2], c1[3], kl_b, kg_b, m_b0, m_b1)
+    STORE_PAIR(r3, c1[4], c1[5], kl_a, kg_a, m_a0, m_a1)
+    STORE_PAIR(r3, c1[6], c1[7], kl_b, kg_b, m_b0, m_b1)
+#undef STORE_PAIR
+}

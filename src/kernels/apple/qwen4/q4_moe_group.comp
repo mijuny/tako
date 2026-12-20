@@ -1,0 +1,93 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Qwen4 1-WG Expert Coalescer (256 experts, packs up to TILE_T=16 tokens per expert work-tile!)
+// TILE_T=16 matches S=512 average (4096/256 = 16.0 tok/expert) -> HALVES coopmat accumulator registers & smem!
+// Dispatch: (1, 1, 1) with local_size_x = 256 (1 thread per expert bin e = 0..255).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t idx_addr;         // u32 [S * 8] (top8_idx)
+    uint64_t tile_expert_addr; // u32 [max_tiles]
+    uint64_t tile_count_addr;  // u32 [max_tiles]
+    uint64_t tile_sk_addr;     // u32 [max_tiles * 16]
+    uint64_t num_tiles_addr;   // u32 [>=8]: [0]=n_tiles, [1..3]=gate_up indirect, [4..6]=down indirect
+    uint total_pairs;          // S * 8
+    uint max_tiles;            // <= 512
+} p;
+
+shared uint s_cnt[256];
+shared uint s_tile_base[256];
+shared uint s_cur[256];
+shared uint sg_tot[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    UintBufRO idx_b = UintBufRO(p.idx_addr);
+
+    s_cnt[tid] = 0u;
+    s_cur[tid] = 0u;
+    barrier();
+
+    // Pass 1: Parallel 256-bin shared-memory atomic histogram
+    for (uint i = tid; i < p.total_pairs; i += 256u) {
+        uint e = idx_b.v[i];
+        if (e < 256u) {
+            atomicAdd(s_cnt[e], 1u);
+        }
+    }
+    barrier();
+
+    // Exact prefix sum of tile counts across 256 experts (TILE_T = 16)
+    uint cnt = s_cnt[tid];
+    uint my_tiles = (cnt + 15u) >> 4u;
+
+    uint sg_exc = subgroupExclusiveAdd(my_tiles);
+    uint sg_sum = subgroupAdd(my_tiles);
+    if (subgroupElect()) sg_tot[gl_SubgroupID] = sg_sum;
+    barrier();
+
+    uint sg_off = 0u;
+    for (uint s = 0u; s < gl_SubgroupID; ++s) sg_off += sg_tot[s];
+    uint t_base = sg_off + sg_exc;
+    s_tile_base[tid] = t_base;
+
+    if (tid == 255u) {
+        uint n_t = min(t_base + my_tiles, p.max_tiles);
+        UintBufWO nt = UintBufWO(p.num_tiles_addr);
+        nt.v[0] = n_t;
+        // VkDispatchIndirectCommand for qwen4_moe_gate_up_gemm (H=512 -> ceil(H/64)=8, tile_id=gl_WorkGroupID.y)
+        nt.v[1] = (n_t > 0u) ? 8u : 0u;
+        nt.v[2] = (n_t > 0u) ? n_t : 1u;
+        nt.v[3] = 1u;
+        // VkDispatchIndirectCommand for qwen4_moe_down_gemm (M=2048 -> ceil(M/128)=16, tile_id=gl_WorkGroupID.y)
+        nt.v[4] = (n_t > 0u) ? 16u : 0u;
+        nt.v[5] = (n_t > 0u) ? n_t : 1u;
+        nt.v[6] = 1u;
+    }
+
+    UintBufWO te_b = UintBufWO(p.tile_expert_addr);
+    UintBufWO tc_b = UintBufWO(p.tile_count_addr);
+    for (uint t = 0u; t < my_tiles; ++t) {
+        uint tidx = t_base + t;
+        if (tidx < p.max_tiles) {
+            te_b.v[tidx] = tid;
+            tc_b.v[tidx] = min(16u, cnt - t * 16u);
+        }
+    }
+    barrier();
+
+    // Pass 2: Parallel atomic scatter into flat (tile_id * 16 + slot) table
+    UintBufWO tsk_b = UintBufWO(p.tile_sk_addr);
+    for (uint i = tid; i < p.total_pairs; i += 256u) {
+        uint e = idx_b.v[i];
+        if (e < 256u) {
+            uint pos = atomicAdd(s_cur[e], 1u);
+            uint t_id = s_tile_base[e] + (pos >> 4u);
+            if (t_id < p.max_tiles) {
+                tsk_b.v[t_id * 16u + (pos & 15u)] = i;
+            }
+        }
+    }
+}

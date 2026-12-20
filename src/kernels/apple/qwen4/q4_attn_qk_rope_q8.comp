@@ -1,0 +1,116 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Qwen4 FullAttention Fused Q/K RMSNorm + Partial NeoX RoPE (rotary_dim=64) + Symmetric Q8_0 KV Cache Write!
+// - Q written as bf16 [S, 16, 256] (identical to BF16 path).
+// - K & V quantized per (head, pos) to signed int8 [-127, 127] with f32 scale = max_abs / 127.0:
+//     k_cache / v_cache: packed u32 [2, max_ctx, 64] (256 bytes/head/pos, 2x smaller than BF16!)
+//     k_scale / v_scale: f32 [2, max_ctx]
+// Dispatch: (20, S, 1) with local_size_x = 256 (1 thread per head_dim element!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t qg_in_addr;   // bf16 [S, 16, 512]
+    uint64_t k_in_addr;    // bf16 [S, 2, 256]
+    uint64_t v_in_addr;    // bf16 [S, 2, 256]
+    uint64_t q_norm_addr;  // bf16 [256] (folded 1+w)
+    uint64_t k_norm_addr;  // bf16 [256] (folded 1+w)
+    uint64_t q_out_addr;   // bf16 [S, 16, 256]
+    uint64_t k_cache_addr; // i8[2, max_ctx, 256] as u32[2, max_ctx, 64]
+    uint64_t v_cache_addr; // i8[2, max_ctx, 256] as u32[2, max_ctx, 64]
+    uint64_t k_scale_addr; // f32[2, max_ctx]
+    uint64_t v_scale_addr; // f32[2, max_ctx]
+    uint pos0;
+    uint max_ctx;
+    float rope_theta;      // 1e7
+    float eps;             // 1e-6
+    uint64_t pos_addr;     // optional: u32[1] dynamic pos0 for pre-recorded command buffers
+} p;
+
+shared float s_vec[64];
+shared float sg_tmp[8];
+
+float norm_partial_rope(float v, uint64_t nw_addr, uint my_pos, uint tid) {
+    float sg = subgroupAdd(v * v);
+    if (subgroupElect()) sg_tmp[gl_SubgroupID] = sg;
+    barrier();
+    float tot = sg_tmp[0] + sg_tmp[1] + sg_tmp[2] + sg_tmp[3]
+              + sg_tmp[4] + sg_tmp[5] + sg_tmp[6] + sg_tmp[7];
+    float inv_r = inversesqrt(tot / 256.0 + p.eps);
+    float normed = (v * inv_r) * bf16_to_f32(U16BufRO(nw_addr).v[tid]);
+    if (tid < 64u) s_vec[tid] = normed;
+    barrier();
+
+    if (tid < 64u) {
+        uint pair = tid & 31u;
+        float freq = pow(p.rope_theta, -float(pair * 2u) / 64.0);
+        float angle = float(my_pos) * freq;
+        float c = cos(angle);
+        float sn = sin(angle);
+        float x1 = s_vec[pair];
+        float x2 = s_vec[pair + 32u];
+        return (tid < 32u) ? (x1 * c - x2 * sn) : (x2 * c + x1 * sn);
+    }
+    return normed;
+}
+
+void write_q8_vec(float val, uint64_t data_addr, uint64_t scale_addr, uint h, uint my_pos, uint tid) {
+    float smax = subgroupMax(abs(val));
+    if (subgroupElect()) sg_tmp[gl_SubgroupID] = smax;
+    barrier();
+    float m0 = max(max(sg_tmp[0], sg_tmp[1]), max(sg_tmp[2], sg_tmp[3]));
+    float m1 = max(max(sg_tmp[4], sg_tmp[5]), max(sg_tmp[6], sg_tmp[7]));
+    float max_abs = max(m0, m1);
+
+    float scale = max_abs * (1.0 / 127.0);
+    float inv_s = (max_abs > 0.0) ? (127.0 / max_abs) : 0.0;
+    int qi = clamp(int(roundEven(val * inv_s)), -127, 127);
+    uint b = uint(qi) & 0xFFu;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint base_l = lane & ~3u;
+    uint b0 = subgroupShuffle(b, base_l + 0u);
+    uint b1 = subgroupShuffle(b, base_l + 1u);
+    uint b2 = subgroupShuffle(b, base_l + 2u);
+    uint b3 = subgroupShuffle(b, base_l + 3u);
+
+    if ((lane & 3u) == 0u) {
+        uint word_idx = (h * p.max_ctx + my_pos) * 64u + (tid >> 2u);
+        UintBufWO(data_addr).v[word_idx] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    }
+    if (tid == 0u) {
+        F32BufWO(scale_addr).v[h * p.max_ctx + my_pos] = scale;
+    }
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    bool multi_slot = (p.pos0 == 0xFFFFFFFFu && p.pos_addr != 0ul);
+    uint my_pos = multi_slot
+        ? UintBufRO(p.pos_addr).v[s]
+        : (((p.pos_addr != 0ul) ? UintBufRO(p.pos_addr).v[0u] : p.pos0) + s);
+    uint64_t kv_off = multi_slot ? U64BufRO(p.pos_addr + 32ul).v[s] : 0ul;
+
+    if (wg < 16u) {
+        if (p.q_out_addr == 0ul) return;
+        uint h = wg;
+        uint q_idx = (p.k_in_addr == 0ul) ? (s * 4096u + h * 256u + tid) : (s * 8192u + h * 512u + tid);
+        float v = bf16_to_f32(U16BufRO(p.qg_in_addr).v[q_idx]);
+        float rot = norm_partial_rope(v, p.q_norm_addr, my_pos, tid);
+        U16BufWO(p.q_out_addr).v[s * 4096u + h * 256u + tid] = f32_to_bf16(rot);
+    } else if (wg < 18u) {
+        if (p.k_in_addr == 0ul) return;
+        uint h = wg - 16u;
+        float v = bf16_to_f32(U16BufRO(p.k_in_addr).v[s * 512u + h * 256u + tid]);
+        float rot = norm_partial_rope(v, p.k_norm_addr, my_pos, tid);
+        write_q8_vec(rot, p.k_cache_addr + kv_off, p.k_scale_addr + kv_off, h, my_pos, tid);
+    } else {
+        if (p.k_in_addr == 0ul) return;
+        uint h = wg - 18u;
+        float v = bf16_to_f32(U16BufRO(p.v_in_addr).v[s * 512u + h * 256u + tid]);
+        write_q8_vec(v, p.v_cache_addr + kv_off, p.v_scale_addr + kv_off, h, my_pos, tid);
+    }
+}

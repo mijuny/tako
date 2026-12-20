@@ -392,29 +392,34 @@ pub const AgxReplayGraph = struct {
         self.compiled = true;
     }
 
-    pub fn submitAndWait(self: *AgxReplayGraph, dev: *agx_dev.AgxDevice, timeout_ns: u64) !RunTiming {
+    pub fn submitAsync(self: *AgxReplayGraph, dev: *agx_dev.AgxDevice) !u64 {
         if (!self.compiled) return ReplayError.GraphNotCompiled;
-
-        // Clear timestamp slots before submit so we prove firmware actually wrote them!
         dev.ts_pool.writeU64(self.ts_start_offset, 0);
         dev.ts_pool.writeU64(self.ts_end_offset, 0);
-
         const t0 = agx_dev.clockMonotonicNs();
-        try dev.submitComputeAndWait(&self.submit_payload, self.syncobj, timeout_ns);
-        const t1 = agx_dev.clockMonotonicNs();
+        try dev.submitComputeAsync(&self.submit_payload, self.syncobj);
+        return t0;
+    }
 
+    pub fn wait(self: *AgxReplayGraph, dev: *agx_dev.AgxDevice, t0: u64, timeout_ns: u64) !RunTiming {
+        try dev.waitSyncobj(self.syncobj, timeout_ns);
+        const t1 = agx_dev.clockMonotonicNs();
         const ts_s = dev.ts_pool.readU64(self.ts_start_offset);
         const ts_e = dev.ts_pool.readU64(self.ts_end_offset);
         const gpu_ns: f64 = if (self.use_ts_start and ts_e >= ts_s and ts_s != 0)
             dev.ticksToNs(ts_e - ts_s)
         else
             0.0;
-
         return .{
             .wall_ns = t1 - t0,
             .ts_start_ticks = ts_s,
             .ts_end_ticks = ts_e,
             .gpu_ns = gpu_ns,
         };
+    }
+
+    pub fn submitAndWait(self: *AgxReplayGraph, dev: *agx_dev.AgxDevice, timeout_ns: u64) !RunTiming {
+        const t0 = try self.submitAsync(dev);
+        return try self.wait(dev, t0, timeout_ns);
     }
 };

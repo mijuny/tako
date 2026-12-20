@@ -1,0 +1,243 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "q4_common.glsl"
+
+// Pure-BDA Qwen4 S=2..8 Expert-Deduplicated Super-Fused MoE Down-Proj + Combine + Shared Expert + HC Inject!
+// Deduplicates experts across all S tokens (2 <= S <= 8): each unique expert is loaded ONCE with 1-step PCIe
+// software pipelining, while preserving exact 0..7 reduction order for every token!
+// Dispatch: (ceil(M / 4), 1, 1) = (512, 1, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t mid_addr;       // bf16 [S, 8, 512]
+    uint64_t w_addr;         // u32  [256, 2048, 64] (affine4 g=64)
+    uint64_t s_addr;         // bf16 [256, 2048, 8]
+    uint64_t b_addr;         // bf16 [256, 2048, 8]
+    uint64_t idx_addr;       // u32  [S, 8]
+    uint64_t rw_addr;        // f32  [S, 8]
+    uint64_t sh_out_addr;    // bf16 [S, 2048]
+    uint64_t sh_egate_addr;  // bf16 [S, 1]
+    uint64_t hc_inject_addr; // f32  [S, 4]
+    uint64_t hyper_addr;     // bf16 [S, 4, 2048] (RW!)
+    uint M;                  // 2048
+    uint K;                  // 512
+    uint S;                  // 2..8
+    uint _pad;
+    uint64_t cache_slot_addr; // u32[256] hot-expert VRAM slot (0xFFFFFFFF=RAM), or 0 if disabled
+    uint64_t cache_pool_addr; // layer VRAM expert pool base (slot * 0x1B0000)
+} p;
+
+shared uint  s_e[64];
+shared float s_rw[64];
+shared uint  s_uexp[64];
+shared int8_t s_uk[64][8];   // slot 0..7 per token s=0..7, or -1 if unused (512 B)
+shared uint  s_ncnt;
+shared float s_v[4][8][8];   // [sg=0..3][s=0..7][k=0..7] (1024 B)
+
+void load_down_q4(bool use_cache, uint expert, uint m, uint lane, uint g, uint gpr, out uvec2 pw, out float sc, out float bi) {
+    uint64_t sb = use_cache ? U64BufRO(p.cache_slot_addr).v[expert] : 0ul;
+    if (sb != 0ul) {
+        pw = Uvec2BufRO(sb + 0x120000ul).v[m * 32u + lane];
+        sc = bf16_to_f32(U16BufRO(sb + 0x1A0000ul).v[m * gpr + g]);
+        bi = bf16_to_f32(U16BufRO(sb + 0x1A8000ul).v[m * gpr + g]);
+    } else {
+        uint row = expert * p.M + m;
+        pw = Uvec2BufRO(p.w_addr).v[row * 32u + lane];
+        sc = bf16_to_f32(U16BufRO(p.s_addr).v[row * gpr + g]);
+        bi = bf16_to_f32(U16BufRO(p.b_addr).v[row * gpr + g]);
+    }
+}
+
+float dot16_q4(Uvec4BufRO x_v4, uint xb, uvec2 pw, float sc, float bi) {
+    uvec4 xa = x_v4.v[xb + 0u];
+    uvec4 xb_v = x_v4.v[xb + 1u];
+
+    float x0  = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
+    float x1  = uintBitsToFloat(xa.x & 0xFFFF0000u);
+    float x2  = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
+    float x3  = uintBitsToFloat(xa.y & 0xFFFF0000u);
+    float x4  = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
+    float x5  = uintBitsToFloat(xa.z & 0xFFFF0000u);
+    float x6  = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
+    float x7  = uintBitsToFloat(xa.w & 0xFFFF0000u);
+    float x8  = uintBitsToFloat((xb_v.x & 0xFFFFu) << 16u);
+    float x9  = uintBitsToFloat(xb_v.x & 0xFFFF0000u);
+    float x10 = uintBitsToFloat((xb_v.y & 0xFFFFu) << 16u);
+    float x11 = uintBitsToFloat(xb_v.y & 0xFFFF0000u);
+    float x12 = uintBitsToFloat((xb_v.z & 0xFFFFu) << 16u);
+    float x13 = uintBitsToFloat(xb_v.z & 0xFFFF0000u);
+    float x14 = uintBitsToFloat((xb_v.w & 0xFFFFu) << 16u);
+    float x15 = uintBitsToFloat(xb_v.w & 0xFFFF0000u);
+
+    float dot = x0  * float((pw.x >>  0u) & 0xFu) + x1  * float((pw.x >>  4u) & 0xFu)
+              + x2  * float((pw.x >>  8u) & 0xFu) + x3  * float((pw.x >> 12u) & 0xFu)
+              + x4  * float((pw.x >> 16u) & 0xFu) + x5  * float((pw.x >> 20u) & 0xFu)
+              + x6  * float((pw.x >> 24u) & 0xFu) + x7  * float((pw.x >> 28u) & 0xFu)
+              + x8  * float((pw.y >>  0u) & 0xFu) + x9  * float((pw.y >>  4u) & 0xFu)
+              + x10 * float((pw.y >>  8u) & 0xFu) + x11 * float((pw.y >> 12u) & 0xFu)
+              + x12 * float((pw.y >> 16u) & 0xFu) + x13 * float((pw.y >> 20u) & 0xFu)
+              + x14 * float((pw.y >> 24u) & 0xFu) + x15 * float((pw.y >> 28u) & 0xFu);
+    float xsum = ((x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7))
+               + ((x8 + x9 + x10 + x11) + (x12 + x13 + x14 + x15));
+    return subgroupAdd(fma(dot, sc, xsum * bi));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint S = p.S;
+    uint total_slots = S * 8u;
+    if (tid < total_slots) {
+        s_e[tid] = UintBufRO(p.idx_addr).v[tid];
+        s_rw[tid] = F32BufRO(p.rw_addr).v[tid];
+    }
+    barrier();
+
+    // Fast warp-parallel dedup for S == 2 (eliminates single-thread O(N^2) loop in all 512 WGs!);
+    // general dedup for S == 3..8.
+    if (S == 2u) {
+        if (tid < 8u) {
+            uint e0 = s_e[tid];
+            s_uexp[tid] = e0;
+            s_uk[tid][0u] = int8_t(tid);
+            s_uk[tid][1u] = int8_t(-1);
+        }
+        barrier();
+        if (tid < 32u) {
+            uint is_new = 0u;
+            int match_u = -1;
+            uint e1 = 0u;
+            if (tid < 8u) {
+                e1 = s_e[8u + tid];
+                for (uint u = 0u; u < 8u; ++u) {
+                    if (s_uexp[u] == e1) {
+                        match_u = int(u);
+                        break;
+                    }
+                }
+                is_new = (match_u < 0) ? 1u : 0u;
+            }
+            uint new_off = subgroupExclusiveAdd(is_new);
+            uint n_new = subgroupAdd(is_new);
+            if (tid < 8u) {
+                if (match_u >= 0) {
+                    s_uk[uint(match_u)][1u] = int8_t(tid);
+                } else {
+                    uint slot = 8u + new_off;
+                    s_uexp[slot] = e1;
+                    s_uk[slot][0u] = int8_t(-1);
+                    s_uk[slot][1u] = int8_t(tid);
+                }
+            }
+            if (tid == 0u) s_ncnt = 8u + n_new;
+        }
+        barrier();
+    } else {
+        if (tid == 0u) {
+            uint cnt = 0u;
+            for (uint s = 0u; s < S; ++s) {
+                uint base = s * 8u;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint e = s_e[base + k];
+                    int found = -1;
+                    for (uint u = 0u; u < cnt; ++u) {
+                        if (s_uexp[u] == e) {
+                            found = int(u);
+                            break;
+                        }
+                    }
+                    if (found >= 0) {
+                        s_uk[uint(found)][s] = int8_t(k);
+                    } else {
+                        s_uexp[cnt] = e;
+                        for (uint s2 = 0u; s2 < S; ++s2) s_uk[cnt][s2] = int8_t(-1);
+                        s_uk[cnt][s] = int8_t(k);
+                        cnt += 1u;
+                    }
+                }
+            }
+            s_ncnt = cnt;
+        }
+        barrier();
+    }
+
+    uint sg = gl_SubgroupID;
+    uint m = gl_WorkGroupID.x * 4u + sg;
+    if (m >= p.M) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint wpr = p.K >> 3u;   // 64 uvec4/row
+    uint gpr = p.K >> 6u;   // 8 groups/row
+    uint g = lane >> 2u;    // 0..7
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.mid_addr);
+    bool use_cache = (p.cache_slot_addr != 0ul);
+
+    uint n_uniq = s_ncnt;
+
+    // 2-step software-pipelined weight prefetch across all unique experts!
+    uvec2 pw0, pw1;
+    float sc0, bi0, sc1, bi1;
+    load_down_q4(use_cache, s_uexp[0u], m, lane, g, gpr, pw0, sc0, bi0);
+    if (n_uniq > 1u) {
+        load_down_q4(use_cache, s_uexp[1u], m, lane, g, gpr, pw1, sc1, bi1);
+    }
+
+    for (uint i = 0u; i < n_uniq; ++i) {
+        uvec2 pw = pw0;
+        float sc = sc0;
+        float bi = bi0;
+        pw0 = pw1; sc0 = sc1; bi0 = bi1;
+
+        if (i + 2u < n_uniq) {
+            load_down_q4(use_cache, s_uexp[i + 2u], m, lane, g, gpr, pw1, sc1, bi1);
+        }
+
+        if (S == 2u) {
+            int k0 = int(s_uk[i][0u]);
+            int k1 = int(s_uk[i][1u]);
+            if (k0 >= 0) {
+                float val0 = dot16_q4(x_v4, uint(k0) * wpr + lane * 2u, pw, sc, bi);
+                if (lane == 0u) s_v[sg][0u][uint(k0)] = val0;
+            }
+            if (k1 >= 0) {
+                float val1 = dot16_q4(x_v4, (8u + uint(k1)) * wpr + lane * 2u, pw, sc, bi);
+                if (lane == 0u) s_v[sg][1u][uint(k1)] = val1;
+            }
+        } else {
+            for (uint s = 0u; s < S; ++s) {
+                int ks = int(s_uk[i][s]);
+                if (ks >= 0) {
+                    float val = dot16_q4(x_v4, (s * 8u + uint(ks)) * wpr + lane * 2u, pw, sc, bi);
+                    if (lane == 0u) s_v[sg][s][uint(ks)] = val;
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        U16BufRO sh_out = U16BufRO(p.sh_out_addr);
+        U16BufRO sh_eg = U16BufRO(p.sh_egate_addr);
+        F32BufRO inj = F32BufRO(p.hc_inject_addr);
+        U16BufRW hyp = U16BufRW(p.hyper_addr);
+
+        for (uint s = 0u; s < S; ++s) {
+            float routed_acc = 0.0;
+            uint rw_base = s * 8u;
+            for (uint k = 0u; k < 8u; ++k) {
+                routed_acc = fma(bf16_to_f32(f32_to_bf16(s_v[sg][s][k])), s_rw[rw_base + k], routed_acc);
+            }
+            float routed = bf16_to_f32(f32_to_bf16(routed_acc));
+            float sg_logit = bf16_to_f32(sh_eg.v[s]);
+            float sg_w = 1.0 / (1.0 + exp(-sg_logit));
+            float sh_val = bf16_to_f32(sh_out.v[s * p.M + m]);
+            float mlp_out = bf16_to_f32(f32_to_bf16(fma(sg_w, sh_val, routed)));
+
+            uint h_base = s * (4u * p.M) + m;
+            uint inj_base = s * 4u;
+            for (uint c = 0u; c < 4u; ++c) {
+                float hv = bf16_to_f32(hyp.v[h_base + c * p.M]);
+                hyp.v[h_base + c * p.M] = f32_to_bf16(fma(mlp_out, inj.v[inj_base + c], hv));
+            }
+        }
+    }
+}

@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="560" viewBox="0 0 1080 560">
+<defs><style>
+  .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1.5; }
+  .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; }
+  .card { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+  .title { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 19.5px; font-weight: 700; }
+  .subtitle { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 400; }
+  .ptitle { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 700; }
+  .tick { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; }
+  .x1 { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; }
+  .x2 { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10px; font-weight: 400; }
+  .val { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 700; }
+  .valb { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 700; }
+  .badge { fill: #3fb950; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 700; }
+  .hlab { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; }
+  .hsub { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10px; }
+  .leg { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 500; }
+  .foot { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; }
+</style></defs>
+<rect class="bg" x="1" y="1" width="1078" height="558" rx="12" ry="12"/>
+<text class="title" x="28" y="34">tako v0.5.0 — Qwen4-35B-A3B Bare-Metal Performance Across 3 GPU Vendors</text>
+<text class="subtitle" x="28" y="54">100% Static Zero-Libc ELF (No Vulkan · No CUDA · No ROCm · No libane.so) · Direct RM/UVM, KFD/AQL, drm_asahi + Dual-ANE</text>
+<rect x="28" y="72" width="12" height="12" rx="3" fill="#3fb950"/>
+<text class="leg" x="46" y="82.5">NVIDIA RTX 5090 32 GB (sm_120 Full VRAM)</text>
+<rect x="332" y="72" width="12" height="12" rx="3" fill="#d2a8ff"/>
+<text class="leg" x="350" y="82.5">Apple M1 Ultra 64 GB (AGX G13D + Dual-ANE)</text>
+<rect x="658" y="72" width="12" height="12" rx="3" fill="#ff7b72"/>
+<text class="leg" x="676" y="82.5">AMD RX 9060 XT 16 GB (RDNA 4 · 10.5 GiB cap)</text>
+<rect x="28" y="92" width="12" height="12" rx="3" fill="#58a6ff"/>
+<text class="leg" x="46" y="102.5">NVIDIA RTX 5090 Hybrid MoE (5.7 GiB VRAM cap + 16t AVX2)</text>
+<rect class="panel" x="24" y="116" width="516" height="404" rx="8" ry="8"/>
+<text class="ptitle" x="42" y="140">Decode Throughput (tok/s, higher is better)</text>
+<line x1="64" y1="462.0" x2="522" y2="462.0" stroke="#484f58" stroke-width="1"/>
+<text class="tick" x="56" y="466.0" text-anchor="end">0</text>
+<line x1="64" y1="395.3" x2="522" y2="395.3" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="56" y="399.3" text-anchor="end">100</text>
+<line x1="64" y1="328.7" x2="522" y2="328.7" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="56" y="332.7" text-anchor="end">200</text>
+<line x1="64" y1="262.0" x2="522" y2="262.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="56" y="266.0" text-anchor="end">300</text>
+<line x1="64" y1="195.3" x2="522" y2="195.3" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="56" y="199.3" text-anchor="end">400</text>
+<rect x="73.0" y="251.3" width="26" height="210.7" rx="3" fill="#3fb950"/>
+<text class="val" x="86.0" y="245.3" text-anchor="middle">316</text>
+<rect x="105.0" y="406.6" width="26" height="55.4" rx="3" fill="#d2a8ff"/>
+<text class="val" x="118.0" y="400.6" text-anchor="middle">83.1</text>
+<rect x="137.0" y="428.5" width="26" height="33.5" rx="3" fill="#ff7b72"/>
+<text class="val" x="150.0" y="422.5" text-anchor="middle">50.2</text>
+<rect x="169.0" y="403.2" width="26" height="58.8" rx="3" fill="#58a6ff"/>
+<text class="val" x="182.0" y="397.2" text-anchor="middle">88.2</text>
+<text class="x1" x="134" y="480" text-anchor="middle">Plain S=1</text>
+<text class="x2" x="134" y="494" text-anchor="middle">(short ctx)</text>
+<rect x="251.0" y="178.7" width="26" height="283.3" rx="3" fill="#3fb950"/>
+<text class="val" x="264.0" y="172.7" text-anchor="middle">425</text>
+<rect x="283.0" y="387.1" width="26" height="74.9" rx="3" fill="#d2a8ff"/>
+<text class="val" x="296.0" y="381.1" text-anchor="middle">112</text>
+<rect x="315.0" y="423.7" width="26" height="38.3" rx="3" fill="#ff7b72"/>
+<text class="val" x="328.0" y="417.7" text-anchor="middle">57.4</text>
+<text class="x1" x="296" y="480" text-anchor="middle">Fused S=2 MTP</text>
+<text class="x2" x="296" y="494" text-anchor="middle">(peak / code)</text>
+<rect x="415.0" y="306.9" width="26" height="155.1" rx="3" fill="#3fb950"/>
+<text class="val" x="428.0" y="300.9" text-anchor="middle">233</text>
+<rect x="447.0" y="414.2" width="26" height="47.8" rx="3" fill="#d2a8ff"/>
+<text class="val" x="460.0" y="408.2" text-anchor="middle">71.7</text>
+<text class="x1" x="444" y="480" text-anchor="middle">Long-Ctx Decode</text>
+<text class="x2" x="444" y="494" text-anchor="middle">(56K–65K Q8)</text>
+<rect class="panel" x="556" y="116" width="500" height="404" rx="8" ry="8"/>
+<text class="ptitle" x="574" y="140">Prefill Throughput (tok/s, higher is better)</text>
+<text class="hlab" x="574" y="166">RTX 5090 · S=512 Prefill (Q8_0)</text>
+<text class="hsub" x="574" y="179">vs 7,811 tok/s Vulkan (+10.4%) · exact IEEE</text>
+<rect x="574" y="185" width="345" height="15" rx="4" fill="#21262d"/>
+<rect x="574" y="185" width="330.5" height="15" rx="4" fill="#3fb950"/>
+<text class="valb" x="929" y="197">8,622 tok/s</text>
+<text class="hlab" x="574" y="224">RTX 5090 · 45K Cold FA2 Prefill</text>
+<text class="hsub" x="574" y="237">7.83 s wall · 2.75x vs scalar · 24K restore 15.8 ms</text>
+<rect x="574" y="243" width="345" height="15" rx="4" fill="#21262d"/>
+<rect x="574" y="243" width="220.5" height="15" rx="4" fill="#3fb950"/>
+<text class="valb" x="929" y="255">5,753 tok/s</text>
+<text class="hlab" x="574" y="282">M1 Ultra · S=512 Dual-ANE (full_dense)</text>
+<text class="hsub" x="574" y="295">456.5 ms incl. MTP · beats nanovk 1,092 · 0 .anec</text>
+<rect x="574" y="301" width="345" height="15" rx="4" fill="#21262d"/>
+<rect x="574" y="301" width="43.0" height="15" rx="4" fill="#d2a8ff"/>
+<text class="valb" x="929" y="313">1,121.5 tok/s</text>
+<text class="hlab" x="574" y="340">M1 Ultra · 21K Cold Dual-ANE (LAN)</text>
+<text class="hsub" x="574" y="353">26.5 s wall · +22% vs nanovk (662 tok/s)</text>
+<rect x="574" y="359" width="345" height="15" rx="4" fill="#21262d"/>
+<rect x="574" y="359" width="31.0" height="15" rx="4" fill="#d2a8ff"/>
+<text class="valb" x="929" y="371">809 tok/s</text>
+<text class="hlab" x="574" y="398">M1 Ultra · 56K Cold Dual-ANE (LAN)</text>
+<text class="hsub" x="574" y="411">87.0 s wall · +49% vs nanovk (431 tok/s) · CLI 667</text>
+<rect x="574" y="417" width="345" height="15" rx="4" fill="#21262d"/>
+<rect x="574" y="417" width="24.6" height="15" rx="4" fill="#d2a8ff"/>
+<text class="valb" x="929" y="429">642 tok/s</text>
+<text class="hlab" x="574" y="456">RX 9060 XT · 7.8K Cold WMMA (10.5 GiB)</text>
+<text class="hsub" x="574" y="469">13.9 s wall · 8.6x vs v0.1.1 · 0 spills, 0 faults</text>
+<rect x="574" y="475" width="345" height="15" rx="4" fill="#21262d"/>
+<rect x="574" y="475" width="21.4" height="15" rx="4" fill="#ff7b72"/>
+<text class="valb" x="929" y="487">559.5 tok/s</text>
+<text class="foot" x="28" y="542">All runs verified with exact S=1 vs S=2 MTP greedy parity (0 mismatches), 0 stack spills across all kernels, and 0 MiB leak (active_allocs=0) on teardown.</text>
+</svg>
