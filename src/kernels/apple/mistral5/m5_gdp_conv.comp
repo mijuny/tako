@@ -1,0 +1,65 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 8. GDP Causal Depthwise Conv1D (k=4) + SiLU (exact for any S >= 1)
+//    Grid: (ceil(C/256), 1, 1), Block: (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;           // BF16 [S, C]
+    uint64_t state_addr;       // F32 [C, 3] (input; also output when state_out_addr == 0)
+    uint64_t w_addr;           // BF16 [C, 4]
+    uint64_t out_addr;         // BF16 [S, C]
+    uint C;
+    uint S;
+    uint64_t state_out_addr;   // optional F32 [C, 3] (0 => in-place on state_addr)
+    uint64_t state_keep1_addr; // optional F32 [C, 3] (non-zero => snapshot after s == 0!)
+    uint64_t state_keep2_addr; // optional F32 [C, 3] (non-zero => snapshot after s == 1!)
+    uint64_t state_keep3_addr; // optional F32 [C, 3] (non-zero => snapshot after s == 2!)
+} p;
+
+void main() {
+    uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (c >= p.C) return;
+
+    U16BufRO w_buf = U16BufRO(p.w_addr + uint64_t(c) * 8UL);
+    F32BufRW st = F32BufRW(p.state_addr + uint64_t(c) * 12UL);
+
+    float w0 = bf16_to_f32(w_buf.v[0]);
+    float w1 = bf16_to_f32(w_buf.v[1]);
+    float w2 = bf16_to_f32(w_buf.v[2]);
+    float w3 = bf16_to_f32(w_buf.v[3]);
+
+    float h0 = st.v[0];
+    float h1 = st.v[1];
+    float h2 = st.v[2];
+
+    uint64_t c_off = uint64_t(c) * 2UL;
+    uint64_t stride = uint64_t(p.C) * 2UL;
+
+    for (uint s = 0u; s < p.S; ++s) {
+        uint64_t off = uint64_t(s) * stride + c_off;
+        float x = bf16_to_f32(U16BufRO(p.x_addr + off).v[0]);
+        float conv = fma(w3, x, fma(w2, h2, fma(w1, h1, w0 * h0)));
+        U16BufWO(p.out_addr + off).v[0] = f32_to_bf16(silu_f32(conv));
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+        uint64_t keep_va = (s == 0u) ? p.state_keep1_addr :
+                           (s == 1u) ? p.state_keep2_addr :
+                           (s == 2u) ? p.state_keep3_addr : 0UL;
+        if (keep_va != 0UL) {
+            F32BufWO kv = F32BufWO(keep_va + uint64_t(c) * 12UL);
+            kv.v[0] = h0;
+            kv.v[1] = h1;
+            kv.v[2] = h2;
+        }
+    }
+
+    uint64_t dst_va = (p.state_out_addr != 0UL) ? p.state_out_addr : p.state_addr;
+    F32BufWO dst = F32BufWO(dst_va + uint64_t(c) * 12UL);
+    dst.v[0] = h0;
+    dst.v[1] = h1;
+    dst.v[2] = h2;
+}

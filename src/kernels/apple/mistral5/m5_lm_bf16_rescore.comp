@@ -1,0 +1,155 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 29. Exact Lossless 2-Stage LM Head — Bit-Exact BF16 Candidate Rescore & Finalize
+//     Rescores ONLY the surviving rescore_ids[s, 0..cnt-1] against exact BF16 output.weight
+//     using the IDENTICAL lane partition, FMA order, and subgroup reduction as m5_bf16_gemv (S==1)
+//     and m5_bf16_gemv_s4 (S>1) -> 0 ULP bit-identical out_tok, out_val, and candidate set!
+//     Phases (Block 128 = 4 subgroups):
+//       0: Grid (max_rescore / 4, S, 1) -> exact BF16 dot for each surviving row -> rescore_vals[s, idx]
+//       1: Grid (1, S, 1)               -> exact argmax (lowest ID on tie) + exact cand_delta compact!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;            // BF16 [S, K]
+    uint64_t w_addr;            // BF16 [vocab_size, K]
+    uint64_t rescore_cnt_addr;  // U32  [S]
+    uint64_t rescore_ids_addr;  // U32  [S, max_rescore]
+    uint64_t rescore_vals_addr; // F32  [S, max_rescore]
+    uint64_t out_tok_addr;      // U32  [S]
+    uint64_t out_val_addr;      // F32  [S]
+    uint64_t cand_cnt_addr;     // U32  [S]
+    uint64_t cand_ids_addr;     // U32  [S, max_cands]
+    uint64_t cand_vals_addr;    // F32  [S, max_cands]
+    uint64_t overflow_addr;     // U32  [1]
+    uint64_t delta_addr;        // Optional F32* dynamic cand_delta
+    uint K;                     // 3072
+    uint S;                     // 1 => match m5_bf16_gemv; >1 => match m5_bf16_gemv_s4
+    uint max_rescore;           // 2048
+    uint max_cands;             // 512
+    uint phase;                 // 0 or 1
+    float delta;                // fallback delta when delta_addr == 0
+} p;
+
+shared float s_v[4];
+shared uint s_i[4];
+shared float s_best_v;
+
+void main() {
+    // Strictly read-only on overflow_addr (finalized by filter phase 3 + inter-dispatch barrier).
+    if (UintBufRO(p.overflow_addr).v[0] != 0u) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint s = gl_WorkGroupID.y;
+    uint cnt = UintBufRO(p.rescore_cnt_addr).v[s];
+
+    if (cnt == 0u || cnt > p.max_rescore) return;
+
+    uint64_t r_off = uint64_t(s) * uint64_t(p.max_rescore) * 4UL;
+    UintBufRO ids_in = UintBufRO(p.rescore_ids_addr + r_off);
+
+    if (p.phase == 0u) {
+        // Reset global cand_cnt[s] here so the inter-dispatch G13X barrier orders it
+        // before phase 1's buffer atomicAdd increments!
+        if (gl_WorkGroupID.x == 0u && tid == 0u) {
+            UintBufWO(p.cand_cnt_addr).v[s] = 0u;
+        }
+        uint idx = gl_WorkGroupID.x * 4u + sg;
+        if (idx >= cnt) return;
+        uint vocab_id = ids_in.v[idx];
+
+        uint v4_per_row = p.K >> 3u;
+        uint64_t row_bytes = uint64_t(p.K) * 2UL;
+        Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr + uint64_t(s) * row_bytes);
+        Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr + uint64_t(vocab_id) * row_bytes);
+
+        float acc = 0.0;
+        if (p.S == 1u) {
+            for (uint vi = lane; vi < v4_per_row; vi += 32u) {
+                acc += dot8_bf16_bf16(x_v4.v[vi], w_v4.v[vi]);
+            }
+            acc = sg_sum(acc);
+        } else {
+            for (uint vi = lane; vi < v4_per_row; vi += 32u) {
+                uvec4 wv = w_v4.v[vi];
+                uvec4 xv = x_v4.v[vi];
+                float w0 = uintBitsToFloat(wv.x << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+                float w2 = uintBitsToFloat(wv.y << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+                float w4 = uintBitsToFloat(wv.z << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
+                float w6 = uintBitsToFloat(wv.w << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
+                float d = fma(uintBitsToFloat(xv.x << 16u), w0, uintBitsToFloat(xv.x & 0xffff0000u) * w1);
+                d = fma(uintBitsToFloat(xv.y << 16u), w2, fma(uintBitsToFloat(xv.y & 0xffff0000u), w3, d));
+                d = fma(uintBitsToFloat(xv.z << 16u), w4, fma(uintBitsToFloat(xv.z & 0xffff0000u), w5, d));
+                d = fma(uintBitsToFloat(xv.w << 16u), w6, fma(uintBitsToFloat(xv.w & 0xffff0000u), w7, d));
+                acc += d;
+            }
+            acc = subgroupAdd(acc);
+        }
+        if (lane == 0u) {
+            F32BufWO(p.rescore_vals_addr + r_off).v[idx] = acc;
+        }
+        return;
+    }
+
+    // phase == 1: exact argmax (lowest vocab_id on tie) + exact cand_delta compaction
+    F32BufRO vals_in = F32BufRO(p.rescore_vals_addr + r_off);
+    float best_v = -3.402823466e+38;
+    uint best_i = 0xffffffffu;
+    for (uint idx = tid; idx < cnt; idx += 128u) {
+        float v = vals_in.v[idx];
+        uint vid = ids_in.v[idx];
+        if (v > best_v || (v == best_v && vid < best_i)) {
+            best_v = v;
+            best_i = vid;
+        }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = subgroupShuffleXor(best_v, off);
+        uint oi = subgroupShuffleXor(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0u) {
+        s_v[sg] = best_v;
+        s_i[sg] = best_i;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float gv = s_v[0];
+        uint gi = s_i[0];
+        for (uint w = 1u; w < 4u; ++w) {
+            if (s_v[w] > gv || (s_v[w] == gv && s_i[w] < gi)) {
+                gv = s_v[w];
+                gi = s_i[w];
+            }
+        }
+        s_best_v = gv;
+        UintBufWO(p.out_tok_addr).v[s] = gi;
+        F32BufWO(p.out_val_addr).v[s] = gv;
+    }
+    barrier();
+
+    float eff_delta = (p.delta_addr != 0UL) ? F32BufRO(p.delta_addr).v[0] : p.delta;
+    if (eff_delta <= 0.0) return;
+
+    float thresh = s_best_v - eff_delta;
+    UintBufRW cc_buf = UintBufRW(p.cand_cnt_addr + uint64_t(s) * 4UL);
+    UintBufWO cids = UintBufWO(p.cand_ids_addr + uint64_t(s) * uint64_t(p.max_cands) * 4UL);
+    F32BufWO cvals = F32BufWO(p.cand_vals_addr + uint64_t(s) * uint64_t(p.max_cands) * 4UL);
+    for (uint idx = tid; idx < cnt; idx += 128u) {
+        float v = vals_in.v[idx];
+        if (v >= thresh) {
+            uint pos = atomicAdd(cc_buf.v[0], 1u);
+            if (pos < p.max_cands) {
+                cids.v[pos] = ids_in.v[idx];
+                cvals.v[pos] = v;
+            }
+        }
+    }
+}

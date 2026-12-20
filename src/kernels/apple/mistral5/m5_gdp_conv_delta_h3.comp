@@ -1,0 +1,300 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 36. Fused GDP Causal Conv1D (Q/K/V, k=4) + SiLU + Gated DeltaProduct (H=24, R=3) for S <= 4!
+//     Eliminates 32 G13X barriers + all 32x q_conv/k_conv/v_conv global scratch write/read round-trips!
+//     Head h owns strictly private Q[h*128..+127], K[h*384..+383], V[h*192..+191] conv channels.
+//     Conv prologue runs BEFORE loading r0..r3 (0 register overlap!), stages exact BF16 silu(conv)
+//     into s_q_conv[4][128], s_k_conv[4][384], s_v_conv[4][192] (8,976 B total SMEM), and preserves
+//     0-ULP bit-identical FP32 conv state + keep1/2/3/out bank snapshots!
+//     Grid: (24, 1, 1), Block: (512, 1, 1)
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;            // BF16 [S, 24, 128] (raw pre-conv q_buf!)
+    uint64_t k_addr;            // BF16 [S, 24, 3, 128] (raw pre-conv k_buf!)
+    uint64_t v_addr;            // BF16 [S, 24, 3, 64] (raw pre-conv v_buf!)
+    uint64_t beta_addr;         // F32  [S, 24, 3]
+    uint64_t decay_addr;        // F32  [S, 24]
+    uint64_t neg_exp_a_addr;    // F32  [24]
+    uint64_t dt_bias_addr;      // F32  [24]
+    uint64_t z_addr;            // BF16 [S, 24, 64]
+    uint64_t o_norm_addr;       // BF16 [24, 64]
+    uint64_t state_addr;        // F32  [24, 64, 128]
+    uint64_t out_addr;          // BF16 [S, 24, 64]
+    uint64_t q_conv_w_addr;     // BF16 [3072, 4]
+    uint64_t k_conv_w_addr;     // BF16 [9216, 4]
+    uint64_t v_conv_w_addr;     // BF16 [4608, 4]
+    uint64_t conv_state_addr;   // Contiguous bank base: Q[3072,3] | K[9216,3] | V[4608,3]
+    uint64_t conv_out_addr;     // Optional output bank base (0 => in-place on conv_state_addr)
+    uint64_t conv_keep1_addr;   // Optional bank base for s==0 snapshot
+    uint64_t conv_keep2_addr;   // Optional bank base for s==1 snapshot
+    uint64_t conv_keep3_addr;   // Optional bank base for s==2 snapshot
+    uint64_t state_out_addr;    // Optional F32 [24, 64, 128] (0 => in-place on state_addr)
+    uint64_t state_keep1_addr;  // Optional F32 [24, 64, 128] (tok == 0)
+    uint64_t state_keep2_addr;  // Optional F32 [24, 64, 128] (tok == 1)
+    uint64_t state_keep3_addr;  // Optional F32 [24, 64, 128] (tok == 2)
+    uint S;                     // 1..4
+    float norm_eps;             // 1e-5
+} p;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4BufRW {
+    vec4 v[];
+};
+
+const uint64_t CONV_K_OFF = 3072UL * 12UL;            // 36,864 B
+const uint64_t CONV_V_OFF = (3072UL + 9216UL) * 12UL; // 147,456 B
+
+shared uint16_t s_q_conv[4][128]; // 1,024 B
+shared uint16_t s_k_conv[4][384]; // 3,072 B
+shared uint16_t s_v_conv[4][192]; // 1,536 B
+shared vec4 s_k0[32];             //   512 B
+shared vec4 s_k1[32];             //   512 B
+shared vec4 s_k2[32];             //   512 B
+shared vec4 s_q[32];              //   512 B
+shared float s_v0[64];            //   256 B
+shared float s_v1[64];            //   256 B
+shared float s_v2[64];            //   256 B
+shared float s_z[64];             //   256 B
+shared float s_yg[64];            //   256 B
+shared float s_meta[4];           //    16 B
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;   // 0..15
+    uint lane = tid & 31u; // 0..31
+    if (p.S == 0u || p.S > 4u) return;
+
+    // ------------------------------------------------------------------------
+    // Prologue: Fused Q/K/V Causal Conv1D (k=4) + SiLU -> BF16 SMEM + bank state!
+    // Runs BEFORE r0..r3 are live so conv registers do not add to main-loop pressure.
+    // ------------------------------------------------------------------------
+    {
+        uint64_t conv_dst_base = (p.conv_out_addr != 0UL) ? p.conv_out_addr : p.conv_state_addr;
+
+        // 1. Q (tid 0..127 -> 128 channels) and K (tid 128..511 -> 384 channels) in parallel!
+        if (tid < 128u) {
+            uint c = h * 128u + tid;
+            U16BufRO wb = U16BufRO(p.q_conv_w_addr + uint64_t(c) * 8UL);
+            F32BufRW st = F32BufRW(p.conv_state_addr + uint64_t(c) * 12UL);
+            float w0 = bf16_to_f32(wb.v[0]), w1 = bf16_to_f32(wb.v[1]);
+            float w2 = bf16_to_f32(wb.v[2]), w3 = bf16_to_f32(wb.v[3]);
+            float h0 = st.v[0], h1 = st.v[1], h2 = st.v[2];
+            uint64_t c_off = uint64_t(c) * 2UL;
+            for (uint s = 0u; s < p.S; ++s) {
+                float x = bf16_to_f32(U16BufRO(p.q_addr + uint64_t(s) * 6144UL + c_off).v[0]);
+                float conv = fma(w3, x, fma(w2, h2, fma(w1, h1, w0 * h0)));
+                s_q_conv[s][tid] = f32_to_bf16(silu_f32(conv));
+                h0 = h1; h1 = h2; h2 = x;
+                uint64_t kbase = (s == 0u) ? p.conv_keep1_addr :
+                                 (s == 1u) ? p.conv_keep2_addr :
+                                 (s == 2u) ? p.conv_keep3_addr : 0UL;
+                if (kbase != 0UL) {
+                    F32BufWO kv = F32BufWO(kbase + uint64_t(c) * 12UL);
+                    kv.v[0] = h0; kv.v[1] = h1; kv.v[2] = h2;
+                }
+            }
+            F32BufWO dst = F32BufWO(conv_dst_base + uint64_t(c) * 12UL);
+            dst.v[0] = h0; dst.v[1] = h1; dst.v[2] = h2;
+        } else {
+            uint lc = tid - 128u; // 0..383
+            uint c = h * 384u + lc;
+            U16BufRO wb = U16BufRO(p.k_conv_w_addr + uint64_t(c) * 8UL);
+            F32BufRW st = F32BufRW(p.conv_state_addr + CONV_K_OFF + uint64_t(c) * 12UL);
+            float w0 = bf16_to_f32(wb.v[0]), w1 = bf16_to_f32(wb.v[1]);
+            float w2 = bf16_to_f32(wb.v[2]), w3 = bf16_to_f32(wb.v[3]);
+            float h0 = st.v[0], h1 = st.v[1], h2 = st.v[2];
+            uint64_t c_off = uint64_t(c) * 2UL;
+            for (uint s = 0u; s < p.S; ++s) {
+                float x = bf16_to_f32(U16BufRO(p.k_addr + uint64_t(s) * 18432UL + c_off).v[0]);
+                float conv = fma(w3, x, fma(w2, h2, fma(w1, h1, w0 * h0)));
+                s_k_conv[s][lc] = f32_to_bf16(silu_f32(conv));
+                h0 = h1; h1 = h2; h2 = x;
+                uint64_t kbase = (s == 0u) ? p.conv_keep1_addr :
+                                 (s == 1u) ? p.conv_keep2_addr :
+                                 (s == 2u) ? p.conv_keep3_addr : 0UL;
+                if (kbase != 0UL) {
+                    F32BufWO kv = F32BufWO(kbase + CONV_K_OFF + uint64_t(c) * 12UL);
+                    kv.v[0] = h0; kv.v[1] = h1; kv.v[2] = h2;
+                }
+            }
+            F32BufWO dst = F32BufWO(conv_dst_base + CONV_K_OFF + uint64_t(c) * 12UL);
+            dst.v[0] = h0; dst.v[1] = h1; dst.v[2] = h2;
+        }
+
+        // 2. V (tid 0..191 -> 192 channels)
+        if (tid < 192u) {
+            uint c = h * 192u + tid;
+            U16BufRO wb = U16BufRO(p.v_conv_w_addr + uint64_t(c) * 8UL);
+            F32BufRW st = F32BufRW(p.conv_state_addr + CONV_V_OFF + uint64_t(c) * 12UL);
+            float w0 = bf16_to_f32(wb.v[0]), w1 = bf16_to_f32(wb.v[1]);
+            float w2 = bf16_to_f32(wb.v[2]), w3 = bf16_to_f32(wb.v[3]);
+            float h0 = st.v[0], h1 = st.v[1], h2 = st.v[2];
+            uint64_t c_off = uint64_t(c) * 2UL;
+            for (uint s = 0u; s < p.S; ++s) {
+                float x = bf16_to_f32(U16BufRO(p.v_addr + uint64_t(s) * 9216UL + c_off).v[0]);
+                float conv = fma(w3, x, fma(w2, h2, fma(w1, h1, w0 * h0)));
+                s_v_conv[s][tid] = f32_to_bf16(silu_f32(conv));
+                h0 = h1; h1 = h2; h2 = x;
+                uint64_t kbase = (s == 0u) ? p.conv_keep1_addr :
+                                 (s == 1u) ? p.conv_keep2_addr :
+                                 (s == 2u) ? p.conv_keep3_addr : 0UL;
+                if (kbase != 0UL) {
+                    F32BufWO kv = F32BufWO(kbase + CONV_V_OFF + uint64_t(c) * 12UL);
+                    kv.v[0] = h0; kv.v[1] = h1; kv.v[2] = h2;
+                }
+            }
+            F32BufWO dst = F32BufWO(conv_dst_base + CONV_V_OFF + uint64_t(c) * 12UL);
+            dst.v[0] = h0; dst.v[1] = h1; dst.v[2] = h2;
+        }
+    }
+    barrier();
+
+    // ------------------------------------------------------------------------
+    // Main GDP H=24 R=3 DeltaProduct Loop (verbatim math vs m5_gdp_delta_h3!)
+    // ------------------------------------------------------------------------
+    uint j0 = sg * 4u;
+    uint64_t head_st_va = p.state_addr + uint64_t(h) * 64UL * 128UL * 4UL;
+    Vec4BufRW st0 = Vec4BufRW(head_st_va + uint64_t(j0 + 0u) * 512UL);
+    Vec4BufRW st1 = Vec4BufRW(head_st_va + uint64_t(j0 + 1u) * 512UL);
+    Vec4BufRW st2 = Vec4BufRW(head_st_va + uint64_t(j0 + 2u) * 512UL);
+    Vec4BufRW st3 = Vec4BufRW(head_st_va + uint64_t(j0 + 3u) * 512UL);
+
+    vec4 r0 = st0.v[lane];
+    vec4 r1 = st1.v[lane];
+    vec4 r2 = st2.v[lane];
+    vec4 r3 = st3.v[lane];
+
+    float neg_exp_a = F32BufRO(p.neg_exp_a_addr).v[h];
+    float dt_b = F32BufRO(p.dt_bias_addr).v[h];
+    U16BufRO o_norm_h = U16BufRO(p.o_norm_addr + uint64_t(h) * 128UL);
+
+    const float INV_SQRT_128 = 0.08838834764831845;
+
+    for (uint tok = 0u; tok < p.S; ++tok) {
+        if (sg < 3u) {
+            uint kb = sg * 128u + lane * 4u;
+            vec4 kv = vec4(
+                bf16_to_f32(s_k_conv[tok][kb + 0u]),
+                bf16_to_f32(s_k_conv[tok][kb + 1u]),
+                bf16_to_f32(s_k_conv[tok][kb + 2u]),
+                bf16_to_f32(s_k_conv[tok][kb + 3u])
+            );
+            float n2 = subgroupAdd(dot(kv, kv));
+            vec4 kn = kv * inversesqrt(n2 + 1e-6);
+            if (sg == 0u) s_k0[lane] = kn;
+            else if (sg == 1u) s_k1[lane] = kn;
+            else s_k2[lane] = kn;
+        } else if (sg == 3u) {
+            uint qb = lane * 4u;
+            vec4 qv = vec4(
+                bf16_to_f32(s_q_conv[tok][qb + 0u]),
+                bf16_to_f32(s_q_conv[tok][qb + 1u]),
+                bf16_to_f32(s_q_conv[tok][qb + 2u]),
+                bf16_to_f32(s_q_conv[tok][qb + 3u])
+            );
+            float n2 = subgroupAdd(dot(qv, qv));
+            s_q[lane] = qv * (inversesqrt(n2 + 1e-6) * INV_SQRT_128);
+        } else if (sg == 4u) {
+            uint v0i = lane;
+            uint v1i = lane + 32u;
+            s_v0[v0i] = bf16_to_f32(s_v_conv[tok][v0i]);
+            s_v0[v1i] = bf16_to_f32(s_v_conv[tok][v1i]);
+            s_v1[v0i] = bf16_to_f32(s_v_conv[tok][64u + v0i]);
+            s_v1[v1i] = bf16_to_f32(s_v_conv[tok][64u + v1i]);
+            s_v2[v0i] = bf16_to_f32(s_v_conv[tok][128u + v0i]);
+            s_v2[v1i] = bf16_to_f32(s_v_conv[tok][128u + v1i]);
+        } else if (sg == 5u) {
+            uint64_t z_base = p.z_addr + ((uint64_t(tok) * 24UL + uint64_t(h)) * 64UL) * 2UL;
+            U16BufRO zb = U16BufRO(z_base);
+            s_z[lane] = bf16_to_f32(zb.v[lane]);
+            s_z[lane + 32u] = bf16_to_f32(zb.v[lane + 32u]);
+            if (lane < 3u) {
+                uint64_t bo = (((uint64_t(tok) * 24UL + uint64_t(h)) * 3UL + uint64_t(lane)) * 4UL);
+                float br = F32BufRO(p.beta_addr + bo).v[0];
+                s_meta[lane] = 1.0 / (1.0 + exp(-br));
+            } else if (lane == 3u) {
+                float gr = F32BufRO(p.decay_addr + (uint64_t(tok) * 24UL + uint64_t(h)) * 4UL).v[0];
+                s_meta[3] = exp(neg_exp_a * softplus_f32(gr + dt_b));
+            }
+        }
+        barrier();
+
+        float decay = s_meta[3];
+        r0 *= decay;
+        r1 *= decay;
+        r2 *= decay;
+        r3 *= decay;
+
+        {
+            vec4 k = s_k0[lane];
+            float b = s_meta[0];
+            r0 = fma(vec4(b * (s_v0[j0 + 0u] - subgroupAdd(dot(r0, k)))), k, r0);
+            r1 = fma(vec4(b * (s_v0[j0 + 1u] - subgroupAdd(dot(r1, k)))), k, r1);
+            r2 = fma(vec4(b * (s_v0[j0 + 2u] - subgroupAdd(dot(r2, k)))), k, r2);
+            r3 = fma(vec4(b * (s_v0[j0 + 3u] - subgroupAdd(dot(r3, k)))), k, r3);
+        }
+        {
+            vec4 k = s_k1[lane];
+            float b = s_meta[1];
+            r0 = fma(vec4(b * (s_v1[j0 + 0u] - subgroupAdd(dot(r0, k)))), k, r0);
+            r1 = fma(vec4(b * (s_v1[j0 + 1u] - subgroupAdd(dot(r1, k)))), k, r1);
+            r2 = fma(vec4(b * (s_v1[j0 + 2u] - subgroupAdd(dot(r2, k)))), k, r2);
+            r3 = fma(vec4(b * (s_v1[j0 + 3u] - subgroupAdd(dot(r3, k)))), k, r3);
+        }
+        {
+            vec4 k = s_k2[lane];
+            float b = s_meta[2];
+            r0 = fma(vec4(b * (s_v2[j0 + 0u] - subgroupAdd(dot(r0, k)))), k, r0);
+            r1 = fma(vec4(b * (s_v2[j0 + 1u] - subgroupAdd(dot(r1, k)))), k, r1);
+            r2 = fma(vec4(b * (s_v2[j0 + 2u] - subgroupAdd(dot(r2, k)))), k, r2);
+            r3 = fma(vec4(b * (s_v2[j0 + 3u] - subgroupAdd(dot(r3, k)))), k, r3);
+        }
+
+        uint64_t keep_va = (tok == 0u) ? p.state_keep1_addr :
+                           (tok == 1u) ? p.state_keep2_addr :
+                           (tok == 2u) ? p.state_keep3_addr : 0UL;
+        if (keep_va != 0UL) {
+            uint64_t k_head = keep_va + uint64_t(h) * 32768UL + uint64_t(j0) * 512UL;
+            Vec4BufRW(k_head +    0UL).v[lane] = r0;
+            Vec4BufRW(k_head +  512UL).v[lane] = r1;
+            Vec4BufRW(k_head + 1024UL).v[lane] = r2;
+            Vec4BufRW(k_head + 1536UL).v[lane] = r3;
+        }
+
+        {
+            vec4 q = s_q[lane];
+            float y0 = subgroupAdd(dot(r0, q));
+            float y1 = subgroupAdd(dot(r1, q));
+            float y2 = subgroupAdd(dot(r2, q));
+            float y3 = subgroupAdd(dot(r3, q));
+            if (lane == 0u) {
+                s_yg[j0 + 0u] = y0 * silu_f32(s_z[j0 + 0u]);
+                s_yg[j0 + 1u] = y1 * silu_f32(s_z[j0 + 1u]);
+                s_yg[j0 + 2u] = y2 * silu_f32(s_z[j0 + 2u]);
+                s_yg[j0 + 3u] = y3 * silu_f32(s_z[j0 + 3u]);
+            }
+        }
+        barrier();
+
+        if (sg == 0u) {
+            float g0 = s_yg[lane];
+            float g1 = s_yg[lane + 32u];
+            float sq = subgroupAdd(g0 * g0 + g1 * g1);
+            float inv_rms = inversesqrt(sq * 0.015625 + p.norm_eps);
+            uint64_t o_base = p.out_addr + ((uint64_t(tok) * 24UL + uint64_t(h)) * 64UL) * 2UL;
+            U16BufWO ob = U16BufWO(o_base);
+            ob.v[lane]       = f32_to_bf16(g0 * inv_rms * bf16_to_f32(o_norm_h.v[lane]));
+            ob.v[lane + 32u] = f32_to_bf16(g1 * inv_rms * bf16_to_f32(o_norm_h.v[lane + 32u]));
+        }
+    }
+
+    uint64_t dst_va = (p.state_out_addr != 0UL) ? p.state_out_addr : p.state_addr;
+    uint64_t dst_head = dst_va + uint64_t(h) * 32768UL + uint64_t(j0) * 512UL;
+    Vec4BufRW(dst_head +    0UL).v[lane] = r0;
+    Vec4BufRW(dst_head +  512UL).v[lane] = r1;
+    Vec4BufRW(dst_head + 1024UL).v[lane] = r2;
+    Vec4BufRW(dst_head + 1536UL).v[lane] = r3;
+}

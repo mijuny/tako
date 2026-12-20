@@ -1,0 +1,97 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 16. Ultra-Low-GPR 2-Row/Subgroup Direct UMA OCP-MXFP4 MoE W2 (ZERO SMEM, ZERO barriers!)
+//     64 threads = 2 subgroups x 2 rows/subgroup = 4 rows/WG!
+//     Streams 1 uvec4 of mid (8 BF16) + 1 u32 of w0 & w1 -> 88 GPRs, 2x less L1D mid traffic & BF16 unpack!
+//     Single unified loop supports BOTH fused & split-top_k modes:
+//       out_f32 == 0: fused top_k combine -> BF16 [S, M], Grid: (ceil(M/4), S, 1)
+//       out_f32 == 1: fused top_k combine -> F32  [S, M], Grid: (ceil(M/4), S, 1)
+//       out_f32 == 2: parallel split-top_k -> F32 [S, top_k, M], Grid: (ceil(M/4), top_k, S)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t mid_addr;        // BF16 [S, top_k, K]
+    uint64_t experts_base_va; // Base VA of layer's 512-expert MXFP4 BO
+    uint64_t idx_addr;        // U32 [S, top_k]
+    uint64_t rw_addr;         // F32 [S, top_k] (unused when out_f32 == 2)
+    uint64_t out_addr;        // F32 [S, M] (1), BF16 [S, M] (0), or F32 [S, top_k, M] (2)
+    uint M;                   // 768
+    uint K;                   // 4096 (128 blocks of 32)
+    uint top_k;               // 10
+    uint out_f32;             // 0=fused BF16, 1=fused F32, 2=split-top_k F32
+} p;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row0 = gl_WorkGroupID.x * 4u + sg * 2u;
+    uint row1 = row0 + 1u;
+    if (row0 >= p.M) return;
+    bool has1 = (row1 < p.M);
+
+    bool is_split = (p.out_f32 == 2u);
+    uint s = is_split ? gl_WorkGroupID.z : gl_WorkGroupID.y;
+    uint k_start = is_split ? gl_WorkGroupID.y : 0u;
+    uint k_end = is_split ? (k_start + 1u) : p.top_k;
+
+    UintBufRO idx_s = UintBufRO(p.idx_addr + uint64_t(s) * uint64_t(p.top_k) * 4UL);
+    F32BufRO rw_s = F32BufRO(p.rw_addr + uint64_t(s) * uint64_t(p.top_k) * 4UL);
+    uint n_blk = p.K >> 5u;
+    uint n_u32 = p.K >> 3u;
+    uint64_t mid_k_bytes = uint64_t(p.K) * 2UL;
+
+    float total0 = 0.0, total1 = 0.0;
+    for (uint k_slot = k_start; k_slot < k_end; ++k_slot) {
+        uint eid = idx_s.v[k_slot];
+        if (eid >= 512u) continue;
+
+        uint64_t exp_va = p.experts_base_va + uint64_t(eid) * M5_EXP_TOTAL_BYTES;
+        Uvec4BufRO mid_v4 = Uvec4BufRO(p.mid_addr + (uint64_t(s) * uint64_t(p.top_k) + uint64_t(k_slot)) * mid_k_bytes);
+        UintBufRO w0_u32 = UintBufRO(exp_va + M5_OFF_W2 + uint64_t(row0) * uint64_t(n_blk) * 16UL);
+        U8BufRO sc0_row = U8BufRO(exp_va + M5_OFF_W2S + uint64_t(row0) * uint64_t(n_blk));
+        UintBufRO w1_u32 = UintBufRO(exp_va + M5_OFF_W2 + uint64_t(has1 ? row1 : row0) * uint64_t(n_blk) * 16UL);
+        U8BufRO sc1_row = U8BufRO(exp_va + M5_OFF_W2S + uint64_t(has1 ? row1 : row0) * uint64_t(n_blk));
+
+        float e0 = 0.0, e1 = 0.0;
+        for (uint qi = lane; qi < n_u32; qi += 32u) {
+            uvec4 mv = mid_v4.v[qi];
+            uint w0 = w0_u32.v[qi];
+            uint w1 = w1_u32.v[qi];
+            uint bi = qi >> 2u;
+            float sc0 = ue8m0_to_f32(uint(sc0_row.v[bi])) * 16384.0;
+            float sc1 = ue8m0_to_f32(uint(sc1_row.v[bi])) * 16384.0;
+
+            float p0 = uintBitsToFloat(mv.x << 16u), p1 = uintBitsToFloat(mv.x & 0xffff0000u);
+            float p2 = uintBitsToFloat(mv.y << 16u), p3 = uintBitsToFloat(mv.y & 0xffff0000u);
+            float p4 = uintBitsToFloat(mv.z << 16u), p5 = uintBitsToFloat(mv.z & 0xffff0000u);
+            float p6 = uintBitsToFloat(mv.w << 16u), p7 = uintBitsToFloat(mv.w & 0xffff0000u);
+            e0 = fma(dot8_f32_e2m1_scaled(p0, p1, p2, p3, p4, p5, p6, p7, w0), sc0, e0);
+            e1 = fma(dot8_f32_e2m1_scaled(p0, p1, p2, p3, p4, p5, p6, p7, w1), sc1, e1);
+        }
+        float rw = is_split ? 1.0 : rw_s.v[k_slot];
+        total0 = is_split ? e0 : fma(e0, rw, total0);
+        total1 = is_split ? e1 : fma(e1, rw, total1);
+    }
+    total0 = subgroupAdd(total0);
+    total1 = subgroupAdd(total1);
+
+    if (lane == 0u) {
+        if (is_split) {
+            uint64_t b = (uint64_t(s) * uint64_t(p.top_k) + uint64_t(k_start)) * uint64_t(p.M);
+            F32BufWO(p.out_addr + (b + uint64_t(row0)) * 4UL).v[0] = total0;
+            if (has1) F32BufWO(p.out_addr + (b + uint64_t(row1)) * 4UL).v[0] = total1;
+        } else {
+            uint64_t b = uint64_t(s) * uint64_t(p.M);
+            if (p.out_f32 != 0u) {
+                F32BufWO(p.out_addr + (b + uint64_t(row0)) * 4UL).v[0] = total0;
+                if (has1) F32BufWO(p.out_addr + (b + uint64_t(row1)) * 4UL).v[0] = total1;
+            } else {
+                U16BufWO(p.out_addr + (b + uint64_t(row0)) * 2UL).v[0] = f32_to_bf16(total0);
+                if (has1) U16BufWO(p.out_addr + (b + uint64_t(row1)) * 2UL).v[0] = f32_to_bf16(total1);
+            }
+        }
+    }
+}

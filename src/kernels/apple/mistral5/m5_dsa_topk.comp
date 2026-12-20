@@ -1,0 +1,592 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_vote : require
+#include "m5_common.glsl"
+
+// 12B. Exact Deterministic O(N) 4-pass Radix Top-K Selection (topk=2048)
+//      Per-subgroup 8-way histogram + 2-bin uniform subgroup ballot collapse:
+//      eliminates 256-thread SMEM atomic serialization on skewed exponent passes (shift=24, 16)!
+//      Two modes (100% bit-identical deterministic ascending output order!):
+//      - Single-WG mode (phase == 0, prefill S >= 8): Grid (S, 1, 1), Block (256, 1, 1)
+//          128-bit Vec4BufRO loads + subgroupAny early skip + 4x fewer emit barriers +
+//          exact 1-pass s_rem==1 atomicMin fast-path (~2.0x faster at 51K context!).
+//      - Multi-WG 32-core 5-dispatch mode (decode/MTP S <= 4, num_wgs_x = 32):
+//          phase 1 (shift=24,16,8,0): Grid (32, S, 1) -> reduce prev hist bank (in-WG, 0 extra dispatch!) + scan scores -> hist[pass]
+//          phase 4:                   Grid (32, S, 1) -> reduce hist[3] + derive exact per-WG gt/eq from hist[0..3] (0 count scan!) + parallel ascending emit!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4BufRO {
+    vec4 v[];
+};
+
+layout(push_constant) uniform Params {
+    uint64_t scores_addr; // F32 [S, kv_stride]
+    uint64_t topk_addr;   // U32 [S, topk]
+    uint64_t pos_addr;    // Optional U32* dynamic pos0
+    uint64_t tmp_addr;    // Optional U32 [S, 32784] scratch for multi-WG 5-dispatch mode
+    uint pos0;
+    uint kv_stride;
+    uint topk;
+    uint num_wgs_x;       // 1 for phase 0; 32 for phases 1 & 4
+    uint phase;           // 0=single-WG, 1=fused reduce+hist, 4=fused final reduce+counts+emit
+    uint shift;           // 24, 16, 8, 0 (used in phase 1)
+} p;
+
+const uint HIST_BANK_U32 = 8192u;  // 32 WGs * 256 bins
+const uint OFF_META      = 32768u; // 4 * 8192
+const uint OFF_B0        = OFF_META + 0u;
+const uint OFF_B1        = OFF_META + 1u;
+const uint OFF_B2        = OFF_META + 2u;
+const uint OFF_REM0      = OFF_META + 4u;
+const uint OFF_REM1      = OFF_META + 5u;
+const uint OFF_REM2      = OFF_META + 6u;
+const uint TMP_SLOT_U32  = 32784u;
+
+shared uint s_hist[8][256]; // 8 KiB: 1 private histogram per subgroup (ZERO inter-SG contention!)
+shared uint s_sg_cnt[2][8];
+shared uint s_sg_cnt2[2][8];
+shared uint s_prefix;
+shared uint s_rem;
+shared uint s_first_eq;
+shared uint s_b[4];
+
+uint f32_to_ordered_u32(float f) {
+    if (isnan(f) || isinf(f)) return 0u;
+    if (f == 0.0) f = 0.0;
+    uint u = floatBitsToUint(f);
+    return ((u & 0x80000000u) != 0u) ? ~u : (u | 0x80000000u);
+}
+
+// Uniform-control-flow subgroup-coalesced histogram update into s_hist[sg][0..255].
+// Collapses the 2 dominant bins in the subgroup into single uncontended atomicAdds!
+void sg_hist_add(uint sg, uint lane, bool match, uint bin) {
+    uint m_any = subgroupBallot(match).x;
+    if (m_any == 0u) return;
+    uint l0 = findLSB(m_any);
+    uint b0 = subgroupShuffle(bin, l0);
+    uint m0 = subgroupBallot(match && (bin == b0)).x;
+    if (lane == l0) atomicAdd(s_hist[sg][b0], bitCount(m0));
+
+    bool rem1 = match && (bin != b0);
+    uint m_rem1 = subgroupBallot(rem1).x;
+    if (m_rem1 == 0u) return;
+    uint l1 = findLSB(m_rem1);
+    uint b1 = subgroupShuffle(bin, l1);
+    uint m1 = subgroupBallot(rem1 && (bin == b1)).x;
+    if (lane == l1) atomicAdd(s_hist[sg][b1], bitCount(m1));
+
+    if (rem1 && (bin != b1)) {
+        atomicAdd(s_hist[sg][bin], 1u);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;   // 0..7
+    uint lane = tid & 31u; // 0..31
+
+    if (p.phase == 0u) {
+        uint s = gl_WorkGroupID.x;
+        uint pos0 = ((p.pos_addr != 0UL) ? UintBufRO(p.pos_addr).v[0] : 0u) + p.pos0;
+        uint kv_len = pos0 + s + 1u;
+        uint K = p.topk;
+        if (kv_len <= K) return;
+
+        uint64_t sc_va = p.scores_addr + uint64_t(s) * uint64_t(p.kv_stride) * 4UL;
+        F32BufRO scores = F32BufRO(sc_va);
+        Vec4BufRO scores4 = Vec4BufRO(sc_va);
+        UintBufWO out_idx = UintBufWO(p.topk_addr + uint64_t(s) * uint64_t(K) * 4UL);
+
+        if (tid == 0u) { s_prefix = 0u; s_rem = K; s_first_eq = 0xffffffffu; }
+        barrier();
+
+        bool use_v4 = ((sc_va & 15UL) == 0UL);
+        uint n_v4 = use_v4 ? (kv_len >> 2u) : 0u;
+        uint v4_end = n_v4 << 2u;
+        uint n_v4_aligned = (n_v4 + 255u) & ~255u;
+        uint tail_aligned = ((kv_len - v4_end) + 255u) & ~255u;
+
+        for (int sh = 24; sh >= 0; sh -= 8) {
+            for (uint w = 0u; w < 8u; ++w) s_hist[w][tid] = 0u;
+            barrier();
+            uint mask = (sh == 24) ? 0u : (~0u << uint(sh + 8));
+            uint pref = s_prefix;
+            uint ush = uint(sh);
+
+            for (uint vi = tid; vi < n_v4_aligned; vi += 256u) {
+                uint k0 = 0u, k1 = 0u, k2 = 0u, k3 = 0u;
+                bool m0 = false, m1 = false, m2 = false, m3 = false;
+                if (vi < n_v4) {
+                    vec4 fv = scores4.v[vi];
+                    k0 = f32_to_ordered_u32(fv.x);
+                    k1 = f32_to_ordered_u32(fv.y);
+                    k2 = f32_to_ordered_u32(fv.z);
+                    k3 = f32_to_ordered_u32(fv.w);
+                    m0 = (k0 & mask) == pref;
+                    m1 = (k1 & mask) == pref;
+                    m2 = (k2 & mask) == pref;
+                    m3 = (k3 & mask) == pref;
+                }
+                if (subgroupAny(m0 || m1 || m2 || m3)) {
+                    sg_hist_add(sg, lane, m0, (k0 >> ush) & 0xffu);
+                    sg_hist_add(sg, lane, m1, (k1 >> ush) & 0xffu);
+                    sg_hist_add(sg, lane, m2, (k2 >> ush) & 0xffu);
+                    sg_hist_add(sg, lane, m3, (k3 >> ush) & 0xffu);
+                }
+            }
+            for (uint tj = tid; tj < tail_aligned; tj += 256u) {
+                uint j = v4_end + tj;
+                bool match = false;
+                uint bin = 0u;
+                if (j < kv_len) {
+                    uint key = f32_to_ordered_u32(scores.v[j]);
+                    if ((key & mask) == pref) {
+                        match = true;
+                        bin = (key >> ush) & 0xffu;
+                    }
+                }
+                sg_hist_add(sg, lane, match, bin);
+            }
+            barrier();
+            uint sum = 0u;
+            for (uint w = 0u; w < 8u; ++w) sum += s_hist[w][tid];
+            s_hist[0][tid] = sum;
+            barrier();
+            if (tid == 0u) {
+                uint rem = s_rem;
+                uint chosen = 0u;
+                for (int b = 255; b >= 0; --b) {
+                    uint c = s_hist[0][b];
+                    if (rem <= c) { chosen = uint(b); break; }
+                    rem -= c;
+                }
+                s_prefix = pref | (chosen << ush);
+                s_rem = rem;
+            }
+            barrier();
+        }
+
+        uint thresh = s_prefix;
+        uint need_eq = s_rem;
+        uint lane_mask = (1u << lane) - 1u;
+        uint buf_idx = 0u;
+        uint cur_base = 0u;
+
+        // Vec4 gt-emit pass (1024 elements/barrier = 4x fewer barriers!).
+        // When need_eq == 1 (99.9%+ of real scores), also records min(j : key==thresh) via atomicMin
+        // so the entire 2nd eq-emit pass is skipped with 100% bit-identical ascending determinism!
+        for (uint vbase = 0u; vbase < n_v4; vbase += 256u) {
+            uint vi = vbase + tid;
+            uint j0 = vi << 2u;
+            uint gt_mask = 0u;
+            uint eq_mask = 0u;
+            if (vi < n_v4) {
+                vec4 fv = scores4.v[vi];
+                uint k0 = f32_to_ordered_u32(fv.x);
+                uint k1 = f32_to_ordered_u32(fv.y);
+                uint k2 = f32_to_ordered_u32(fv.z);
+                uint k3 = f32_to_ordered_u32(fv.w);
+                gt_mask = (uint(k0 > thresh) << 0u) | (uint(k1 > thresh) << 1u) | (uint(k2 > thresh) << 2u) | (uint(k3 > thresh) << 3u);
+                if (need_eq == 1u) {
+                    eq_mask = (uint(k0 == thresh) << 0u) | (uint(k1 == thresh) << 1u) | (uint(k2 == thresh) << 2u) | (uint(k3 == thresh) << 3u);
+                }
+            }
+            if (eq_mask != 0u) {
+                atomicMin(s_first_eq, j0 + findLSB(eq_mask));
+            }
+            uint my_gt = bitCount(gt_mask);
+            uint sg_off = subgroupExclusiveAdd(my_gt);
+            uint sg_tot = subgroupAdd(my_gt);
+            if (lane == 0u) s_sg_cnt[buf_idx][sg] = sg_tot;
+            barrier();
+            uint w_off = 0u, csum = 0u;
+            for (uint w = 0u; w < 8u; ++w) {
+                uint c = s_sg_cnt[buf_idx][w];
+                if (w < sg) w_off += c;
+                csum += c;
+            }
+            if (csum > 0u) {
+                uint dst = cur_base + w_off + sg_off;
+                for (uint b = 0u; b < 4u; ++b) {
+                    if (((gt_mask >> b) & 1u) != 0u) {
+                        if (dst < K) out_idx.v[dst] = j0 + b;
+                        dst += 1u;
+                    }
+                }
+                cur_base += csum;
+            }
+            buf_idx ^= 1u;
+        }
+        for (uint base = v4_end; base < kv_len; base += 256u) {
+            uint j = base + tid;
+            uint key = (j < kv_len) ? f32_to_ordered_u32(scores.v[j]) : 0u;
+            bool match = (j < kv_len) && (key > thresh);
+            if (need_eq == 1u && j < kv_len && key == thresh) {
+                atomicMin(s_first_eq, j);
+            }
+            uint m = subgroupBallot(match).x;
+            if (lane == 0u) s_sg_cnt[buf_idx][sg] = bitCount(m);
+            barrier();
+            uint w_off = 0u, csum = 0u;
+            for (uint w = 0u; w < 8u; ++w) {
+                uint c = s_sg_cnt[buf_idx][w];
+                if (w < sg) w_off += c;
+                csum += c;
+            }
+            if (match) {
+                uint pos = cur_base + w_off + bitCount(m & lane_mask);
+                if (pos < K) out_idx.v[pos] = j;
+            }
+            cur_base += csum;
+            buf_idx ^= 1u;
+        }
+
+        if (need_eq == 1u) {
+            barrier();
+            if (tid == 0u && cur_base < K && s_first_eq < kv_len) {
+                out_idx.v[cur_base] = s_first_eq;
+            }
+            return;
+        }
+
+        // Exact deterministic ascending vec4 eq-emit pass when ties exist (need_eq > 1)
+        for (uint vbase = 0u; vbase < n_v4; vbase += 256u) {
+            if (cur_base >= K) break;
+            uint vi = vbase + tid;
+            uint j0 = vi << 2u;
+            uint eq_mask = 0u;
+            if (vi < n_v4) {
+                vec4 fv = scores4.v[vi];
+                eq_mask = (uint(f32_to_ordered_u32(fv.x) == thresh) << 0u) |
+                          (uint(f32_to_ordered_u32(fv.y) == thresh) << 1u) |
+                          (uint(f32_to_ordered_u32(fv.z) == thresh) << 2u) |
+                          (uint(f32_to_ordered_u32(fv.w) == thresh) << 3u);
+            }
+            uint my_eq = bitCount(eq_mask);
+            uint sg_off = subgroupExclusiveAdd(my_eq);
+            uint sg_tot = subgroupAdd(my_eq);
+            if (lane == 0u) s_sg_cnt[buf_idx][sg] = sg_tot;
+            barrier();
+            uint w_off = 0u, csum = 0u;
+            for (uint w = 0u; w < 8u; ++w) {
+                uint c = s_sg_cnt[buf_idx][w];
+                if (w < sg) w_off += c;
+                csum += c;
+            }
+            if (csum > 0u) {
+                uint dst = cur_base + w_off + sg_off;
+                for (uint b = 0u; b < 4u; ++b) {
+                    if (((eq_mask >> b) & 1u) != 0u) {
+                        if (dst < K) out_idx.v[dst] = j0 + b;
+                        dst += 1u;
+                    }
+                }
+                cur_base += csum;
+            }
+            buf_idx ^= 1u;
+        }
+        for (uint base = v4_end; base < kv_len; base += 256u) {
+            if (cur_base >= K) break;
+            uint j = base + tid;
+            bool match = (j < kv_len) && (f32_to_ordered_u32(scores.v[j]) == thresh);
+            uint m = subgroupBallot(match).x;
+            if (lane == 0u) s_sg_cnt[buf_idx][sg] = bitCount(m);
+            barrier();
+            uint w_off = 0u, csum = 0u;
+            for (uint w = 0u; w < 8u; ++w) {
+                uint c = s_sg_cnt[buf_idx][w];
+                if (w < sg) w_off += c;
+                csum += c;
+            }
+            if (match) {
+                uint pos = cur_base + w_off + bitCount(m & lane_mask);
+                if (pos < K) out_idx.v[pos] = j;
+            }
+            cur_base += csum;
+            buf_idx ^= 1u;
+        }
+        return;
+    }
+
+    // Multi-WG 32-core 5-dispatch mode (phase 1 with shift=24,16,8,0, then phase 4)
+    uint s = gl_WorkGroupID.y;
+    uint wg = gl_WorkGroupID.x;
+    uint nw = min(p.num_wgs_x, 32u);
+    if (wg >= nw) return;
+    uint pos0 = ((p.pos_addr != 0UL) ? UintBufRO(p.pos_addr).v[0] : 0u) + p.pos0;
+    uint kv_len = pos0 + s + 1u;
+    uint K = p.topk;
+    if (kv_len <= K) return;
+
+    uint64_t sc_va = p.scores_addr + uint64_t(s) * uint64_t(p.kv_stride) * 4UL;
+    F32BufRO scores = F32BufRO(sc_va);
+    Vec4BufRO scores4 = Vec4BufRO(sc_va);
+    UintBufRW tmp = UintBufRW(p.tmp_addr + uint64_t(s) * uint64_t(TMP_SLOT_U32) * 4UL);
+
+    // Contiguous 4-element-aligned chunk [j_start, j_end) per WG:
+    // preserves exact ascending order AND 16-byte Vec4 alignment across all 4 histogram passes + emit!
+    if (nw == 0u) return;
+    uint chunk = (((kv_len + nw - 1u) / nw) + 3u) & ~3u;
+    uint j_start = min(kv_len, wg * chunk);
+    uint j_end = min(kv_len, j_start + chunk);
+    uint n_elem = j_end - j_start;
+    bool use_v4 = ((sc_va & 15UL) == 0UL);
+    uint v4_start = j_start >> 2u;
+    uint n_v4 = use_v4 ? (n_elem >> 2u) : 0u;
+    uint v4_end = j_start + (n_v4 << 2u);
+
+    if (p.phase == 1u) {
+        uint sh = p.shift;
+        uint pass = (24u - sh) >> 3u; // 0, 1, 2, 3
+        uint pref = 0u;
+        uint mask = 0u;
+        if (pass == 0u) {
+            for (uint w = 0u; w < 8u; ++w) s_hist[w][tid] = 0u;
+            barrier();
+        } else {
+            // Bin-major histogram bank [pass][bin=tid][wg=0..31]: contiguous per-bin reduce!
+            uint prev_base = (pass - 1u) * HIST_BANK_U32 + tid * 32u;
+            uint hsum = 0u;
+            for (uint w = 0u; w < nw; ++w) {
+                hsum += tmp.v[prev_base + w];
+            }
+            s_hist[0][tid] = hsum;
+            for (uint w = 1u; w < 8u; ++w) s_hist[w][tid] = 0u;
+            barrier();
+            if (tid == 0u) {
+                uint rem = (pass == 1u) ? K : tmp.v[OFF_REM0 + (pass - 2u)];
+                uint chosen = 0u;
+                for (int b = 255; b >= 0; --b) {
+                    uint c = s_hist[0][b];
+                    if (rem <= c) { chosen = uint(b); break; }
+                    rem -= c;
+                }
+                uint pprev = (pass == 1u)
+                    ? (chosen << 24u)
+                    : ((pass == 2u)
+                        ? ((tmp.v[OFF_B0] << 24u) | (chosen << 16u))
+                        : ((tmp.v[OFF_B0] << 24u) | (tmp.v[OFF_B1] << 16u) | (chosen << 8u)));
+                s_prefix = pprev;
+                if (wg == 0u) {
+                    tmp.v[OFF_B0 + (pass - 1u)] = chosen;
+                    tmp.v[OFF_REM0 + (pass - 1u)] = rem;
+                }
+            }
+            barrier();
+            s_hist[0][tid] = 0u;
+            barrier();
+            pref = s_prefix;
+            mask = (~0u << (sh + 8u));
+        }
+
+        uint n_v4_aligned = (n_v4 + 255u) & ~255u;
+        for (uint vi = tid; vi < n_v4_aligned; vi += 256u) {
+            uint k0 = 0u, k1 = 0u, k2 = 0u, k3 = 0u;
+            bool m0 = false, m1 = false, m2 = false, m3 = false;
+            if (vi < n_v4) {
+                vec4 fv = scores4.v[v4_start + vi];
+                k0 = f32_to_ordered_u32(fv.x);
+                k1 = f32_to_ordered_u32(fv.y);
+                k2 = f32_to_ordered_u32(fv.z);
+                k3 = f32_to_ordered_u32(fv.w);
+                m0 = (k0 & mask) == pref;
+                m1 = (k1 & mask) == pref;
+                m2 = (k2 & mask) == pref;
+                m3 = (k3 & mask) == pref;
+            }
+            if (subgroupAny(m0 || m1 || m2 || m3)) {
+                sg_hist_add(sg, lane, m0, (k0 >> sh) & 0xffu);
+                sg_hist_add(sg, lane, m1, (k1 >> sh) & 0xffu);
+                sg_hist_add(sg, lane, m2, (k2 >> sh) & 0xffu);
+                sg_hist_add(sg, lane, m3, (k3 >> sh) & 0xffu);
+            }
+        }
+        uint tail_aligned = ((j_end - v4_end) + 255u) & ~255u;
+        for (uint tj = tid; tj < tail_aligned; tj += 256u) {
+            bool match = false;
+            uint bin = 0u;
+            uint j = v4_end + tj;
+            if (j < j_end) {
+                uint key = f32_to_ordered_u32(scores.v[j]);
+                if ((key & mask) == pref) {
+                    match = true;
+                    bin = (key >> sh) & 0xffu;
+                }
+            }
+            sg_hist_add(sg, lane, match, bin);
+        }
+        barrier();
+        uint sum = 0u;
+        for (uint w = 0u; w < 8u; ++w) sum += s_hist[w][tid];
+        // Bin-major store: [pass][bin=tid][wg]
+        tmp.v[pass * HIST_BANK_U32 + tid * 32u + wg] = sum;
+        return;
+    }
+
+    // phase == 4: fused final reduce(hist[3]) + exact per-WG gt/eq derivation from bin-major hist[0..3] + parallel ascending vec4 emit!
+    uint b3_base = 3u * HIST_BANK_U32 + tid * 32u;
+    uint hsum3 = 0u;
+    for (uint w = 0u; w < nw; ++w) {
+        hsum3 += tmp.v[b3_base + w];
+    }
+    s_hist[0][tid] = hsum3;
+    barrier();
+    if (tid == 0u) {
+        uint rem = tmp.v[OFF_REM2];
+        uint chosen = 0u;
+        for (int b = 255; b >= 0; --b) {
+            uint c = s_hist[0][b];
+            if (rem <= c) { chosen = uint(b); break; }
+            rem -= c;
+        }
+        uint b0 = tmp.v[OFF_B0];
+        uint b1 = tmp.v[OFF_B1];
+        uint b2 = tmp.v[OFF_B2];
+        s_b[0] = b0;
+        s_b[1] = b1;
+        s_b[2] = b2;
+        s_b[3] = chosen;
+        s_prefix = (b0 << 24u) | (b1 << 16u) | (b2 << 8u) | chosen;
+    }
+    barrier();
+
+    uint b3 = s_b[3];
+    uint thresh = s_prefix;
+
+    uint my_gt_before = 0u;
+    uint my_gt_total = 0u;
+    for (uint p_i = 0u; p_i < 4u; ++p_i) {
+        if (tid > s_b[p_i]) {
+            uint bin_base = p_i * HIST_BANK_U32 + tid * 32u;
+            for (uint w = 0u; w < nw; ++w) {
+                uint v = tmp.v[bin_base + w];
+                my_gt_total += v;
+                if (w < wg) my_gt_before += v;
+            }
+        }
+    }
+    uint eq_before = 0u;
+    for (uint w = tid; w < wg; w += 256u) {
+        eq_before += tmp.v[3u * HIST_BANK_U32 + b3 * 32u + w];
+    }
+
+    my_gt_before = subgroupAdd(my_gt_before);
+    my_gt_total = subgroupAdd(my_gt_total);
+    eq_before = subgroupAdd(eq_before);
+    if (lane == 0u) {
+        s_sg_cnt[0][sg] = my_gt_before;
+        s_sg_cnt[1][sg] = my_gt_total;
+        s_sg_cnt2[0][sg] = eq_before;
+    }
+    barrier();
+
+    uint base_gt = 0u;
+    uint total_gt = 0u;
+    uint base_eq = 0u;
+    for (uint w = 0u; w < 8u; ++w) {
+        base_gt += s_sg_cnt[0][w];
+        total_gt += s_sg_cnt[1][w];
+        base_eq += s_sg_cnt2[0][w];
+    }
+    base_eq += total_gt;
+    barrier();
+
+    UintBufWO out_idx = UintBufWO(p.topk_addr + uint64_t(s) * uint64_t(K) * 4UL);
+    uint lane_mask = (1u << lane) - 1u;
+    uint buf_idx = 0u;
+    uint cur_gt = base_gt;
+    uint cur_eq = base_eq;
+
+    for (uint vbase = 0u; vbase < n_v4; vbase += 256u) {
+        uint vi = vbase + tid;
+        uint j0 = (v4_start + vi) << 2u;
+        uint gt_mask = 0u;
+        uint eq_mask = 0u;
+        if (vi < n_v4) {
+            vec4 fv = scores4.v[v4_start + vi];
+            uint k0 = f32_to_ordered_u32(fv.x);
+            uint k1 = f32_to_ordered_u32(fv.y);
+            uint k2 = f32_to_ordered_u32(fv.z);
+            uint k3 = f32_to_ordered_u32(fv.w);
+            gt_mask = (uint(k0 > thresh) << 0u) | (uint(k1 > thresh) << 1u) | (uint(k2 > thresh) << 2u) | (uint(k3 > thresh) << 3u);
+            eq_mask = (uint(k0 == thresh) << 0u) | (uint(k1 == thresh) << 1u) | (uint(k2 == thresh) << 2u) | (uint(k3 == thresh) << 3u);
+        }
+        uint my_gt = bitCount(gt_mask);
+        uint my_eq = bitCount(eq_mask);
+        uint sg_off_gt = subgroupExclusiveAdd(my_gt);
+        uint sg_tot_gt = subgroupAdd(my_gt);
+        uint sg_off_eq = subgroupExclusiveAdd(my_eq);
+        uint sg_tot_eq = subgroupAdd(my_eq);
+        if (lane == 0u) {
+            s_sg_cnt[buf_idx][sg] = sg_tot_gt;
+            s_sg_cnt2[buf_idx][sg] = sg_tot_eq;
+        }
+        barrier();
+
+        uint off_gt = 0u, sum_gt = 0u;
+        uint off_eq = 0u, sum_eq = 0u;
+        for (uint w = 0u; w < 8u; ++w) {
+            uint cg = s_sg_cnt[buf_idx][w];
+            uint ce = s_sg_cnt2[buf_idx][w];
+            if (w < sg) { off_gt += cg; off_eq += ce; }
+            sum_gt += cg;
+            sum_eq += ce;
+        }
+        if (sum_gt > 0u) {
+            uint dst = cur_gt + off_gt + sg_off_gt;
+            for (uint b = 0u; b < 4u; ++b) {
+                if (((gt_mask >> b) & 1u) != 0u) {
+                    if (dst < K) out_idx.v[dst] = j0 + b;
+                    dst += 1u;
+                }
+            }
+            cur_gt += sum_gt;
+        }
+        if (sum_eq > 0u) {
+            uint dst = cur_eq + off_eq + sg_off_eq;
+            for (uint b = 0u; b < 4u; ++b) {
+                if (((eq_mask >> b) & 1u) != 0u) {
+                    if (dst < K) out_idx.v[dst] = j0 + b;
+                    dst += 1u;
+                }
+            }
+            cur_eq += sum_eq;
+        }
+        buf_idx ^= 1u;
+    }
+
+    for (uint base = v4_end; base < j_end; base += 256u) {
+        uint j = base + tid;
+        bool in_r = (j < j_end);
+        uint key = in_r ? f32_to_ordered_u32(scores.v[j]) : 0u;
+        bool is_gt = in_r && (key > thresh);
+        bool is_eq = in_r && (key == thresh);
+        uint m_gt = subgroupBallot(is_gt).x;
+        uint m_eq = subgroupBallot(is_eq).x;
+        if (lane == 0u) {
+            s_sg_cnt[buf_idx][sg] = bitCount(m_gt);
+            s_sg_cnt2[buf_idx][sg] = bitCount(m_eq);
+        }
+        barrier();
+
+        uint off_gt = 0u, sum_gt = 0u;
+        uint off_eq = 0u, sum_eq = 0u;
+        for (uint w = 0u; w < 8u; ++w) {
+            uint cg = s_sg_cnt[buf_idx][w];
+            uint ce = s_sg_cnt2[buf_idx][w];
+            if (w < sg) { off_gt += cg; off_eq += ce; }
+            sum_gt += cg;
+            sum_eq += ce;
+        }
+        if (is_gt) {
+            uint pos = cur_gt + off_gt + bitCount(m_gt & lane_mask);
+            if (pos < K) out_idx.v[pos] = j;
+        } else if (is_eq) {
+            uint pos = cur_eq + off_eq + bitCount(m_eq & lane_mask);
+            if (pos < K) out_idx.v[pos] = j;
+        }
+        cur_gt += sum_gt;
+        cur_eq += sum_eq;
+        buf_idx ^= 1u;
+    }
+}

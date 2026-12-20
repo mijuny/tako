@@ -1,0 +1,48 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 22. FP32 Candidate Compaction for fast temperature/top-p sampling
+//     Supports dynamic delta_addr (in io_buf) so S=1 decode graphs can fuse
+//     candidate compaction inside the SAME single AGX submit (0 extra ioctl!).
+//     When effective delta <= 0.0 (greedy mode), exits immediately (~2 us).
+//     Grid: (256, 1, 1), Block: (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t logits_f32;
+    uint64_t out_val_addr;
+    uint64_t cand_cnt_addr;
+    uint64_t cand_ids_addr;
+    uint64_t cand_vals_addr;
+    uint64_t delta_addr;   // Optional F32* dynamic delta (0 -> use p.delta)
+    uint64_t guard_addr;   // Optional U32*: if non-zero and *guard_addr == 0, skip immediately!
+    uint vocab_size;
+    uint max_cands;
+    float delta;
+    uint num_wgs_x;
+} p;
+
+void main() {
+    if (p.guard_addr != 0UL && UintBufRO(p.guard_addr).v[0] == 0u) return;
+    float delta = (p.delta_addr != 0UL) ? F32BufRO(p.delta_addr).v[0] : p.delta;
+    if (delta <= 0.0) return;
+
+    float thresh = F32BufRO(p.out_val_addr).v[0] - delta;
+    F32BufRO logits = F32BufRO(p.logits_f32);
+    UintBufRW cnt_buf = UintBufRW(p.cand_cnt_addr);
+    UintBufWO ids = UintBufWO(p.cand_ids_addr);
+    F32BufWO vals = F32BufWO(p.cand_vals_addr);
+
+    uint stride = p.num_wgs_x * 256u;
+    for (uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x; i < p.vocab_size; i += stride) {
+        float v = logits.v[i];
+        if (v >= thresh) {
+            uint slot = atomicAdd(cnt_buf.v[0], 1u);
+            if (slot < p.max_cands) {
+                ids.v[slot] = i;
+                vals.v[slot] = v;
+            }
+        }
+    }
+}

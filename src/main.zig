@@ -15,6 +15,7 @@ const nv5_qwen4 = @import("qwen4_cli.zig");
 const mistral5_cli = @import("mistral5_cli.zig");
 const server = @import("server.zig");
 const amd_cli = @import("amd_cli.zig");
+const agx_cli = @import("agx_cli.zig");
 const tako_cache = @import("pack/tako_cache.zig");
 const cpu_moe = @import("kernels/cpu/moe_q4_simd.zig");
 
@@ -404,6 +405,38 @@ pub fn main(init: std.process.Init) !void {
         try server.cmdServe(std.heap.smp_allocator, args[2..]);
         return;
     }
+    if (std.mem.eql(u8, cmd, "agx-probe")) {
+        try agx_cli.cmdAgxProbe(args[2..]);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "agx-launch-test")) {
+        try agx_cli.cmdAgxLaunchTest(allocator, args[2..]);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "agx-membw")) {
+        try agx_cli.cmdAgxMembw(allocator, args[2..]);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "agx-chain-bench")) {
+        try agx_cli.cmdAgxChainBench(allocator, args[2..]);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "agx-m5-kernel-test")) {
+        try agx_cli.cmdAgxM5KernelTest(allocator, args[2..]);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "agx-m5-bench")) {
+        try agx_cli.cmdAgxM5Bench(allocator, args[2..]);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "agx-m5-mtp-test")) {
+        try agx_cli.cmdAgxM5MtpTest(allocator, args[2..]);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "agx-mistral5-gen")) {
+        try agx_cli.cmdAgxMistral5Gen(allocator, args[2..]);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "amd-qwen4-layer-test")) {
         try amd_cli.cmdAmdQwen4LayerTest(allocator, args[2..]);
         return;
@@ -505,4 +538,10 @@ test {
     _ = @import("kernels/nv/registry.zig");
     _ = @import("models/nv_expert_tier.zig");
     _ = @import("models/kv_archive.zig");
+    _ = @import("hal/apple/asahi_abi.zig");
+    _ = @import("hal/apple/cdm.zig");
+    _ = @import("hal/apple/agxbin.zig");
+    _ = @import("kernels/apple/mistral5_abi.zig");
+    _ = @import("models/mistral5_agx.zig");
+    _ = agx_cli;
 }

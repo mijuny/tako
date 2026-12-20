@@ -14,6 +14,7 @@ const linux = std.os.linux;
 const kfd = @import("../hal/amd/kfd.zig");
 const topo = @import("../hal/amd/topology.zig");
 const replay = @import("../hal/amd/replay.zig");
+const capabilities = @import("../hal/capabilities.zig");
 const kabi = @import("../kernels/abi.zig");
 const safetensors = @import("../safetensors.zig");
 const weights_mod = @import("../weights.zig");
@@ -738,7 +739,7 @@ pub const AmdWeightStore = struct {
         if (!all_fit_vram) {
             try self.initHotPoolBalanced(total_exp_layers, expert_tables_host, mtp_table_host.*);
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
     }
 
     pub fn loadModelTiered(
@@ -974,7 +975,7 @@ pub const AmdWeightStore = struct {
         if (!all_fit_vram) {
             try self.initHotPoolBalanced(total_exp_layers, expert_tables_host, mtp_table_host.*);
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
     }
 };
 
@@ -1828,7 +1829,7 @@ pub const Qwen4Amd = struct {
         }
         @memset(logits_host_stg, 0);
 
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         return .{
             .allocator = allocator,
@@ -1990,7 +1991,7 @@ pub const Qwen4Amd = struct {
         if (self.gdn_conv_hist_buf.slice()) |s| @memset(s, 0);
         if (self.gdn_spec_buf.slice()) |s| @memset(s, 0);
         if (self.mtp_kv_buf.slice()) |s| @memset(s, 0);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         self.ple_prev_toks = .{ EOS_TOKEN_ID, EOS_TOKEN_ID };
         self.ple_tok_hist = [_]u32{EOS_TOKEN_ID} ** (2 + MAX_BATCH);
         self.pos = 0;
@@ -2932,7 +2933,7 @@ pub const Qwen4Amd = struct {
                 next_prev = .{ next_prev[1], t };
             }
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         return next_prev;
     }
 
@@ -2982,7 +2983,7 @@ pub const Qwen4Amd = struct {
             return .{ .next_tok = 0, .max_logit = 0.0, .dispatches = @intCast(g.templates.len) };
         }
 
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         self.updateDecodeHotPool(1, false);
         const io_base = self.io_buf.host_ptr.?;
         const out_tok_ptr: *const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.out_tok))));
@@ -3108,7 +3109,7 @@ pub const Qwen4Amd = struct {
                 self.mtp_pos += if (is_first) (S - 1) else S;
             }
             if (is_last) {
-                asm volatile ("lfence" ::: .{ .memory = true });
+                capabilities.cpuLoadFence();
                 const out_tok_ptr: *const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.out_tok))));
                 const out_val_ptr: *const f32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.out_val))));
                 const next_tok = out_tok_ptr.*;
@@ -3145,7 +3146,7 @@ pub const Qwen4Amd = struct {
         const ctrl_dst: [*]u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.step_ctrl))));
         tok_dst[0] = anchor;
         ctrl_dst[48] = self.mtp_pos;
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         const bk = splitBucket(self.mtp_pos);
         const pos_addr = self.ioAddr(self.io_layout.step_ctrl) + 192;
@@ -3170,7 +3171,7 @@ pub const Qwen4Amd = struct {
         }
         try self.mtp_draft_init_graphs[bk].?.submitAndWait(&self.dev.queue, 0, STEP_TIMEOUT_NS);
 
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         const draft_ptr: *const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.mtp_draft_toks))));
         if (draft_ptr.* >= VOCAB) return error.InvalidModelOutput;
         self.mtp_pos += 1;
@@ -3206,7 +3207,7 @@ pub const Qwen4Amd = struct {
         const g = &self.s2_mtp_graphs[bank][bk].?;
         try g.submitAndWait(&self.dev.queue, 0, STEP_TIMEOUT_NS);
 
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         self.updateDecodeHotPool(2, self.mtp != null);
         const io_base = self.io_buf.host_ptr orelse return error.HostMappingMissing;
         const out_tok: [*]const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.out_tok))));
@@ -3269,7 +3270,7 @@ pub const Qwen4Amd = struct {
         const ctrl_dst: [*]u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.step_ctrl))));
         tok_dst[0] = bonus_tok;
         ctrl_dst[48] = pos0; // dynamic rollback MTP position (+192B into step_ctrl)
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         const bank = self.gdn_state_buf_idx;
         const bk = splitBucket(pos0);
@@ -3348,7 +3349,7 @@ pub const Qwen4Amd = struct {
         self.mtp_pos = pos0 + 1;
         if (!draft_next) return 0;
 
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         const draft_ptr: *const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.mtp_draft_toks))));
         if (draft_ptr.* >= VOCAB) return error.InvalidModelOutput;
         return draft_ptr.*;
@@ -3372,7 +3373,7 @@ pub const Qwen4Amd = struct {
         const ctrl_dst: [*]u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.step_ctrl))));
         tok_dst[0] = sampled_tok1;
         ctrl_dst[48] = mtp_pos_target;
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         const bk = splitBucket(mtp_pos_target);
         const pos_addr = self.ioAddr(self.io_layout.step_ctrl) + 192;
@@ -3397,7 +3398,7 @@ pub const Qwen4Amd = struct {
         }
         try self.mtp_redraft_graphs[bk].?.submitAndWait(&self.dev.queue, 0, STEP_TIMEOUT_NS);
 
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         const draft_ptr: *const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.mtp_draft_toks))));
         if (draft_ptr.* >= VOCAB) return error.InvalidModelOutput;
         return draft_ptr.*;
@@ -3416,7 +3417,7 @@ pub const Qwen4Amd = struct {
         const io_base = self.io_buf.host_ptr orelse return;
         const hist_bytes: usize = MAX_TIER_LAYERS * NUM_EXPERTS * 4;
         @memset(io_base[@intCast(self.io_layout.layer_exp_hist)..][0..hist_bytes], 0);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
     }
 
     /// Promote cold expert `eid` into `layer_slot`'s lowest-score resident ReBAR VRAM hot slot.
@@ -3478,7 +3479,7 @@ pub const Qwen4Amd = struct {
         var hp = &self.store.hot_pool;
         if (!hp.enabled) return;
         const io_base = self.io_buf.host_ptr orelse return;
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         const hist: [*]const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.layer_exp_hist))));
 
         hp.step_clock +%= 1;
@@ -3517,7 +3518,7 @@ pub const Qwen4Amd = struct {
             }
         }
         hp.prefill_promotions += total_promos;
-        if (total_promos > 0) asm volatile ("sfence" ::: .{ .memory = true });
+        if (total_promos > 0) capabilities.cpuStoreFence();
     }
 
     fn updateDecodeHotPool(self: *Qwen4Amd, S: u32, include_mtp: bool) void {
@@ -3565,7 +3566,7 @@ pub const Qwen4Amd = struct {
             }
         }
         if (promos > 0) {
-            asm volatile ("sfence" ::: .{ .memory = true });
+            capabilities.cpuStoreFence();
             var ts1: linux.timespec = undefined;
             _ = linux.clock_gettime(.MONOTONIC, &ts1);
             const t1_ns: u64 = @as(u64, @intCast(ts1.sec)) * 1_000_000_000 + @as(u64, @intCast(ts1.nsec));
@@ -3576,7 +3577,7 @@ pub const Qwen4Amd = struct {
     /// Read the last layer's top-8 routed expert indices (from coherent io_buf for S<=2 decode).
     pub fn readLastTop8(self: *const Qwen4Amd, out: *[TOP_K]u32) !void {
         const io_base = self.io_buf.host_ptr orelse return error.HostMappingMissing;
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         const last_slot: usize = if (self.layers.len > 0) self.layers.len - 1 else 0;
         const src: [*]const u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.layer_top8_idx)) + last_slot * 2 * TOP_K * 4));
         for (0..TOP_K) |k| out[k] = src[k];
@@ -3615,9 +3616,9 @@ pub const Qwen4Amd = struct {
         if (self.layers[layer_slot].orig_expert_table) |orig_tbl| {
             const orig = orig_tbl[expert_id];
             if ((orig.flags & 1) == (if (to_vram) @as(u64, 1) else @as(u64, 0))) {
-                asm volatile ("sfence" ::: .{ .memory = true });
+                capabilities.cpuStoreFence();
                 tbl[expert_id] = orig;
-                asm volatile ("sfence" ::: .{ .memory = true });
+                capabilities.cpuStoreFence();
                 if (old_reloc_idx) |ri| {
                     const was_vram = self.reloc_bufs.items[ri].is_vram;
                     const old_sz = self.reloc_bufs.items[ri].size;
@@ -3670,7 +3671,7 @@ pub const Qwen4Amd = struct {
         const ds_va = dw_va + EXP_W_BYTES;
         const db_va = ds_va + EXP_SB_BYTES;
 
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         tbl[expert_id] = .{
             .gw = gw_va,
             .gs = gs_va,
@@ -3683,7 +3684,7 @@ pub const Qwen4Amd = struct {
             .ds = ds_va,
             .db = db_va,
         };
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         new_published = true;
 
         if (new_mem.is_vram) self.reloc_vram_bytes += new_mem.size;
@@ -3720,7 +3721,7 @@ pub const Qwen4Amd = struct {
         const io_base = self.io_buf.host_ptr orelse return;
         const ptr: *f32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.cand_delta))));
         ptr.* = delta;
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
     }
 
     /// Build the exact filtered sampling distribution for logits `slot` (`0` or `1`).
@@ -3735,7 +3736,7 @@ pub const Qwen4Amd = struct {
         if (!self.logits_valid) return error.LogitsInvalid;
         if (slot == 1 and !self.mtp_verify_pending and !self.mtp_redraft_ready) return error.InvalidLogitSlot;
         if (self.isDeviceFaulted() or !self.dev.queue.isIdle()) return error.DeviceFaulted;
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         self.updateDecodeHotPool(2, self.mtp != null);
         const io_base = self.io_buf.host_ptr orelse return error.HostMappingMissing;
         const sc_base = self.scratch_buf.host_ptr orelse return error.HostMappingMissing;
@@ -3778,7 +3779,7 @@ pub const Qwen4Amd = struct {
         self.clearKvArchive();
         std.crypto.secureZero(u8, io_s);
         if (self.logits_host_stg.len > 0) std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.logits_host_stg));
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         self.ple_prev_toks = .{ EOS_TOKEN_ID, EOS_TOKEN_ID };
         self.ple_tok_hist = [_]u32{EOS_TOKEN_ID} ** (2 + MAX_BATCH);
         self.pos = 0;
@@ -3814,7 +3815,7 @@ pub const Qwen4Amd = struct {
         if (self.isDeviceFaulted() or !self.dev.queue.isIdle()) return error.DeviceFaulted;
         if (self.mtp_verify_pending) return error.MtpVerifyPending;
         if (prefix_tokens.len != self.pos or self.pos > self.max_ctx) return error.InvalidSnapshot;
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
 
         const toks = try allocator.dupe(u32, prefix_tokens);
         errdefer {
@@ -3903,7 +3904,7 @@ pub const Qwen4Amd = struct {
         @memcpy(self.gdn_conv_buf.slice().?, snap.gdn_conv_slab);
         @memcpy(self.gdn_state_buf.slice().?[bank_off .. bank_off + gdn_st_len], snap.gdn_state_bank);
         @memcpy(sc_hp[tail_off .. tail_off + tail_len], snap.mtp_prev_tail);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         self.pos = snap.pos;
         self.mtp_pos = snap.mtp_pos;
         self.mtp_ready = snap.mtp_ready and self.mtp != null;
@@ -4004,7 +4005,7 @@ pub const Qwen4Amd = struct {
             self.allocator.free(hbuf);
         }
 
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         for (spans[0..layout.count]) |sp| {
             const src = if (sp.is_mtp) mtp_src else kv_src;
             const s_off: usize = @intCast(sp.slab_off);
@@ -4067,7 +4068,7 @@ pub const Qwen4Amd = struct {
         @memcpy(self.gdn_conv_buf.slice().?, snap.gdn_conv_slab);
         @memcpy(self.gdn_state_buf.slice().?[bank_off .. bank_off + gdn_st_len], snap.gdn_state_bank);
         @memcpy(sc_hp[tail_off .. tail_off + tail_len], snap.mtp_prev_tail);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         self.pos = snap.pos;
         self.mtp_pos = snap.mtp_pos;

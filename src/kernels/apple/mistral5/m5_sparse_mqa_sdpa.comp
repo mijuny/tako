@@ -1,0 +1,163 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 13. 16-Head Shared-KV Sparse MQA FlashAttention SDPA (nq=16, nkv=1, hd=256, topk=2048)
+//     512 threads = 16 subgroups = 1 Q head/SG! All 16 Q heads share 1 KV head in SMEM:
+//     stages 8 K rows (sg 0..7) + 8 V rows (sg 8..15) per iteration -> 16x LESS K/V TRAFFIC!
+//     8,192 B SMEM (4 WGs/core!), <= 86 GPRs, 0 spills, 2 barriers/8 keys, exact online FlashAttention math!
+//     - Single-pass prefill (num_splits == 1): Grid (S, 1, 1)
+//     - Split-K decode (num_splits == 8):
+//         phase 0: Grid (num_splits, S, 1) -> writes F32 partial [S, 16, num_splits, 258]
+//         phase 1: Grid (S, 1, 1)          -> merges num_splits -> BF16 out [S, 16, 256]
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;       // BF16 [S, 16, 256]
+    uint64_t k_cache_addr; // BF16 [max_ctx, 256]
+    uint64_t v_cache_addr; // BF16 [max_ctx, 256]
+    uint64_t topk_addr;    // U32  [S, 2048] (0 => dense causal 0..q_pos)
+    uint64_t out_addr;     // BF16 [S, 16, 256]
+    uint64_t pos_addr;     // Optional U32* dynamic pos0 (additive with p.pos0)
+    uint64_t split_addr;   // Optional F32 [S, 16, num_splits, 258]
+    uint pos0;
+    uint topk;             // 2048
+    float scale;           // 1 / sqrt(256) = 0.0625
+    uint num_splits;       // 1 for prefill, 8 for decode
+    uint phase;            // 0 = compute, 1 = split merge
+} p;
+
+shared uint16_t sK[8 * 256]; // 4,096 B
+shared uint16_t sV[8 * 256]; // 4,096 B -> exact 8,192 B SMEM (4 WGs/core!)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;   // 0..15 (exact Q head h = sg)
+    uint lane = tid & 31u; // 0..31 (dims d0..d0+7)
+    uint d0 = lane * 8u;
+
+    if (p.phase == 1u) {
+        uint s = gl_WorkGroupID.x;
+        uint64_t sb_base = p.split_addr + (uint64_t(s) * 16UL + uint64_t(sg)) * uint64_t(p.num_splits) * 258UL * 4UL;
+        float gmax = -3.402823466e+38;
+        for (uint sp = 0u; sp < p.num_splits; ++sp) {
+            F32BufRO sb = F32BufRO(sb_base + uint64_t(sp) * 258UL * 4UL);
+            if (sb.v[257] > 0.0) gmax = max(gmax, sb.v[256]);
+        }
+        float l_tot = 0.0;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+        for (uint sp = 0u; sp < p.num_splits; ++sp) {
+            F32BufRO sb = F32BufRO(sb_base + uint64_t(sp) * 258UL * 4UL);
+            float ls = sb.v[257];
+            if (ls > 0.0) {
+                float w = exp(sb.v[256] - gmax);
+                l_tot += ls * w;
+                a0 = fma(sb.v[d0 + 0u], w, a0); a1 = fma(sb.v[d0 + 1u], w, a1);
+                a2 = fma(sb.v[d0 + 2u], w, a2); a3 = fma(sb.v[d0 + 3u], w, a3);
+                a4 = fma(sb.v[d0 + 4u], w, a4); a5 = fma(sb.v[d0 + 5u], w, a5);
+                a6 = fma(sb.v[d0 + 6u], w, a6); a7 = fma(sb.v[d0 + 7u], w, a7);
+            }
+        }
+        float inv_l = (l_tot > 0.0) ? (1.0 / l_tot) : 0.0;
+        U16BufWO ob = U16BufWO(p.out_addr + (uint64_t(s) * 16UL + uint64_t(sg)) * 512UL + uint64_t(d0) * 2UL);
+        ob.v[0] = f32_to_bf16(a0 * inv_l); ob.v[1] = f32_to_bf16(a1 * inv_l);
+        ob.v[2] = f32_to_bf16(a2 * inv_l); ob.v[3] = f32_to_bf16(a3 * inv_l);
+        ob.v[4] = f32_to_bf16(a4 * inv_l); ob.v[5] = f32_to_bf16(a5 * inv_l);
+        ob.v[6] = f32_to_bf16(a6 * inv_l); ob.v[7] = f32_to_bf16(a7 * inv_l);
+        return;
+    }
+
+    uint ns = max(p.num_splits, 1u);
+    uint s = (ns > 1u) ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+    uint sp = (ns > 1u) ? gl_WorkGroupID.x : 0u;
+    uint base_pos = ((p.pos_addr != 0UL) ? UintBufRO(p.pos_addr).v[0] : 0u) + p.pos0;
+    uint q_pos = base_pos + s;
+    bool use_topk = (p.topk_addr != 0UL) && (q_pos + 1u > p.topk);
+    uint n_keys = use_topk ? p.topk : (q_pos + 1u);
+    uint chunk = (ns > 1u) ? ((n_keys + ns - 1u) / ns) : n_keys;
+    uint idx_start = sp * chunk;
+    uint idx_end = min(idx_start + chunk, n_keys);
+
+    uvec4 qv = Uvec4BufRO(p.q_addr + (uint64_t(s) * 16UL + uint64_t(sg)) * 512UL).v[lane];
+    float q0 = uintBitsToFloat(qv.x << 16u) * p.scale, q1 = uintBitsToFloat(qv.x & 0xffff0000u) * p.scale;
+    float q2 = uintBitsToFloat(qv.y << 16u) * p.scale, q3 = uintBitsToFloat(qv.y & 0xffff0000u) * p.scale;
+    float q4 = uintBitsToFloat(qv.z << 16u) * p.scale, q5 = uintBitsToFloat(qv.z & 0xffff0000u) * p.scale;
+    float q6 = uintBitsToFloat(qv.w << 16u) * p.scale, q7 = uintBitsToFloat(qv.w & 0xffff0000u) * p.scale;
+
+    float m_max = -3.402823466e+38;
+    float l_sum = 0.0;
+    float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+    float o4 = 0.0, o5 = 0.0, o6 = 0.0, o7 = 0.0;
+
+    UintBufRO tk_buf = UintBufRO(p.topk_addr + uint64_t(s) * uint64_t(p.topk) * 4UL);
+    uint kv_row_l = sg & 7u;
+    bool is_v_loader = (sg >= 8u);
+
+    for (uint base = idx_start; base < idx_end; base += 8u) {
+        uint n_b = min(8u, idx_end - base);
+        uint pos_l = 0xffffffffu;
+        if (kv_row_l < n_b) {
+            uint ii = base + kv_row_l;
+            pos_l = use_topk ? tk_buf.v[ii] : ii;
+            if (pos_l > q_pos) pos_l = 0xffffffffu;
+        }
+        if (pos_l != 0xffffffffu) {
+            uint64_t src_va = (is_v_loader ? p.v_cache_addr : p.k_cache_addr) + uint64_t(pos_l) * 512UL;
+            uvec4 kv = Uvec4BufRO(src_va).v[lane];
+            uint sb = kv_row_l * 256u + d0;
+            if (is_v_loader) {
+                sV[sb+0u] = uint16_t(kv.x & 0xffffu); sV[sb+1u] = uint16_t(kv.x >> 16u);
+                sV[sb+2u] = uint16_t(kv.y & 0xffffu); sV[sb+3u] = uint16_t(kv.y >> 16u);
+                sV[sb+4u] = uint16_t(kv.z & 0xffffu); sV[sb+5u] = uint16_t(kv.z >> 16u);
+                sV[sb+6u] = uint16_t(kv.w & 0xffffu); sV[sb+7u] = uint16_t(kv.w >> 16u);
+            } else {
+                sK[sb+0u] = uint16_t(kv.x & 0xffffu); sK[sb+1u] = uint16_t(kv.x >> 16u);
+                sK[sb+2u] = uint16_t(kv.y & 0xffffu); sK[sb+3u] = uint16_t(kv.y >> 16u);
+                sK[sb+4u] = uint16_t(kv.z & 0xffffu); sK[sb+5u] = uint16_t(kv.z >> 16u);
+                sK[sb+6u] = uint16_t(kv.w & 0xffffu); sK[sb+7u] = uint16_t(kv.w >> 16u);
+            }
+        }
+        barrier();
+
+        for (uint r = 0u; r < n_b; ++r) {
+            uint ii = base + r;
+            uint pos_r = use_topk ? tk_buf.v[ii] : ii;
+            if (pos_r > q_pos) continue;
+            uint sb = r * 256u + d0;
+            float k0 = bf16_to_f32(sK[sb+0u]), k1 = bf16_to_f32(sK[sb+1u]);
+            float k2 = bf16_to_f32(sK[sb+2u]), k3 = bf16_to_f32(sK[sb+3u]);
+            float k4 = bf16_to_f32(sK[sb+4u]), k5 = bf16_to_f32(sK[sb+5u]);
+            float k6 = bf16_to_f32(sK[sb+6u]), k7 = bf16_to_f32(sK[sb+7u]);
+
+            float sc = subgroupAdd(fma(q0,k0,fma(q1,k1,fma(q2,k2,fma(q3,k3,fma(q4,k4,fma(q5,k5,fma(q6,k6,q7*k7))))))));
+            float nm = (l_sum > 0.0) ? max(m_max, sc) : sc;
+            float a = (l_sum > 0.0) ? exp(m_max - nm) : 0.0;
+            float b = exp(sc - nm);
+            l_sum = l_sum * a + b;
+            m_max = nm;
+
+            o0 = fma(b, bf16_to_f32(sV[sb+0u]), o0 * a);
+            o1 = fma(b, bf16_to_f32(sV[sb+1u]), o1 * a);
+            o2 = fma(b, bf16_to_f32(sV[sb+2u]), o2 * a);
+            o3 = fma(b, bf16_to_f32(sV[sb+3u]), o3 * a);
+            o4 = fma(b, bf16_to_f32(sV[sb+4u]), o4 * a);
+            o5 = fma(b, bf16_to_f32(sV[sb+5u]), o5 * a);
+            o6 = fma(b, bf16_to_f32(sV[sb+6u]), o6 * a);
+            o7 = fma(b, bf16_to_f32(sV[sb+7u]), o7 * a);
+        }
+        barrier();
+    }
+
+    if (ns > 1u) {
+        F32BufWO sbuf = F32BufWO(p.split_addr + ((uint64_t(s)*16UL + uint64_t(sg))*uint64_t(ns) + uint64_t(sp))*258UL*4UL);
+        sbuf.v[d0+0u]=o0; sbuf.v[d0+1u]=o1; sbuf.v[d0+2u]=o2; sbuf.v[d0+3u]=o3;
+        sbuf.v[d0+4u]=o4; sbuf.v[d0+5u]=o5; sbuf.v[d0+6u]=o6; sbuf.v[d0+7u]=o7;
+        if (lane == 0u) { sbuf.v[256] = m_max; sbuf.v[257] = l_sum; }
+    } else {
+        float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+        U16BufWO ob = U16BufWO(p.out_addr + (uint64_t(s)*16UL + uint64_t(sg))*512UL + uint64_t(d0)*2UL);
+        ob.v[0]=f32_to_bf16(o0*inv_l); ob.v[1]=f32_to_bf16(o1*inv_l); ob.v[2]=f32_to_bf16(o2*inv_l); ob.v[3]=f32_to_bf16(o3*inv_l);
+        ob.v[4]=f32_to_bf16(o4*inv_l); ob.v[5]=f32_to_bf16(o5*inv_l); ob.v[6]=f32_to_bf16(o6*inv_l); ob.v[7]=f32_to_bf16(o7*inv_l);
+    }
+}

@@ -16,9 +16,11 @@ const linux = std.os.linux;
 const hal = @import("hal/device.zig");
 const amd_kfd = @import("hal/amd/kfd.zig");
 const amd_topo = @import("hal/amd/topology.zig");
+const agx_dev = @import("hal/apple/agx_device.zig");
 const qwen4 = @import("models/qwen4_nv.zig");
 const qwen4_amd = @import("models/qwen4_amd.zig");
 const mistral5 = @import("models/mistral5_nv.zig");
+const mistral5_agx = @import("models/mistral5_agx.zig");
 const tok_mod = @import("tokenizer.zig");
 const chat_mod = @import("chat_template.zig");
 const m5_tpl = @import("mistral_chat_template.zig");
@@ -28,6 +30,7 @@ pub const BackendKind = enum {
     auto,
     nv,
     amd,
+    agx,
 };
 
 pub const ServeConfig = struct {
@@ -334,6 +337,38 @@ fn parseIpv4Be(host: []const u8) ![4]u8 {
 }
 
 fn bindAndListen(host: []const u8, port: u16) !i32 {
+    if (std.mem.eql(u8, host, "::") or std.mem.eql(u8, host, "::1")) {
+        const sock_rc = linux.socket(linux.AF.INET6, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(sock_rc) != .SUCCESS) return error.SocketCreateFailed;
+        const fd: i32 = @intCast(sock_rc);
+        errdefer closeFd(fd);
+
+        const one: i32 = 1;
+        _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&one).ptr, @sizeOf(i32));
+        if (std.mem.eql(u8, host, "::")) {
+            // Dual-stack: accept both IPv6 and IPv4-mapped connections on a single socket!
+            const zero: i32 = 0;
+            const IPV6_V6ONLY: u32 = 26;
+            _ = linux.setsockopt(fd, linux.IPPROTO.IPV6, IPV6_V6ONLY, std.mem.asBytes(&zero).ptr, @sizeOf(i32));
+        }
+
+        var addr6: [16]u8 = .{0} ** 16;
+        if (std.mem.eql(u8, host, "::1")) addr6[15] = 1;
+        const sa6 = linux.sockaddr.in6{
+            .family = linux.AF.INET6,
+            .port = std.mem.nativeToBig(u16, port),
+            .flowinfo = 0,
+            .addr = addr6,
+            .scope_id = 0,
+        };
+        const bind_rc = linux.bind(fd, @ptrCast(&sa6), @sizeOf(linux.sockaddr.in6));
+        if (linux.errno(bind_rc) != .SUCCESS) return error.SocketBindFailed;
+
+        const lis_rc = linux.listen(fd, 64);
+        if (linux.errno(lis_rc) != .SUCCESS) return error.SocketListenFailed;
+        return fd;
+    }
+
     const ip = try parseIpv4Be(host);
     const sock_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(sock_rc) != .SUCCESS) return error.SocketCreateFailed;
@@ -458,7 +493,12 @@ const ThinkingBudget = struct {
         var hard: u32 = 0;
         if (explicit_budget) |eb| {
             if (eb == 0) return .{};
-            hard = @min(eb, effective_max - 1);
+            // Always reserve at least min(512, effective_max / 4) (floor 3: up to 1 token for S=2 MTP
+            // step overshoot + 1 for [/THINK] + 1 for a visible answer token) so small max_tokens +
+            // explicit effort (e.g. max_tokens=400, low=512) never emits zero visible content.
+            const min_reserve: u32 = @max(@as(u32, 3), @min(@as(u32, 512), effective_max / 4));
+            hard = @min(eb, effective_max -| min_reserve);
+            if (hard == 0) return .{};
         } else {
             if (effective_max < 512) return .{};
             const reserve: u32 = switch (effort) {
@@ -1025,11 +1065,13 @@ const EmittedTc = struct {
 const AnyPrefixSnapshot = union(enum) {
     qwen4: qwen4.Qwen4Nv.PrefixSnapshot,
     mistral5: mistral5.PrefixSnapshot,
+    mistral5_agx: mistral5_agx.AgxPrefixSnapshot,
 
     fn deinit(self: *AnyPrefixSnapshot, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .qwen4 => |*s| s.deinit(allocator),
             .mistral5 => |*s| s.deinit(allocator),
+            .mistral5_agx => |*s| s.deinit(allocator),
         }
     }
 
@@ -1037,6 +1079,7 @@ const AnyPrefixSnapshot = union(enum) {
         return switch (self.*) {
             .qwen4 => |*s| s.tokens,
             .mistral5 => |*s| s.tokens,
+            .mistral5_agx => |*s| s.tokens,
         };
     }
 
@@ -1044,17 +1087,33 @@ const AnyPrefixSnapshot = union(enum) {
         if (!require_mtp) return true;
         return switch (self.*) {
             .qwen4 => |*s| s.mtp_ready and s.pos == s.tokens.len and s.mtp_pos + 1 == s.pos,
-            .mistral5 => false,
+            .mistral5 => |*s| s.mtp_ready and s.pos == s.tokens.len and s.mtp_pos + 1 == s.pos,
+            .mistral5_agx => |*s| s.mtp_ready and s.pos == s.tokens.len and s.mtp_pos + 1 == s.pos,
+        };
+    }
+
+    fn byteSize(self: *const AnyPrefixSnapshot) usize {
+        return switch (self.*) {
+            .qwen4 => |*s| s.tokens.len * @sizeOf(u32) + s.ple_conv_state.len + s.gdn_conv_slab.len + s.gdn_state_bank.len + s.mtp_prev_tail.len,
+            .mistral5 => |*s| s.tokens.len * @sizeOf(u32) + s.gdp_state.len + s.gdp_conv.len + s.mqa_kv.len + s.mtp_kv.len + s.mtp_prev_tail.len,
+            .mistral5_agx => |*s| s.tokens.len * @sizeOf(u32) + s.gdp_state.len + s.gdp_conv.len + s.mqa_kv.len + s.mtp_kv.len + s.mtp_h_tail.len,
         };
     }
 };
 
 const PrefixCache = struct {
-    const MAX_SNAPS: usize = 4;
+    const SYS_SLOTS: usize = 4;    // Slots 0..3: persistent cross-session system-prompt & LCP checkpoints
+    const PROMPT_SLOTS: usize = 8; // Slots 4..7: 4 prompt-end checkpoints (prompt[0..N-1] for repeat & multi-turn!)
+    const MAX_SNAPS: usize = 10;   // Slots 8..9: end-of-turn checkpoints (prompt + gen, never evicts prompt-end!)
+    const MAX_CACHE_BYTES: usize = 2048 * 1024 * 1024; // 2 GiB RAM ceiling (anonymous turn-ends yield to prompt-ends!)
+    const SYS_BUDGET_BYTES: usize = 384 * 1024 * 1024; // Cap SYS_SLOTS at 384 MiB so 51K+31K+20K prompt slots keep >= 1.66 GiB!
     allocator: std.mem.Allocator,
+    max_cache_bytes: usize = MAX_CACHE_BYTES,
+    sys_budget_bytes: usize = SYS_BUDGET_BYTES,
     snaps: [MAX_SNAPS]?AnyPrefixSnapshot = .{null} ** MAX_SNAPS,
     slot_session: [MAX_SNAPS]u64 = .{0} ** MAX_SNAPS,
-    next_ring_slot: usize = 1,
+    slot_lru: [MAX_SNAPS]u64 = .{0} ** MAX_SNAPS,
+    lru_clock: u64 = 0,
 
     fn init(allocator: std.mem.Allocator) PrefixCache {
         return .{ .allocator = allocator };
@@ -1071,11 +1130,119 @@ const PrefixCache = struct {
                 s.* = null;
             }
             self.slot_session[i] = 0;
+            self.slot_lru[i] = 0;
         }
-        self.next_ring_slot = 1;
     }
 
-    fn findBestMatch(self: *const PrefixCache, prompt_ids: []const u32, require_mtp: bool, session_tag: u64) ?usize {
+    fn totalBytes(self: *const PrefixCache) usize {
+        var total: usize = 0;
+        for (self.snaps) |s_opt| {
+            if (s_opt) |sp| total += sp.byteSize();
+        }
+        return total;
+    }
+
+    fn sysBytes(self: *const PrefixCache) usize {
+        var total: usize = 0;
+        for (self.snaps[0..SYS_SLOTS]) |s_opt| {
+            if (s_opt) |sp| total += sp.byteSize();
+        }
+        return total;
+    }
+
+    const EvictLimit = enum {
+        all,
+        anon_turn_only, // Anonymous turn-end may only evict other anonymous turn-ends (Tier 1a)
+        turn_only,      // Tagged turn-end may evict any turn-end (Tier 1a + 1b), NEVER prompt-end or system!
+    };
+
+    fn enforceBudget(self: *PrefixCache, incoming_bytes: usize, protect_slot: ?usize, limit: EvictLimit) bool {
+        while (self.totalBytes() + incoming_bytes > self.max_cache_bytes) {
+            var victim: ?usize = null;
+            var oldest_lru: u64 = std.math.maxInt(u64);
+            // Tier 1a: Evict oldest ANONYMOUS (session_tag == 0) turn-end slot first!
+            // Single-turn clients without X-Tako-Session never extend generated turns, whereas their
+            // prompt-end slot (SYS_SLOTS..PROMPT_SLOTS) serves identical-prompt repeats (e.g. 51K + 31K + 20K).
+            for (PROMPT_SLOTS..MAX_SNAPS) |i| {
+                if (protect_slot != null and i == protect_slot.?) continue;
+                if (self.snaps[i] != null and self.slot_session[i] == 0 and self.slot_lru[i] < oldest_lru) {
+                    oldest_lru = self.slot_lru[i];
+                    victim = i;
+                }
+            }
+            // Anonymous turn-end admissions must NEVER displace a tagged turn-end, prompt-end, or system slot!
+            if (victim == null and limit == .anon_turn_only) return false;
+            // Tier 1b: Evict oldest remaining turn-end slot (even session-tagged) BEFORE evicting any
+            // prompt-end slot! Keeps 20K + 31K + 51K prompt-end checkpoints coexisting under 2 GiB even
+            // when every request sends X-Tako-Session.
+            if (victim == null) {
+                oldest_lru = std.math.maxInt(u64);
+                for (PROMPT_SLOTS..MAX_SNAPS) |i| {
+                    if (protect_slot != null and i == protect_slot.?) continue;
+                    if (self.snaps[i] != null and self.slot_lru[i] < oldest_lru) {
+                        oldest_lru = self.slot_lru[i];
+                        victim = i;
+                    }
+                }
+            }
+            // Turn-end admissions (even tagged) yield before Tier 2: dropping a turn-end costs only the
+            // generated suffix (~0.8s) vs evicting a prompt-end checkpoint (38-101s cold prefill!).
+            if (victim == null and limit == .turn_only) return false;
+            // Tier 2: Evict oldest prompt-end slot
+            if (victim == null) {
+                oldest_lru = std.math.maxInt(u64);
+                for (SYS_SLOTS..PROMPT_SLOTS) |i| {
+                    if (protect_slot != null and i == protect_slot.?) continue;
+                    if (self.snaps[i] != null and self.slot_lru[i] < oldest_lru) {
+                        oldest_lru = self.slot_lru[i];
+                        victim = i;
+                    }
+                }
+            }
+            // Tier 3: Evict oldest system/LCP slot
+            if (victim == null) {
+                oldest_lru = std.math.maxInt(u64);
+                for (0..SYS_SLOTS) |i| {
+                    if (protect_slot != null and i == protect_slot.?) continue;
+                    if (self.snaps[i] != null and self.slot_lru[i] < oldest_lru) {
+                        oldest_lru = self.slot_lru[i];
+                        victim = i;
+                    }
+                }
+            }
+            const v = victim orelse return false;
+            if (self.snaps[v]) |*old| {
+                old.deinit(self.allocator);
+                self.snaps[v] = null;
+            }
+            self.slot_session[v] = 0;
+            self.slot_lru[v] = 0;
+        }
+        return true;
+    }
+
+    fn enforceSysBudget(self: *PrefixCache, incoming_bytes: usize, protect_slot: ?usize) void {
+        while (self.sysBytes() + incoming_bytes > self.sys_budget_bytes) {
+            var victim: ?usize = null;
+            var oldest_lru: u64 = std.math.maxInt(u64);
+            for (0..SYS_SLOTS) |i| {
+                if (protect_slot != null and i == protect_slot.?) continue;
+                if (self.snaps[i] != null and self.slot_lru[i] < oldest_lru) {
+                    oldest_lru = self.slot_lru[i];
+                    victim = i;
+                }
+            }
+            const v = victim orelse break;
+            if (self.snaps[v]) |*old| {
+                old.deinit(self.allocator);
+                self.snaps[v] = null;
+            }
+            self.slot_session[v] = 0;
+            self.slot_lru[v] = 0;
+        }
+    }
+
+    fn findBestMatch(self: *PrefixCache, prompt_ids: []const u32, require_mtp: bool, session_tag: u64) ?usize {
         var best_idx: ?usize = null;
         var best_len: usize = 0;
         var best_same_session: bool = false;
@@ -1094,38 +1261,218 @@ const PrefixCache = struct {
                 }
             }
         }
+        if (best_idx) |bi| {
+            self.lru_clock +%= 1;
+            self.slot_lru[bi] = self.lru_clock;
+            // Also refresh any system-slot prefix of the hit so pre-tail fallback checkpoints stay warm.
+            for (0..SYS_SLOTS) |si| {
+                if (si == bi) continue;
+                if (self.snaps[si]) |sp| {
+                    const stoks = sp.tokensSlice();
+                    if (stoks.len > 0 and stoks.len < best_len and std.mem.eql(u32, stoks, prompt_ids[0..stoks.len])) {
+                        self.slot_lru[si] = self.lru_clock;
+                    }
+                }
+            }
+        }
         return best_idx;
     }
 
-    fn saveSlot(self: *PrefixCache, slot: usize, snap: AnyPrefixSnapshot, session_tag: u64) void {
-        if (slot >= MAX_SNAPS) return;
-        if (self.snaps[slot]) |*old| old.deinit(self.allocator);
-        self.snaps[slot] = snap;
-        self.slot_session[slot] = session_tag;
+    const PartialLcpResult = struct {
+        lcp: usize = 0,
+        diverged: bool = false, // True only when a real token mismatch was observed before `limit`
+    };
+
+    /// Compute the longest common token prefix between `prompt_ids` and any existing compatible
+    /// snapshot (clamped to `min(cap_len, prompt_ids.len - 1)`). Must be called BEFORE any clear/eviction
+    /// and is strictly used to plan a future forward-prefill save point (never a partial restore).
+    fn findBestPartialLcp(self: *const PrefixCache, prompt_ids: []const u32, require_mtp: bool, cap_len: usize) PartialLcpResult {
+        if (prompt_ids.len <= 1 or cap_len == 0) return .{};
+        const limit = @min(cap_len, prompt_ids.len - 1);
+        var best_lcp: usize = 0;
+        var best_diverged = false;
+        for (self.snaps) |s_opt| {
+            const sp = s_opt orelse continue;
+            if (!sp.matchesMtpReq(require_mtp)) continue;
+            const toks = sp.tokensSlice();
+            const n = @min(toks.len, limit);
+            if (n < best_lcp) continue;
+            var k: usize = 0;
+            while (k < n and toks[k] == prompt_ids[k]) : (k += 1) {}
+            const div = (k < n);
+            if (k > best_lcp or (k == best_lcp and div and !best_diverged)) {
+                best_lcp = k;
+                best_diverged = div;
+            }
+        }
+        return .{ .lcp = best_lcp, .diverged = best_diverged };
     }
 
-    fn saveForSession(self: *PrefixCache, snap: AnyPrefixSnapshot, session_tag: u64) void {
+    fn saveSlot(self: *PrefixCache, slot: usize, snap: AnyPrefixSnapshot, session_tag: u64) void {
+        var owned = snap;
+        if (slot >= MAX_SNAPS) {
+            owned.deinit(self.allocator);
+            return;
+        }
+        const in_bytes = owned.byteSize();
+        // Reject oversized snapshots BEFORE touching or evicting any existing slot!
+        if (in_bytes > self.max_cache_bytes or (slot < SYS_SLOTS and in_bytes > self.sys_budget_bytes)) {
+            owned.deinit(self.allocator);
+            return;
+        }
+        const evict_limit: EvictLimit = if (slot >= PROMPT_SLOTS)
+            (if (session_tag == 0) .anon_turn_only else .turn_only)
+        else
+            .all;
+        // For turn-end admissions (both anonymous and tagged), verify fit BEFORE discarding the
+        // destination slot so a huge turn-end never displaces higher-priority prompt-end or system slots.
+        if (evict_limit != .all) {
+            const old_b: usize = if (self.snaps[slot]) |old| old.byteSize() else 0;
+            const net_in = in_bytes -| old_b;
+            if (!self.enforceBudget(net_in, slot, evict_limit)) {
+                owned.deinit(self.allocator);
+                return;
+            }
+        }
+        if (self.snaps[slot]) |*old| {
+            old.deinit(self.allocator);
+            self.snaps[slot] = null;
+        }
+        if (slot < SYS_SLOTS) self.enforceSysBudget(in_bytes, slot);
+        if (!self.enforceBudget(in_bytes, slot, evict_limit)) {
+            owned.deinit(self.allocator);
+            return;
+        }
+        self.lru_clock +%= 1;
+        self.snaps[slot] = owned;
+        self.slot_session[slot] = session_tag;
+        self.slot_lru[slot] = self.lru_clock;
+    }
+
+    /// Save a system-prompt or LCP checkpoint into dedicated slots 0..SYS_SLOTS-1 so short single-turn
+    /// chats never evict long agentic system prompts. Deduplicates exact matches AND near-duplicate
+    /// system/LCP checkpoints (length diff <= 64 sharing the full shorter prefix) to prevent slot churn.
+    fn saveSystemPrompt(self: *PrefixCache, snap: AnyPrefixSnapshot) void {
         const snap_toks = snap.tokensSlice();
-        // Replace an existing rolling slot ONLY when the new prompt extends it (same lineage),
-        // or take an empty rolling slot — never overwrite a divergent prompt just because it shares X-Tako-Session!
-        for (1..MAX_SNAPS) |i| {
+        const snap_mtp = snap.matchesMtpReq(true);
+        // Exact dedup first: refresh LRU if identical system prompt already cached (never downgrade MTP->plain!)
+        for (0..SYS_SLOTS) |i| {
             if (self.snaps[i]) |old| {
-                const old_toks = old.tokensSlice();
-                if (old_toks.len <= snap_toks.len and std.mem.eql(u32, old_toks, snap_toks[0..old_toks.len])) {
-                    self.saveSlot(i, snap, session_tag);
+                if (std.mem.eql(u32, old.tokensSlice(), snap_toks)) {
+                    if (old.matchesMtpReq(true) and !snap_mtp) {
+                        var tmp = snap;
+                        tmp.deinit(self.allocator);
+                        self.lru_clock +%= 1;
+                        self.slot_lru[i] = self.lru_clock;
+                        return;
+                    }
+                    self.saveSlot(i, snap, 0);
                     return;
                 }
             }
         }
-        for (1..MAX_SNAPS) |i| {
+        // Near-duplicate dedup: only replace an existing LONGER system slot within <= 64 tokens
+        // (converges toward the shorter stable prefix without oscillating when two projects alternate,
+        // and never downgrades MTP->plain!).
+        for (0..SYS_SLOTS) |i| {
+            if (self.snaps[i]) |old| {
+                const old_toks = old.tokensSlice();
+                if (snap_toks.len >= 256 and snap_toks.len <= old_toks.len and old_toks.len - snap_toks.len <= 64 and
+                    std.mem.eql(u32, old_toks[0..snap_toks.len], snap_toks))
+                {
+                    if (old.matchesMtpReq(true) and !snap_mtp) continue;
+                    self.saveSlot(i, snap, 0);
+                    return;
+                }
+            }
+        }
+        // Empty slot first
+        for (0..SYS_SLOTS) |i| {
+            if (self.snaps[i] == null) {
+                self.saveSlot(i, snap, 0);
+                return;
+            }
+        }
+        // Evict LRU system slot
+        var victim: usize = 0;
+        var oldest_lru: u64 = self.slot_lru[0];
+        for (1..SYS_SLOTS) |i| {
+            if (self.slot_lru[i] < oldest_lru) {
+                oldest_lru = self.slot_lru[i];
+                victim = i;
+            }
+        }
+        self.saveSlot(victim, snap, 0);
+    }
+
+    fn saveRangeLineage(self: *PrefixCache, lo: usize, hi: usize, snap: AnyPrefixSnapshot, session_tag: u64) void {
+        const snap_toks = snap.tokensSlice();
+        const snap_mtp = snap.matchesMtpReq(true);
+        // 1. Replace the LONGEST existing prefix lineage in [lo..hi) (never overwrite divergent prompts).
+        //    Preserve MTP-ready entries if an identical-token plain snapshot arrives.
+        var best_lin: ?usize = null;
+        var best_lin_len: usize = 0;
+        for (lo..hi) |i| {
+            if (self.snaps[i]) |old| {
+                const old_toks = old.tokensSlice();
+                if (old_toks.len <= snap_toks.len and old_toks.len >= best_lin_len and
+                    std.mem.eql(u32, old_toks, snap_toks[0..old_toks.len]))
+                {
+                    best_lin = i;
+                    best_lin_len = old_toks.len;
+                }
+            }
+        }
+        if (best_lin) |bi| {
+            const old = self.snaps[bi].?;
+            if (best_lin_len == snap_toks.len and old.matchesMtpReq(true) and !snap_mtp) {
+                var tmp = snap;
+                tmp.deinit(self.allocator);
+                self.lru_clock +%= 1;
+                self.slot_lru[bi] = self.lru_clock;
+                return;
+            }
+            self.saveSlot(bi, snap, session_tag);
+            return;
+        }
+        // 2. Empty slot first
+        for (lo..hi) |i| {
             if (self.snaps[i] == null) {
                 self.saveSlot(i, snap, session_tag);
                 return;
             }
         }
-        const slot = self.next_ring_slot;
-        self.saveSlot(slot, snap, session_tag);
-        self.next_ring_slot = if (slot + 1 >= MAX_SNAPS) 1 else (slot + 1);
+        // 3. True LRU eviction across [lo..hi) (never blind FIFO ring clobbering!).
+        //    For an incoming anonymous turn-end (session_tag == 0), prefer evicting an existing
+        //    anonymous turn-end slot before touching a session-tagged turn-end slot.
+        var victim: ?usize = null;
+        var oldest_lru: u64 = std.math.maxInt(u64);
+        if (lo == PROMPT_SLOTS and session_tag == 0) {
+            for (lo..hi) |i| {
+                if (self.slot_session[i] == 0 and self.slot_lru[i] < oldest_lru) {
+                    oldest_lru = self.slot_lru[i];
+                    victim = i;
+                }
+            }
+        }
+        if (victim == null) {
+            oldest_lru = std.math.maxInt(u64);
+            for (lo..hi) |i| {
+                if (self.slot_lru[i] < oldest_lru) {
+                    oldest_lru = self.slot_lru[i];
+                    victim = i;
+                }
+            }
+        }
+        self.saveSlot(victim orelse lo, snap, session_tag);
+    }
+
+    fn saveForSession(self: *PrefixCache, snap: AnyPrefixSnapshot, session_tag: u64) void {
+        self.saveRangeLineage(SYS_SLOTS, PROMPT_SLOTS, snap, session_tag);
+    }
+
+    fn saveTurnEnd(self: *PrefixCache, snap: AnyPrefixSnapshot, session_tag: u64) void {
+        self.saveRangeLineage(PROMPT_SLOTS, MAX_SNAPS, snap, session_tag);
     }
 
     /// Return the index of the deepest live snapshot currently resident in active KV cache.
@@ -1161,13 +1508,14 @@ const ServeEngine = union(enum) {
     nv: *qwen4.Qwen4Nv,
     amd: *qwen4_amd.Qwen4Amd,
     m5_nv: *mistral5.Mistral5Nv,
+    m5_agx: *mistral5_agx.Mistral5Agx,
 
     fn isMistral5(self: ServeEngine) bool {
-        return self == .m5_nv;
+        return self == .m5_nv or self == .m5_agx;
     }
 
     fn vocabSize(self: ServeEngine) u32 {
-        return if (self == .m5_nv) mistral5.VOCAB else qwen4.VOCAB;
+        return if (self.isMistral5()) mistral5.VOCAB else qwen4.VOCAB;
     }
 
     fn isDeviceFaulted(self: ServeEngine) bool {
@@ -1175,6 +1523,7 @@ const ServeEngine = union(enum) {
             .nv => |m| m.isDeviceFaulted(),
             .amd => |m| m.isDeviceFaulted(),
             .m5_nv => |m| m.isDeviceFaulted(),
+            .m5_agx => |m| m.isDeviceFaulted(),
         };
     }
 
@@ -1182,7 +1531,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.kv_q8,
             .amd => true,
-            .m5_nv => false,
+            .m5_nv, .m5_agx => false,
         };
     }
 
@@ -1190,7 +1539,8 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.mtp != null,
             .amd => |m| m.mtp != null,
-            .m5_nv => false,
+            .m5_nv => |m| m.hasMtp(),
+            .m5_agx => |m| m.mtp != null,
         };
     }
 
@@ -1199,6 +1549,7 @@ const ServeEngine = union(enum) {
             .nv => |m| m.max_ctx,
             .amd => |m| m.max_ctx,
             .m5_nv => |m| m.max_ctx,
+            .m5_agx => |m| m.max_ctx,
         };
     }
 
@@ -1207,6 +1558,7 @@ const ServeEngine = union(enum) {
             .nv => |m| m.pos,
             .amd => |m| m.pos,
             .m5_nv => |m| m.pos,
+            .m5_agx => |m| m.pos,
         };
     }
 
@@ -1214,7 +1566,8 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.mtp_pos,
             .amd => |m| m.mtp_pos,
-            .m5_nv => 0,
+            .m5_nv => |m| m.mtp_pos,
+            .m5_agx => |m| m.mtp_pos,
         };
     }
 
@@ -1223,6 +1576,7 @@ const ServeEngine = union(enum) {
             .nv => |m| m.poisoned = true,
             .amd => |m| m.poisoned = true,
             .m5_nv => |m| m.poisoned = true,
+            .m5_agx => |m| m.poisoned = true,
         }
     }
 
@@ -1231,6 +1585,7 @@ const ServeEngine = union(enum) {
             .nv => |m| m.store.total_bytes + (if (m.tier_mgr) |tm| tm.stats.vram_bytes + tm.stats.host_bytes else 0),
             .amd => |m| m.store.vram_bytes + m.store.gtt_bytes,
             .m5_nv => |m| m.ws.total_bytes + m.tier.stats.vram_bytes + m.tier.stats.host_bytes,
+            .m5_agx => |m| m.wstore.totalBytes(),
         };
     }
 
@@ -1238,7 +1593,8 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.store.vram_bytes + (if (m.tier_mgr) |tm| tm.stats.vram_bytes else 0),
             .amd => |m| m.store.vram_bytes,
-            .m5_nv => |m| m.ws.vram_bytes + m.tier.stats.vram_bytes,
+            .m5_nv => |m| m.ws.vram_bytes + m.lm_cs_buf.size + m.tier.stats.vram_bytes,
+            .m5_agx => |m| m.wstore.totalBytes(),
         };
     }
 
@@ -1247,6 +1603,14 @@ const ServeEngine = union(enum) {
             .nv => |m| m.scrubSessionMemoryChecked(),
             .amd => |m| m.scrubSessionMemoryChecked(),
             .m5_nv => |m| m.scrubSessionMemoryChecked(),
+            .m5_agx => |m| m.scrubSessionMemoryChecked(),
+        };
+    }
+
+    fn scrubRequestMemoryChecked(self: ServeEngine) !void {
+        return switch (self) {
+            .m5_nv => |m| m.scrubRequestMemoryChecked(),
+            else => self.scrubSessionMemoryChecked(),
         };
     }
 
@@ -1255,6 +1619,14 @@ const ServeEngine = union(enum) {
             .nv => |m| m.setCandDelta(delta),
             .amd => |m| m.setCandDelta(delta),
             .m5_nv => |m| m.setCandDelta(delta),
+            .m5_agx => |m| m.setCandDelta(delta),
+        }
+    }
+
+    fn setLmForceFull(self: ServeEngine, force: bool) void {
+        switch (self) {
+            .m5_agx => |m| m.setLmForceFull(force),
+            else => {},
         }
     }
 
@@ -1263,6 +1635,7 @@ const ServeEngine = union(enum) {
             .nv => |m| m.resetCache(),
             .amd => |m| m.resetCache(),
             .m5_nv => |m| m.resetCache(),
+            .m5_agx => |m| m.resetCache(),
         };
     }
 
@@ -1280,6 +1653,10 @@ const ServeEngine = union(enum) {
                 .mistral5 => |*s| m.restorePrefixSnapshot(s),
                 else => error.UnsupportedOperation,
             },
+            .m5_agx => |m| switch (snap.*) {
+                .mistral5_agx => |*s| m.restoreAgxPrefixSnapshot(s),
+                else => error.UnsupportedOperation,
+            },
         };
     }
 
@@ -1288,6 +1665,7 @@ const ServeEngine = union(enum) {
             .nv => |m| .{ .qwen4 = try m.capturePrefixSnapshot(allocator, toks, observe_mtp) },
             .amd => |m| .{ .qwen4 = try m.capturePrefixSnapshot(allocator, toks, observe_mtp) },
             .m5_nv => |m| .{ .mistral5 = try m.capturePrefixSnapshot(allocator, toks) },
+            .m5_agx => |m| .{ .mistral5_agx = try m.captureAgxPrefixSnapshot(allocator, toks, observe_mtp) },
         };
     }
 
@@ -1295,7 +1673,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.findBestArchiveMatch(prompt_ids, require_mtp, session_tag),
             .amd => |m| m.findBestArchiveMatch(prompt_ids, require_mtp, session_tag),
-            .m5_nv => null,
+            .m5_nv, .m5_agx => null,
         };
     }
 
@@ -1309,7 +1687,7 @@ const ServeEngine = union(enum) {
                 .qwen4 => |*s| m.archiveLiveSnapshot(s, session_tag, pinned_slot),
                 else => false,
             },
-            .m5_nv => false,
+            .m5_nv, .m5_agx => false,
         };
     }
 
@@ -1317,7 +1695,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.restoreFromKvArchive(slot),
             .amd => |m| m.restoreFromKvArchive(slot),
-            .m5_nv => error.UnsupportedOperation,
+            .m5_nv, .m5_agx => error.UnsupportedOperation,
         };
     }
 
@@ -1325,7 +1703,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.cloneArchiveSnapshotForLive(slot, allocator),
             .amd => |m| m.cloneArchiveSnapshotForLive(slot, allocator),
-            .m5_nv => error.UnsupportedOperation,
+            .m5_nv, .m5_agx => error.UnsupportedOperation,
         };
     }
 
@@ -1333,7 +1711,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.clearKvArchiveChecked(),
             .amd => |m| m.clearKvArchive(),
-            .m5_nv => {},
+            .m5_nv, .m5_agx => {},
         };
     }
 
@@ -1344,7 +1722,24 @@ const ServeEngine = union(enum) {
                 const r = try m.prefillForMtp(toks);
                 break :blk .{ .next_tok = r.next_tok, .max_logit = r.max_logit, .dispatches = r.dispatches };
             },
-            .m5_nv => error.UnsupportedOperation,
+            .m5_agx => |m| blk: {
+                const r = try m.prefillForMtp(toks);
+                break :blk .{ .next_tok = r.next_tok, .max_logit = r.max_logit, .dispatches = r.dispatches };
+            },
+            .m5_nv => |m| blk: {
+                const r = try m.prefillTokens(toks, null, null, null);
+                break :blk .{ .next_tok = r.token_id, .max_logit = m.lastMaxLogit(), .dispatches = 0 };
+            },
+        };
+    }
+
+    fn prefillForMtpChunk(self: ServeEngine, toks: []const u32, compute_logits: bool, next_tok_hint: ?u32) !qwen4.StepResult {
+        return switch (self) {
+            .m5_agx => |m| blk: {
+                const r = try m.prefillForMtpChunk(toks, compute_logits, next_tok_hint);
+                break :blk .{ .next_tok = r.next_tok, .max_logit = r.max_logit, .dispatches = r.dispatches };
+            },
+            else => self.prefillForMtp(toks),
         };
     }
 
@@ -1352,7 +1747,8 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.mtpDraftInitial(anchor),
             .amd => |m| m.mtpDraftInitial(anchor),
-            .m5_nv => error.UnsupportedOperation,
+            .m5_agx => |m| m.mtpDraftInitial(anchor),
+            .m5_nv => |m| m.mtpDraftInitial(anchor),
         };
     }
 
@@ -1360,6 +1756,17 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.stepVerifyAndDraft(anchor, draft),
             .amd => |m| blk: {
+                const r = try m.stepVerifyAndDraft(anchor, draft);
+                break :blk .{
+                    .tok0 = r.tok0,
+                    .tok1 = r.tok1,
+                    .logit0 = r.logit0,
+                    .logit1 = r.logit1,
+                    .spec_next_draft = r.spec_next_draft,
+                    .dispatches = r.dispatches,
+                };
+            },
+            .m5_agx => |m| blk: {
                 const r = try m.stepVerifyAndDraft(anchor, draft);
                 break :blk .{
                     .tok0 = r.tok0,
@@ -1378,6 +1785,7 @@ const ServeEngine = union(enum) {
         switch (self) {
             .nv => |m| m.commitFastAccept(pos0),
             .amd => |m| m.commitFastAccept(pos0),
+            .m5_agx => |m| m.commitFastAccept(pos0),
             .m5_nv => {},
         }
     }
@@ -1386,6 +1794,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.mtpRollbackAndDraft(pos0, bonus_tok, draft_next),
             .amd => |m| m.mtpRollbackAndDraft(pos0, bonus_tok, draft_next),
+            .m5_agx => |m| m.mtpRollbackAndDraft(pos0, bonus_tok, draft_next),
             .m5_nv => error.UnsupportedOperation,
         };
     }
@@ -1394,6 +1803,7 @@ const ServeEngine = union(enum) {
         return switch (self) {
             .nv => |m| m.mtpRedraftSlot1(mtp_pos_target, sampled_tok1),
             .amd => |m| m.mtpRedraftSlot1(mtp_pos_target, sampled_tok1),
+            .m5_agx => |m| m.mtpRedraftSlot1(mtp_pos_target, sampled_tok1),
             .m5_nv => error.UnsupportedOperation,
         };
     }
@@ -1401,6 +1811,10 @@ const ServeEngine = union(enum) {
     fn prefillChunkPlain(self: ServeEngine, toks: []const u32, compute_logits: bool) !qwen4.StepResult {
         return switch (self) {
             .m5_nv => |m| blk: {
+                const r = try m.forwardBatch(toks, compute_logits, null, null, null);
+                break :blk .{ .next_tok = r.token_id, .max_logit = if (compute_logits) m.lastMaxLogit() else 0.0, .dispatches = 0 };
+            },
+            .m5_agx => |m| blk: {
                 const r = try m.forwardBatch(toks, compute_logits, null, null, null);
                 break :blk .{ .next_tok = r.token_id, .max_logit = if (compute_logits) m.lastMaxLogit() else 0.0, .dispatches = 0 };
             },
@@ -1419,6 +1833,10 @@ const ServeEngine = union(enum) {
                 const r = try m.prefillTokens(toks, null, null, null);
                 break :blk .{ .next_tok = r.token_id, .max_logit = m.lastMaxLogit(), .dispatches = 0 };
             },
+            .m5_agx => |m| blk: {
+                const r = try m.prefillTokens(toks, null, null, null);
+                break :blk .{ .next_tok = r.token_id, .max_logit = m.lastMaxLogit(), .dispatches = 0 };
+            },
         };
     }
 
@@ -1433,6 +1851,10 @@ const ServeEngine = union(enum) {
                 const r = try m.decodeOne(tok, null, null, null);
                 break :blk .{ .next_tok = r.token_id, .max_logit = m.lastMaxLogit(), .dispatches = 0 };
             },
+            .m5_agx => |m| blk: {
+                const r = try m.decodeOne(tok, null, null, null);
+                break :blk .{ .next_tok = r.token_id, .max_logit = m.lastMaxLogit(), .dispatches = 0 };
+            },
         };
     }
 
@@ -1441,6 +1863,7 @@ const ServeEngine = union(enum) {
             .nv => |m| m.buildDistForSlot(slot, cfg, seen),
             .amd => |m| m.buildDistForSlot(slot, cfg, seen),
             .m5_nv => |m| m.buildDistForSlot(slot, cfg, seen),
+            .m5_agx => |m| m.buildDistForSlot(slot, cfg, seen),
         };
     }
 };
@@ -1474,6 +1897,102 @@ const UnifiedStreamParser = union(enum) {
         };
     }
 };
+
+const SystemCheckpointPlan = struct {
+    cuts: [3]usize = .{ 0, 0, 0 },
+    len: usize = 0,
+
+    fn slice(self: *const SystemCheckpointPlan) []const usize {
+        return self.cuts[0..self.len];
+    }
+
+    fn push(self: *SystemCheckpointPlan, pos: usize) void {
+        if (self.len > 0 and pos <= self.cuts[self.len - 1]) return;
+        if (self.len < self.cuts.len) {
+            self.cuts[self.len] = pos;
+            self.len += 1;
+        }
+    }
+};
+
+/// Plan sorted, deduplicated forward-prefill system/LCP checkpoint positions strictly inside
+/// `(cached_tokens, prompt_len - 1]`.
+/// - For Mistral 5 long system prompts (`sys_end >= 1024`), schedules a 512-aligned `+ 1` pre-tail
+///   cut (e.g. 1537 for 2050-tok prompts so MTP `len - 1 = 1536 = 1024 + 512` has zero cascade!)
+///   so a new session with a volatile date/cwd tail immediately hits ~75% cache on Session 2.
+/// - When `best_lcp` detects a longer stable prefix shared with a prior session, backs off by 24
+///   tokens (to survive hour/timestamp-digit drift) and aligns `(cut - 1 - base)` to a multiple of
+///   64 tokens, so Session 3+ hits ~92-97% cache (~0.45s TTFT) with zero cascade.
+/// - Skips saving the volatile `sys_end` tail when already within 160 tokens of a stable checkpoint.
+fn planSystemCheckpoints(
+    cached_tokens: usize,
+    sys_end: usize,
+    sys_msg_end: usize,
+    best_lcp: usize,
+    lcp_diverged: bool,
+    prompt_len: usize,
+    is_mistral5: bool,
+) SystemCheckpointPlan {
+    var plan: SystemCheckpointPlan = .{};
+    if (prompt_len <= 1) return plan;
+    const max_cut = prompt_len - 1;
+
+    if (!is_mistral5) {
+        if (sys_end > cached_tokens and sys_end <= max_cut and sys_end >= 16) {
+            plan.push(sys_end);
+        }
+        return plan;
+    }
+
+    // Compute pre-tail and LCP candidates independently so an earlier LCP (< pre_tail) is never suppressed,
+    // then sort and deduplicate. Anchor pre_tail on `sys_msg_end` (end of [SYSTEM_PROMPT] before
+    // [AVAILABLE_TOOLS]/[MODEL_SETTINGS]) when present so agents with dynamic cwd/date at the end of their
+    // system message immediately hit cache on Session 2! Align LCP to an absolute multiple of 64 (e.g. 1920)
+    // so Session 3+ crosses the DSA_TOPK=2048 boundary cleanly.
+    var cands: [2]usize = .{ 0, 0 };
+    var n_cands: usize = 0;
+
+    const pre_anchor: usize = if (sys_msg_end >= 512) sys_msg_end else sys_end;
+    if (pre_anchor >= 1024) {
+        const pre_tail = ((pre_anchor - 128) / 512) * 512 + 1;
+        if (pre_tail > cached_tokens + 128 and pre_tail + 128 <= pre_anchor and pre_tail <= max_cut) {
+            cands[n_cands] = pre_tail;
+            n_cands += 1;
+        }
+    }
+    if (best_lcp >= 256 and best_lcp > cached_tokens + 64) {
+        const raw = best_lcp -| 24;
+        const aligned = (raw / 64) * 64;
+        if (aligned >= cached_tokens + 64 and aligned <= max_cut) {
+            cands[n_cands] = aligned;
+            n_cands += 1;
+        }
+    }
+    if (n_cands == 2 and cands[0] > cands[1]) {
+        const tmp = cands[0];
+        cands[0] = cands[1];
+        cands[1] = tmp;
+    }
+
+    var cursor = cached_tokens;
+    for (cands[0..n_cands]) |c| {
+        if (c >= cursor + 64) {
+            plan.push(c);
+            cursor = c;
+        }
+    }
+
+    // 3. Exact sys_end checkpoint: skip when already within 160 tokens of a cached/LCP checkpoint,
+    //    OR when a prior session observed a real token mismatch strictly before sys_end (volatile tail!).
+    const sys_tail_volatile = (lcp_diverged and best_lcp >= 256 and best_lcp + 32 < sys_end);
+    if (!sys_tail_volatile and sys_end >= 16 and sys_end <= max_cut and sys_end > cursor) {
+        if (cursor == 0 or sys_end > cursor + 160) {
+            plan.push(sys_end);
+        }
+    }
+
+    return plan;
+}
 
 const ServerState = struct {
     allocator: std.mem.Allocator,
@@ -1835,6 +2354,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
 
     var prompt_ids: []u32 = &.{};
     var sys_end: usize = 0;
+    var sys_msg_end: usize = 0;
     var starts_in_reasoning = false;
     var effective_effort: chat_mod.Effort = .off;
 
@@ -1886,15 +2406,17 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         synth_arr.append(.{ .object = usr_obj }) catch return;
 
         if (st.engine.isMistral5()) {
-            const m5_eff_str: ?[]const u8 = if (reasoning_effort) |re| re else if (enable_thinking == false) "low" else null;
+            const m5_eff_str: ?[]const u8 = if (reasoning_effort) |re| re else if (enable_thinking == false) "none" else null;
             const rendered = m5_tpl.renderMistral5Prompt(allocator, st.tok, .{ .array = synth_arr }, null, m5_eff_str) catch {
                 sendJsonError(fd, allocator, "400 Bad Request", "Mistral 5 chat template error", cors);
                 return;
             };
             prompt_ids = rendered.ids;
             sys_end = rendered.sys_end;
-            starts_in_reasoning = true; // activates ThinkingBudget if model emits [THINK]
+            sys_msg_end = rendered.sys_msg_end;
+            starts_in_reasoning = (rendered.effort != .none); // activates ThinkingBudget if model emits [THINK]
             effective_effort = switch (rendered.effort) {
+                .none => .off,
                 .low => .low,
                 .high => .high,
                 .max => .xhigh,
@@ -1924,15 +2446,17 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             return;
         };
         if (st.engine.isMistral5()) {
-            const m5_eff_str: ?[]const u8 = if (reasoning_effort) |re| re else if (enable_thinking == false) "low" else null;
+            const m5_eff_str: ?[]const u8 = if (reasoning_effort) |re| re else if (enable_thinking == false) "none" else null;
             const rendered = m5_tpl.renderMistral5Prompt(allocator, st.tok, msgs_val, tools_val, m5_eff_str) catch {
                 sendJsonError(fd, allocator, "400 Bad Request", "Mistral 5 chat template error", cors);
                 return;
             };
             prompt_ids = rendered.ids;
             sys_end = rendered.sys_end;
-            starts_in_reasoning = true;
+            sys_msg_end = rendered.sys_msg_end;
+            starts_in_reasoning = (rendered.effort != .none);
             effective_effort = switch (rendered.effort) {
+                .none => .off,
                 .low => .low,
                 .high => .high,
                 .max => .xhigh,
@@ -1991,15 +2515,38 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     // Delay streaming HTTP 200 headers until AFTER prefix restore + prefill succeed!
     defer if (!st.cfg.enable_prefix_cache) {
         st.prefix_cache.clear();
-        st.engine.scrubSessionMemoryChecked() catch {
+        st.engine.scrubRequestMemoryChecked() catch {
             st.unhealthy = true;
             if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
         };
     };
 
-    const use_gpu_cands = !s_cfg.isGreedy() and !s_cfg.hasPenalties() and s_cfg.top_k >= 1 and s_cfg.top_k <= sampler.FilteredDist.MAX_CANDS;
-    st.engine.setCandDelta(if (use_gpu_cands) @max(10.0, 14.0 * s_cfg.temperature) else 0.0);
+    var use_gpu_cands = !s_cfg.isGreedy() and !s_cfg.hasPenalties() and s_cfg.top_k >= 1 and s_cfg.top_k <= sampler.FilteredDist.MAX_CANDS;
+    var req_cand_delta: f32 = 0.0;
+    if (use_gpu_cands) {
+        if (st.engine == .m5_agx) {
+            req_cand_delta = @max(3.5, 11.5 * s_cfg.temperature);
+            if (s_cfg.min_p > 0.0 and s_cfg.min_p < 1.0 and s_cfg.top_p >= 1.0) {
+                req_cand_delta = @min(req_cand_delta, -@log(s_cfg.min_p) * s_cfg.temperature + 0.5);
+            }
+            // High-temperature requests needing a >10.5-logit window take the 1-submit direct-BF16 path
+            // on AGX instead of silently truncating the tail or overflowing 2-stage rescore!
+            if (req_cand_delta > 10.5) {
+                use_gpu_cands = false;
+                req_cand_delta = 0.0;
+            }
+        } else if (st.engine == .m5_nv) {
+            // Mistral 5 NV CS-LM head uses MAX_CS_RESCORE=16384 and auto-falls back to exact BF16 on overflow.
+            req_cand_delta = @max(3.5, 11.5 * s_cfg.temperature);
+        } else {
+            // Preserve exact Qwen4 NV/AMD sampling candidate window.
+            req_cand_delta = @max(10.0, 14.0 * s_cfg.temperature);
+        }
+    }
+    st.engine.setCandDelta(req_cand_delta);
     defer st.engine.setCandDelta(0.0);
+    st.engine.setLmForceFull(st.engine == .m5_agx and !s_cfg.isGreedy() and !use_gpu_cands);
+    defer st.engine.setLmForceFull(false);
 
     // Always observe MTP during prefill whenever MTP is loaded (even on penalty requests),
     // so every saved snapshot stays MTP-ready for subsequent requests!
@@ -2009,8 +2556,15 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     const t_req0 = nowNs();
     const t_pre0 = t_req0;
     var cached_tokens: usize = 0;
+    var best_partial_lcp: PrefixCache.PartialLcpResult = .{};
     var arch_restore = qwen4.kv_archive.RestoreInfo{ .cached_tokens = 0, .backend = .none, .elapsed_ns = 0 };
     if (st.cfg.enable_prefix_cache) {
+        // Compute partial LCP BEFORE any cache clear/invalidation/eviction (clamped to sys_end, or 4096
+        // when no system role is present, so deep 10K-51K conversational branches never pollute SYS_SLOTS).
+        if (st.engine.isMistral5()) {
+            const lcp_cap: usize = if (sys_end > 0) sys_end else 4096;
+            best_partial_lcp = st.prefix_cache.findBestPartialLcp(prompt_ids, observe_mtp, lcp_cap);
+        }
         const live_idx_opt = st.prefix_cache.findBestMatch(prompt_ids, observe_mtp, session_tag);
         const live_len: usize = if (live_idx_opt) |li| (if (st.prefix_cache.snaps[li]) |sp| sp.tokensSlice().len else 0) else 0;
         const arch_hit_opt = st.engine.findBestArchiveMatch(prompt_ids, observe_mtp, session_tag);
@@ -2087,59 +2641,143 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
 
     const reported_cached_tokens = cached_tokens;
 
-    // If sys_end > cached_tokens and sys_end < prompt_ids.len, prefill up to sys_end first and checkpoint slot 0!
-    if (st.cfg.enable_prefix_cache and sys_end > cached_tokens and sys_end < prompt_ids.len and sys_end >= 16) {
-        const sys_chunk = prompt_ids[cached_tokens..sys_end];
-        var sys_off: usize = 0;
-        const sys_step: usize = switch (st.engine) {
-            .amd => qwen4_amd.MAX_BATCH,
-            .m5_nv => mistral5.MAX_BATCH,
-            .nv => sys_chunk.len,
-        };
-        while (sys_off < sys_chunk.len) {
-            if (g_stop_requested.load(.acquire)) {
-                sendJsonError(fd, allocator, "503 Service Unavailable", "Server shutting down", cors);
-                return;
+    // Prefill & checkpoint sorted system/LCP cut points (pre-tail, backed-off LCP, and/or sys_end).
+    // Always pass hint=null at every capture boundary so MTP state leaves mtp_ready=true && mtp_pos+1==pos!
+    if (st.cfg.enable_prefix_cache) {
+        const cp_plan = planSystemCheckpoints(cached_tokens, sys_end, sys_msg_end, best_partial_lcp.lcp, best_partial_lcp.diverged, prompt_ids.len, st.engine.isMistral5());
+        for (cp_plan.slice()) |cut| {
+            if (cut <= cached_tokens or cut >= prompt_ids.len) continue;
+            const seg = prompt_ids[cached_tokens..cut];
+            var seg_off: usize = 0;
+            const seg_step: usize = switch (st.engine) {
+                .amd => qwen4_amd.MAX_BATCH,
+                .m5_nv => mistral5.MAX_BATCH,
+                .m5_agx => mistral5_agx.MAX_BATCH,
+                .nv => seg.len,
+            };
+            while (seg_off < seg.len) {
+                if (g_stop_requested.load(.acquire)) {
+                    sendJsonError(fd, allocator, "503 Service Unavailable", "Server shutting down", cors);
+                    return;
+                }
+                if (clientSocketClosed(fd)) return;
+                const take = @min(seg.len - seg_off, seg_step);
+                const sub = seg[seg_off .. seg_off + take];
+                const res = if (observe_mtp and st.engine == .m5_agx) blk_sm: {
+                    // Intermediate chunks inside the segment can use next-token hint; final chunk MUST pass null!
+                    const hint: ?u32 = if (seg_off + take < seg.len) seg[seg_off + take] else null;
+                    break :blk_sm st.engine.prefillForMtpChunk(sub, false, hint);
+                } else if (st.engine == .m5_nv)
+                    st.engine.prefillChunkPlain(sub, false)
+                else if (observe_mtp)
+                    st.engine.prefillForMtp(sub)
+                else if (st.engine.isMistral5())
+                    st.engine.prefillChunkPlain(sub, false)
+                else
+                    st.engine.prefillPlain(sub);
+                _ = res catch {
+                    if (st.engine.isDeviceFaulted()) {
+                        st.unhealthy = true;
+                        sendJsonError(fd, allocator, "503 Service Unavailable", "GPU fault during prefill", cors);
+                        if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
+                    } else {
+                        sendJsonError(fd, allocator, "500 Internal Server Error", "Prefill failed", cors);
+                    }
+                    return;
+                };
+                seg_off += take;
             }
-            if (clientSocketClosed(fd)) return;
-            const take = @min(sys_chunk.len - sys_off, sys_step);
-            const sub = sys_chunk[sys_off .. sys_off + take];
-            const res = if (observe_mtp)
-                st.engine.prefillForMtp(sub)
-            else if (st.engine == .m5_nv)
-                st.engine.prefillChunkPlain(sub, false)
-            else
-                st.engine.prefillPlain(sub);
-            _ = res catch {
+            if (st.engine.capturePrefixSnapshot(st.allocator, prompt_ids[0..cut], observe_mtp)) |snap| {
+                st.prefix_cache.saveSystemPrompt(snap);
+            } else |_| {
                 if (st.engine.isDeviceFaulted()) {
                     st.unhealthy = true;
-                    sendJsonError(fd, allocator, "503 Service Unavailable", "GPU fault during prefill", cors);
+                    sendJsonError(fd, allocator, "503 Service Unavailable", "GPU fault during prefix snapshot", cors);
                     if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
-                } else {
-                    sendJsonError(fd, allocator, "500 Internal Server Error", "Prefill failed", cors);
+                    return;
                 }
-                return;
-            };
-            sys_off += take;
-        }
-        if (st.engine.capturePrefixSnapshot(st.allocator, prompt_ids[0..sys_end], observe_mtp)) |snap| {
-            st.prefix_cache.saveSlot(0, snap, 0);
-        } else |_| {
-            if (st.engine.isDeviceFaulted()) {
-                st.unhealthy = true;
-                sendJsonError(fd, allocator, "503 Service Unavailable", "GPU fault during prefix snapshot", cors);
-                if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
-                return;
             }
+            cached_tokens = cut;
         }
-        cached_tokens = sys_end;
     }
 
     const suffix = prompt_ids[cached_tokens..];
+    // For Mistral 5 `enable_thinking: false`, prompts end with `[THINK][/THINK]`, which Turn 2 omits
+    // from history. Checkpoint before `[THINK][/THINK]` (tail_len=2) instead of before the last token
+    // (tail_len=1) so both identical repeats AND Turn-2 extensions hit 99.9% cache!
+    const is_nothink_tail = st.engine.isMistral5() and prompt_ids.len >= 18 and
+        prompt_ids[prompt_ids.len - 2] == tok_mod.TEKKEN_THINK and
+        prompt_ids[prompt_ids.len - 1] == tok_mod.TEKKEN_THINK_END;
+    const m5_tail_len: usize = if (is_nothink_tail) 2 else 1;
+    var saved_m5_penultimate = false;
     const first_res: qwen4.StepResult = blk_pre: {
-        // Chunk in MAX_BATCH batches on AMD and Mistral 5 NV so client abort & SIGTERM interrupt long prompts cleanly!
-        if ((st.engine == .amd and suffix.len > qwen4_amd.MAX_BATCH) or (st.engine == .m5_nv and suffix.len > mistral5.MAX_BATCH)) {
-            const batch_step: usize = if (st.engine == .amd) qwen4_amd.MAX_BATCH else mistral5.MAX_BATCH;
+        // For Mistral 5 with PrefixCache enabled and suffix > m5_tail_len: prefill suffix[0..len-tail],
+        // checkpoint prompt[0..N-tail] (so even IDENTICAL repeat prompts hit 99.998% cache AND
+        // multi-turn extensions hit N-tail even if the client reformats assistant history!),
+        // then run the final tail token(s) with compute_logits=true!
+        if (st.engine.isMistral5()) {
+            const m5_batch: usize = if (st.engine == .m5_agx) mistral5_agx.MAX_BATCH else mistral5.MAX_BATCH;
+            const min_penult_len: usize = if (is_nothink_tail) 18 else 32;
+            const want_penult = st.cfg.enable_prefix_cache and prompt_ids.len >= min_penult_len and suffix.len > m5_tail_len;
+            const main_len: usize = if (want_penult) suffix.len - m5_tail_len else suffix.len;
+            var off: usize = 0;
+            var last_r: qwen4.StepResult = .{ .next_tok = 0, .max_logit = 0.0, .dispatches = 0 };
+            while (off < main_len) {
+                if (g_stop_requested.load(.acquire)) {
+                    sendJsonError(fd, allocator, "503 Service Unavailable", "Server shutting down", cors);
+                    return;
+                }
+                if (clientSocketClosed(fd)) return;
+                const take = @min(main_len - off, m5_batch);
+                const compute_lg = !want_penult and (off + take == main_len);
+                const chunk_res = if (observe_mtp and st.engine == .m5_agx) blk_mc: {
+                    const hint: ?u32 = if (off + take < main_len) suffix[off + take] else null;
+                    break :blk_mc st.engine.prefillForMtpChunk(suffix[off .. off + take], compute_lg, hint);
+                } else st.engine.prefillChunkPlain(suffix[off .. off + take], compute_lg);
+                last_r = chunk_res catch {
+                    if (st.engine.isDeviceFaulted()) {
+                        st.unhealthy = true;
+                        sendJsonError(fd, allocator, "503 Service Unavailable", "GPU fault during prefill", cors);
+                        if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
+                    } else {
+                        sendJsonError(fd, allocator, "500 Internal Server Error", "Prefill failed", cors);
+                    }
+                    return;
+                };
+                off += take;
+            }
+            if (want_penult) {
+                if (st.engine.capturePrefixSnapshot(st.allocator, prompt_ids[0 .. prompt_ids.len - m5_tail_len], observe_mtp)) |snap| {
+                    st.prefix_cache.saveForSession(snap, session_tag);
+                    saved_m5_penultimate = true;
+                } else |_| {
+                    if (st.engine.isDeviceFaulted()) {
+                        st.unhealthy = true;
+                        sendJsonError(fd, allocator, "503 Service Unavailable", "GPU fault during prefix snapshot", cors);
+                        if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
+                        return;
+                    }
+                }
+                const tail_res = if (observe_mtp and st.engine == .m5_agx)
+                    st.engine.prefillForMtpChunk(suffix[suffix.len - m5_tail_len ..], true, null)
+                else
+                    st.engine.prefillChunkPlain(suffix[suffix.len - m5_tail_len ..], true);
+                last_r = tail_res catch {
+                    if (st.engine.isDeviceFaulted()) {
+                        st.unhealthy = true;
+                        sendJsonError(fd, allocator, "503 Service Unavailable", "GPU fault during prefill", cors);
+                        if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
+                    } else {
+                        sendJsonError(fd, allocator, "500 Internal Server Error", "Prefill failed", cors);
+                    }
+                    return;
+                };
+            }
+            break :blk_pre last_r;
+        }
+        // Chunk in MAX_BATCH batches on AMD so client abort & SIGTERM interrupt long prompts cleanly!
+        if (st.engine == .amd and suffix.len > qwen4_amd.MAX_BATCH) {
+            const batch_step: usize = qwen4_amd.MAX_BATCH;
             var off: usize = 0;
             var last_r: qwen4.StepResult = .{ .next_tok = 0, .max_logit = 0.0, .dispatches = 0 };
             while (off < suffix.len) {
@@ -2149,11 +2787,8 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                 }
                 if (clientSocketClosed(fd)) return;
                 const take = @min(suffix.len - off, batch_step);
-                const is_last_chunk = (off + take == suffix.len);
                 const chunk_r = if (observe_mtp)
                     st.engine.prefillForMtp(suffix[off .. off + take])
-                else if (st.engine == .m5_nv)
-                    st.engine.prefillChunkPlain(suffix[off .. off + take], is_last_chunk)
                 else
                     st.engine.prefillPlain(suffix[off .. off + take]);
                 last_r = chunk_r catch {
@@ -2195,8 +2830,8 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     };
     const prefill_ns = nowNs() - t_pre0;
 
-    // Save prompt-end checkpoint into session-pinned rolling slots 1..3 for instant multi-turn reuse!
-    if (st.cfg.enable_prefix_cache and prompt_ids.len >= 16) {
+    // Save prompt-end checkpoint into session-pinned rolling slots for instant multi-turn reuse!
+    if (st.cfg.enable_prefix_cache and prompt_ids.len >= 16 and !saved_m5_penultimate and !(st.engine.isMistral5() and suffix.len <= m5_tail_len)) {
         if (st.engine.capturePrefixSnapshot(st.allocator, prompt_ids, observe_mtp)) |snap| {
             st.prefix_cache.saveForSession(snap, session_tag);
         } else |_| {
@@ -2275,6 +2910,25 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
         @intCast(st.engine.maxCtx() - prompt_ids.len)
     else
         0;
+    // Map Mistral 5 reasoning_effort -> clean thinking budget when no explicit thinking_budget
+    // or server --thinking-budget was provided, preventing multi-thousand-token rambling on short Q&A
+    // while giving full room for high/max reasoning & agentic coding tasks.
+    if (st.engine.isMistral5() and req_thinking_budget == null) {
+        if (reasoning_effort) |re| {
+            if (std.mem.eql(u8, re, "low") or std.mem.eql(u8, re, "minimal") or std.mem.eql(u8, re, "none") or std.mem.eql(u8, re, "off")) {
+                req_thinking_budget = 512;
+            } else if (std.mem.eql(u8, re, "medium")) {
+                req_thinking_budget = 1536;
+            } else if (std.mem.eql(u8, re, "high")) {
+                req_thinking_budget = 2048;
+            }
+            // "max" / "xhigh" -> null (full reserve-based runway)
+        } else if (enable_thinking == false) {
+            req_thinking_budget = 256;
+        } else {
+            req_thinking_budget = 1536;
+        }
+    }
     var think_budget = ThinkingBudget.init(
         starts_in_reasoning,
         effective_effort,
@@ -2457,7 +3111,62 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
     // 2. Decode loop: 1-submit fused MTP S=2 (greedy OR lossless Leviathan/Chen temperature) or plain S=1!
     var decode_failed = false;
     if (!stop_hit and completion_tokens < max_tokens) {
-        if (use_mtp) {
+        if (use_mtp and st.engine == .m5_nv and st.engine.m5_nv.canMtpDraft()) {
+            const m5 = st.engine.m5_nv;
+            const m5_samp: ?sampler.SampleConfig = if (s_cfg.isGreedy()) null else s_cfg;
+            var anchor = cur_tok;
+            var cur_draft: u32 = 0;
+            if (m5.mtpDraftInitial(anchor)) |d| {
+                cur_draft = d;
+            } else |_| {
+                decode_failed = true;
+            }
+            var fallback_s1 = false;
+            while (!decode_failed and !stop_hit and !client_disconnected and completion_tokens < max_tokens and !g_stop_requested.load(.acquire)) {
+                if (clientSocketClosed(fd)) {
+                    client_disconnected = true;
+                    break;
+                }
+                const force_think_end = think_budget.shouldForceClose(parser.curState());
+                if (fallback_s1 or force_think_end or m5.pos + 2 > m5.max_ctx or m5.mtp_pos + 2 > m5.max_ctx) {
+                    if (m5.pos >= m5.max_ctx) break;
+                    const r = m5.decodeOne(anchor, if (force_think_end) null else m5_samp, if (force_think_end) null else &rng, null) catch {
+                        decode_failed = true;
+                        break;
+                    };
+                    const next_t: u32 = if (force_think_end) blk_ft: {
+                        think_budget.forced_closed = true;
+                        fallback_s1 = true;
+                        break :blk_ft think_end_tok;
+                    } else r.token_id;
+                    anchor = next_t;
+                    stop_hit = emitToken(next_t, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                    think_budget.observeEmitted(next_t, parser.curState(), st.tok.tokenBytes(next_t));
+                    continue;
+                }
+
+                const want_next = (completion_tokens + 1 < max_tokens);
+                const vr = m5.stepVerifyAndDraft(anchor, cur_draft, m5_samp, &rng, null, want_next) catch {
+                    decode_failed = true;
+                    break;
+                };
+                if (vr.accepted) {
+                    stop_hit = emitToken(vr.tok0, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                    think_budget.observeEmitted(vr.tok0, parser.curState(), st.tok.tokenBytes(vr.tok0));
+                    if (!stop_hit and completion_tokens < max_tokens) {
+                        stop_hit = emitToken(vr.tok1, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                        think_budget.observeEmitted(vr.tok1, parser.curState(), st.tok.tokenBytes(vr.tok1));
+                    }
+                    anchor = vr.tok1;
+                    cur_draft = vr.next_draft;
+                } else {
+                    stop_hit = emitToken(vr.tok0, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
+                    think_budget.observeEmitted(vr.tok0, parser.curState(), st.tok.tokenBytes(vr.tok0));
+                    anchor = vr.tok0;
+                    cur_draft = vr.next_draft;
+                }
+            }
+        } else if (use_mtp and st.engine != .m5_nv) {
             var anchor = cur_tok;
             var cur_draft: u32 = 0;
             if (st.engine.mtpDraftInitial(anchor)) |d| {
@@ -2479,7 +3188,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                     };
                     const next_t: u32 = if (force_think_end) blk_ft: {
                         think_budget.forced_closed = true;
-                        break :blk_ft tok_mod.TOK_THINK_END;
+                        break :blk_ft think_end_tok;
                     } else if (s_cfg.isGreedy()) r.next_tok else blk: {
                         const d = st.engine.buildDistForSlot(0, s_cfg, null) catch {
                             decode_failed = true;
@@ -2500,7 +3209,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
 
                 if (force_think_end) {
                     think_budget.forced_closed = true;
-                    if (cur_draft == tok_mod.TOK_THINK_END) {
+                    if (cur_draft == think_end_tok) {
                         st.engine.commitFastAccept(pos0);
                         stop_hit = emitToken(cur_draft, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
                         think_budget.observeEmitted(cur_draft, parser.curState(), st.tok.tokenBytes(cur_draft));
@@ -2526,7 +3235,7 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
                             }
                         }
                     } else {
-                        const bonus: u32 = tok_mod.TOK_THINK_END;
+                        const bonus: u32 = think_end_tok;
                         stop_hit = emitToken(bonus, allocator, fd, stream, mode, cmpl_id, created, model_name, &parser, &all_tokens, &seen_counts, false, &full_reasoning, &full_content, &streamed_content_len, &full_tcs, stop_strs.items, &completion_tokens, &finish_reason, &client_disconnected);
                         think_budget.observeEmitted(bonus, parser.curState(), st.tok.tokenBytes(bonus));
                         const want_more = !stop_hit and completion_tokens < max_tokens;
@@ -2686,6 +3395,19 @@ fn handleInferenceRequest(st: *ServerState, fd: i32, req_body: []const u8, mode:
             sendOpenAiSseDelta(fd, allocator, cmpl_id, created, model_name, is_raw_completions, "content", rem) catch return;
         }
         streamed_content_len = full_content.items.len;
+    }
+
+    // End-of-turn PrefixCache checkpoint for Mistral 5: saves (prompt + generated tokens already fed
+    // into KV/GDP state) so multi-turn agentic loops (e.g. Pi tool calls) skip re-prefilling the
+    // assistant's previous thinking + tool call output on the next turn!
+    if (st.cfg.enable_prefix_cache and st.engine.isMistral5() and !is_nothink_tail and !decode_failed and !client_disconnected) {
+        const cur_p: usize = st.engine.curPos();
+        const fed_gen: usize = cur_p -| prompt_ids.len;
+        if (fed_gen >= 16 and cur_p <= all_tokens.items.len) {
+            if (st.engine.capturePrefixSnapshot(st.allocator, all_tokens.items[0..cur_p], observe_mtp)) |snap| {
+                st.prefix_cache.saveTurnEnd(snap, session_tag);
+            } else |_| {}
+        }
     }
 
     const dec_tps = if (gen_ns > 0 and completion_tokens > 1)
@@ -2932,7 +3654,7 @@ fn handleClient(st: *ServerState, fd: i32) void {
             return;
         }
         if (std.mem.eql(u8, req.path, "/api/version")) {
-            sendHttpResponse(fd, "200 OK", "application/json", "{\"version\":\"0.1.0-tako\"}", st.cfg.cors_origin);
+            sendHttpResponse(fd, "200 OK", "application/json", "{\"version\":\"0.4.0-tako\"}", st.cfg.cors_origin);
             return;
         }
     } else if (std.mem.eql(u8, req.method, "POST")) {
@@ -2984,9 +3706,9 @@ fn runServeLoop(state: *ServerState, listen_fd: i32) void {
         if (perr != .SUCCESS) break;
 
         if ((pfd[0].revents & linux.POLL.IN) != 0) {
-            var sa: linux.sockaddr = undefined;
-            var sa_len: linux.socklen_t = @sizeOf(linux.sockaddr);
-            const arc = linux.accept4(listen_fd, &sa, &sa_len, linux.SOCK.CLOEXEC);
+            var sa: linux.sockaddr.storage = undefined;
+            var sa_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
+            const arc = linux.accept4(listen_fd, @ptrCast(&sa), &sa_len, linux.SOCK.CLOEXEC);
             if (linux.errno(arc) == .SUCCESS) {
                 handleClient(state, @intCast(arc));
             }
@@ -3018,6 +3740,9 @@ fn resolveBackend(req: BackendKind, gpu_selector: ?[]const u8) !BackendKind {
     } else |_| {}
     const amd_disc = amd_topo.discover();
     if (amd_disc.gpu_count > 0) return .amd;
+    if (agx_dev.findAsahiNode(null)) |_| {
+        return .agx;
+    } else |_| {}
     return error.NoSupportedGpuFound;
 }
 
@@ -3049,6 +3774,84 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
 
     var tk = try tok_mod.Tokenizer.initFromDir(allocator, cfg.model_dir);
     defer tk.deinit();
+
+    if (chosen == .agx) {
+        if (tk.pretok != .tekken or tk.vocab_size != mistral5_agx.VOCAB) {
+            std.debug.print("Apple AGX backend currently serves Mistral 5 Nano (Tekken v15) checkpoints\n", .{});
+            return error.UnsupportedBackendOption;
+        }
+        var m5_cfg = cfg;
+        if (std.mem.eql(u8, m5_cfg.model_name, "qwen4-35b-a3b")) {
+            m5_cfg.model_name = "mistral5-nano-95b-a7b";
+        }
+        if (m5_cfg.max_ctx > 65536) m5_cfg.max_ctx = 65536;
+
+        var dev = try agx_dev.AgxDevice.init(allocator, .{
+            .render_node = m5_cfg.gpu_selector,
+            .uma_mb = m5_cfg.vram_budget_mb,
+        });
+        errdefer dev.deinit();
+
+        const t_load0 = nowNs();
+        var model = try mistral5_agx.Mistral5Agx.init(allocator, &dev, m5_cfg.model_dir, .{
+            .max_ctx = m5_cfg.max_ctx,
+            .fp8_dense = m5_cfg.fp8_dense,
+            .use_mtp = m5_cfg.use_mtp,
+        });
+        var model_cleaned = false;
+        errdefer if (!model_cleaned) model.deinit();
+        const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
+
+        const listen_fd = try bindAndListen(m5_cfg.host, m5_cfg.port);
+        defer closeFd(listen_fd);
+
+        var state = ServerState{
+            .allocator = allocator,
+            .cfg = m5_cfg,
+            .engine = .{ .m5_agx = &model },
+            .backend_name = "tako-agx",
+            .dev_name = dev.probe.path(),
+            .dev_isa = @tagName(dev.chip),
+            .tok = &tk,
+            .auth = auth,
+            .prefix_cache = PrefixCache.init(allocator),
+            .model_digest = computeModelDigest(allocator, m5_cfg.model_dir),
+            .started_at = unixSec(),
+        };
+        defer state.prefix_cache.deinit();
+
+        std.debug.print(
+            "tako serve listening on http://{s}:{d} | backend=tako-agx | model={s} | device={s} ({s}, cores={d}) | max_ctx={d} | mtp={} | load={d:.2}s | UMA={d} MiB\n",
+            .{
+                m5_cfg.host,
+                m5_cfg.port,
+                m5_cfg.model_name,
+                dev.probe.path(),
+                @tagName(dev.chip),
+                dev.probe.params.activeCoreCount(),
+                m5_cfg.max_ctx,
+                model.mtp != null,
+                load_s,
+                dev.uma_allocated_bytes / (1024 * 1024),
+            },
+        );
+
+        runServeLoop(&state, listen_fd);
+
+        std.debug.print("\ntako serve (agx) shutting down (unhealthy={})...\n", .{state.unhealthy});
+        state.prefix_cache.clear();
+        if (state.unhealthy or model.isDeviceFaulted()) {
+            std.debug.print("tako serve exiting non-zero after AGX fault (quarantined)\n", .{});
+            model_cleaned = true;
+            return error.DeviceFaulted;
+        }
+        try model.scrubSessionMemoryChecked();
+        try model.deinitChecked();
+        model_cleaned = true;
+        try dev.deinitChecked();
+        std.debug.print("tako serve (agx) teardown complete (active_allocs=0, live_binds=0)\n", .{});
+        return;
+    }
 
     if (chosen == .amd) {
         var dev = try amd_kfd.KfdDevice.init(cfg.gpu_selector);
@@ -3155,7 +3958,6 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
             return error.TokenizerVocabMismatch;
         }
         var m5_cfg = cfg;
-        m5_cfg.use_mtp = false;
         if (std.mem.eql(u8, m5_cfg.model_name, "qwen4-35b-a3b")) {
             m5_cfg.model_name = "mistral5-nano-95b-a7b";
         }
@@ -3170,6 +3972,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
             .cpu_threads = m5_cfg.cpu_threads,
             .enable_dma_promote = m5_cfg.enable_dma_promote,
             .fp8_dense = m5_cfg.fp8_dense,
+            .use_mtp = m5_cfg.use_mtp,
         });
         var m5_cleaned = false;
         errdefer if (!m5_cleaned) m5_model.deinit();
@@ -3194,7 +3997,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         defer state.prefix_cache.deinit();
 
         std.debug.print(
-            "tako serve listening on http://{s}:{d} | backend=tako-nv-m5 | model={s} | device={s} ({s}, perf_boost={}) | dense={s} | hybrid_moe={} | max_ctx={d} | load={d:.2}s | VRAM free={d} MiB\n",
+            "tako serve listening on http://{s}:{d} | backend=tako-nv-m5 | model={s} | device={s} ({s}, perf_boost={}) | dense={s} | hybrid_moe={} | MTP={} | max_ctx={d} | load={d:.2}s | VRAM free={d} MiB\n",
             .{
                 m5_cfg.host,
                 m5_cfg.port,
@@ -3204,6 +4007,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
                 boosted,
                 if (m5_cfg.fp8_dense) "FP8-E4M3" else "BF16",
                 use_hybrid,
+                m5_cfg.use_mtp and m5_model.hasMtp(),
                 m5_cfg.max_ctx,
                 load_s,
                 (try dev.queryFreeVram()) / (1024 * 1024),
@@ -3223,12 +4027,12 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         m5_cleaned = true;
         try m5_model.deinitChecked();
         const free_after = try dev.queryFreeVram();
+        try dev.deinitChecked();
         std.debug.print("tako serve (m5) teardown complete (VRAM free before={d} MiB, after={d} MiB, active_allocs={d})\n", .{
             free_before / (1024 * 1024),
             free_after / (1024 * 1024),
             dev.nv.mem.active_allocations,
         });
-        try dev.deinitChecked();
         return;
     }
 
@@ -3305,18 +4109,18 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     model_cleaned = true;
     try model.deinitChecked();
     const free_after = try dev.queryFreeVram();
+    try dev.deinitChecked();
     std.debug.print("tako serve teardown complete (VRAM free before={d} MiB, after={d} MiB, active_allocs={d})\n", .{
         free_before / (1024 * 1024),
         free_after / (1024 * 1024),
         dev.nv.mem.active_allocations,
     });
-    try dev.deinitChecked();
 }
 
 pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (args.len < 1) {
         std.debug.print(
-            \\usage: tako serve <model_dir> [--backend auto|nv|amd] [--gpu <pci|index>] [--vram-mb N]
+            \\usage: tako serve <model_dir> [--backend auto|nv|amd|agx] [--gpu <pci|index>] [--vram-mb N | --uma-mb N]
             \\                  [--host 127.0.0.1] [--port 8098] [--max-ctx 32768]
             \\                  [--model-name <name>] [--model-alias <alias>]
             \\                  [--kv-q8 | --kv-bf16] [--no-mtp] [--no-prefix-cache]
@@ -3342,10 +4146,12 @@ pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void 
                 cfg.backend = .nv;
             } else if (std.mem.eql(u8, args[i], "amd") or std.mem.eql(u8, args[i], "kfd")) {
                 cfg.backend = .amd;
+            } else if (std.mem.eql(u8, args[i], "agx") or std.mem.eql(u8, args[i], "apple")) {
+                cfg.backend = .agx;
             } else {
                 return error.InvalidBackend;
             }
-        } else if (std.mem.eql(u8, a, "--vram-mb")) {
+        } else if (std.mem.eql(u8, a, "--vram-mb") or std.mem.eql(u8, a, "--uma-mb")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
             i += 1;
             cfg.vram_budget_mb = try std.fmt.parseInt(u64, args[i], 10);
@@ -3538,4 +4344,207 @@ test "ThinkingBudget reserves answer runway and closes cleanly at sentence/newli
     try std.testing.expect(!tb_hard.shouldForceClose(.reasoning));
     tb_hard.observeEmitted(100, .reasoning, "abc");
     try std.testing.expect(tb_hard.shouldForceClose(.reasoning));
+
+    // Explicit budget larger than small max_tokens reserves effective_max/4 (capped at 512) for the visible answer
+    const tb_small_cap = ThinkingBudget.init(true, .low, 400, 512);
+    try std.testing.expectEqual(@as(u32, 300), tb_small_cap.hard_limit);
+    try std.testing.expectEqual(@as(u32, 236), tb_small_cap.soft_limit);
+
+    // Large max_tokens (e.g. 8192) leaves normal explicit effort budgets untouched, caps extreme budgets to leave 512
+    const tb_large_cap = ThinkingBudget.init(true, .high, 8192, 1536);
+    try std.testing.expectEqual(@as(u32, 1536), tb_large_cap.hard_limit);
+    const tb_large_extreme = ThinkingBudget.init(true, .high, 8192, 8000);
+    try std.testing.expectEqual(@as(u32, 7680), tb_large_extreme.hard_limit);
+
+    // Tiny effective_max=4 reserves 3 tokens (S=2 overshoot + [/THINK] + >=1 visible answer token); 3 disables cap
+    const tb_tiny = ThinkingBudget.init(true, .low, 4, 512);
+    try std.testing.expectEqual(@as(u32, 1), tb_tiny.hard_limit);
+    try std.testing.expectEqual(@as(u32, 0), ThinkingBudget.init(true, .low, 3, 512).hard_limit);
+}
+
+test "planSystemCheckpoints plans aligned pre-tail, backed-off LCP, and volatile tail skip" {
+    // Session 1 cold Pi prompt with tools (sys_msg_end=1200, sys_end=1940, prompt=1957):
+    // Anchors pre_tail on sys_msg_end -> saves 1025 (1024+1) + 1940 so Session 2 immediately hits 1025!
+    const p_pi1 = planSystemCheckpoints(0, 1940, 1200, 0, false, 1957, true);
+    try std.testing.expectEqual(@as(usize, 2), p_pi1.len);
+    try std.testing.expectEqual(@as(usize, 1025), p_pi1.cuts[0]);
+    try std.testing.expectEqual(@as(usize, 1940), p_pi1.cuts[1]);
+
+    // Session 2 cold Pi prompt (real mismatch at ~1180): restores 1025, saves 1152, skips volatile 1940!
+    const p_pi2 = planSystemCheckpoints(1025, 1940, 1200, 1180, true, 1957, true);
+    try std.testing.expectEqual(@as(usize, 1), p_pi2.len);
+    try std.testing.expectEqual(@as(usize, 1152), p_pi2.cuts[0]);
+
+    // Session 3+ cold Pi prompt: restores 1152 directly -> 0 extra checkpoints (zero slot churn)!
+    const p_pi3 = planSystemCheckpoints(1152, 1940, 1200, 1180, true, 1957, true);
+    try std.testing.expectEqual(@as(usize, 0), p_pi3.len);
+
+    // Fully matching shorter checkpoint (diverged=false) must NOT falsely suppress stable sys_end!
+    const p_stable = planSystemCheckpoints(1025, 1940, 1200, 1025, false, 1957, true);
+    try std.testing.expectEqual(@as(usize, 1), p_stable.len);
+    try std.testing.expectEqual(@as(usize, 1940), p_stable.cuts[0]);
+
+    // Session 1 long system prompt without separate tools (sys_msg_end=2050, sys_end=2050, prompt=2107): saves 1537 + 2050
+    const p1 = planSystemCheckpoints(0, 2050, 2050, 0, false, 2107, true);
+    try std.testing.expectEqual(@as(usize, 2), p1.len);
+    try std.testing.expectEqual(@as(usize, 1537), p1.cuts[0]);
+    try std.testing.expectEqual(@as(usize, 2050), p1.cuts[1]);
+
+    // Session 2 different cwd/time: restores 1537, LCP=1980 (diverged) -> saves 1920, skips volatile 2050!
+    const p2 = planSystemCheckpoints(1537, 2050, 2050, 1980, true, 2107, true);
+    try std.testing.expectEqual(@as(usize, 1), p2.len);
+    try std.testing.expectEqual(@as(usize, 1920), p2.cuts[0]);
+    try std.testing.expectEqual(@as(usize, 0), p2.cuts[0] % 64);
+
+    // Session 3+ (even hours later): restores 1920 directly -> 0 extra checkpoints!
+    const p3 = planSystemCheckpoints(1920, 2050, 2050, 1980, true, 2107, true);
+    try std.testing.expectEqual(@as(usize, 0), p3.len);
+
+    // Earlier LCP (< pre_tail) is NOT suppressed by pre_tail: both 1152 and 1537 are scheduled in sorted order
+    // (and volatile 2050 is skipped because best_lcp=1200 observed real divergence before 2050!)
+    const p_early = planSystemCheckpoints(0, 2050, 2050, 1200, true, 2107, true);
+    try std.testing.expectEqual(@as(usize, 2), p_early.len);
+    try std.testing.expectEqual(@as(usize, 1152), p_early.cuts[0]);
+    try std.testing.expectEqual(@as(usize, 1537), p_early.cuts[1]);
+
+    // Small system prompt (<1024): saves exact sys_end once
+    const p_small = planSystemCheckpoints(0, 400, 400, 0, false, 500, true);
+    try std.testing.expectEqual(@as(usize, 1), p_small.len);
+    try std.testing.expectEqual(@as(usize, 400), p_small.cuts[0]);
+
+    // Non-Mistral5 preserves single sys_end checkpoint
+    const p_q4 = planSystemCheckpoints(0, 2050, 0, 1980, true, 2107, false);
+    try std.testing.expectEqual(@as(usize, 1), p_q4.len);
+    try std.testing.expectEqual(@as(usize, 2050), p_q4.cuts[0]);
+
+    // PrefixCache slot boundary & budget invariants (4/8/10, 2 GiB total w/ anon turn-end yield, 384 MiB sys cap)
+    try std.testing.expectEqual(@as(usize, 4), PrefixCache.SYS_SLOTS);
+    try std.testing.expectEqual(@as(usize, 8), PrefixCache.PROMPT_SLOTS);
+    try std.testing.expectEqual(@as(usize, 10), PrefixCache.MAX_SNAPS);
+    try std.testing.expectEqual(@as(usize, 2048 * 1024 * 1024), PrefixCache.MAX_CACHE_BYTES);
+    try std.testing.expectEqual(@as(usize, 384 * 1024 * 1024), PrefixCache.SYS_BUDGET_BYTES);
+}
+
+fn makeSyntheticM5AgxSnap(allocator: std.mem.Allocator, doc_id: u32, tok_len: usize, payload_bytes: usize, mtp_ready: bool) !AnyPrefixSnapshot {
+    const toks = try allocator.alloc(u32, tok_len);
+    errdefer allocator.free(toks);
+    for (toks, 0..) |*t, i| t.* = doc_id * 100000 + @as(u32, @intCast(i));
+    const kv = try allocator.alloc(u8, payload_bytes);
+    errdefer allocator.free(kv);
+    @memset(kv, 0);
+    const tail: []u8 = if (mtp_ready) try allocator.alloc(u8, 16) else &.{};
+    return .{ .mistral5_agx = .{
+        .tokens = toks,
+        .pos = @intCast(tok_len),
+        .gdp_state = &.{},
+        .gdp_conv = &.{},
+        .mqa_kv = kv,
+        .mtp_kv = &.{},
+        .mtp_h_tail = tail,
+        .mtp_pos = if (mtp_ready and tok_len > 0) @intCast(tok_len - 1) else 0,
+        .mtp_ready = mtp_ready,
+    } };
+}
+
+test "PrefixCache 4-slot LRU & 20K/51K/31K coexistence under 2 GiB cap" {
+    const alloc = std.testing.allocator;
+    // Scale 1 MiB -> 1 KiB so tests run in <1 ms on any host while exercising exact 2048/384/617/395/270 ratios!
+    const K: usize = 1024;
+    var cache = PrefixCache.init(alloc);
+    cache.max_cache_bytes = 2048 * K;
+    cache.sys_budget_bytes = 384 * K;
+    defer cache.deinit();
+
+    // 1. Seed 4 SYS_SLOTS (~64 MiB eq each -> 256 <= 384 SYS cap)
+    for (0..4) |si| {
+        const s = try makeSyntheticM5AgxSnap(alloc, @intCast(10 + si), 64, 64 * K, true);
+        cache.saveSystemPrompt(s);
+    }
+
+    // 2. Reproduce exact 20K -> 20K -> 51K -> 51K -> 31K -> 31K -> 51K sequence with distinct docs & anon turn-ends!
+    // Exact Mistral 5 Nano Agx ratios: 20K=270, 51K=617, 31K=395 (sum = 1282 + 256 sys = 1538 <= 2048).
+    var q20: [200]u32 = undefined;
+    var q51: [200]u32 = undefined;
+    var q31: [200]u32 = undefined;
+    for (0..200) |i| {
+        q20[i] = 1 * 100000 + @as(u32, @intCast(i));
+        q51[i] = 2 * 100000 + @as(u32, @intCast(i));
+        q31[i] = 3 * 100000 + @as(u32, @intCast(i));
+    }
+
+    // 20K cold + anon turn-end
+    cache.saveForSession(try makeSyntheticM5AgxSnap(alloc, 1, 199, 270 * K, true), 0);
+    cache.saveTurnEnd(try makeSyntheticM5AgxSnap(alloc, 1, 200, 272 * K, true), 0);
+    try std.testing.expect(cache.findBestMatch(&q20, true, 0) != null);
+
+    // 51K cold + anon turn-end + repeat
+    cache.saveForSession(try makeSyntheticM5AgxSnap(alloc, 2, 199, 617 * K, true), 0);
+    cache.saveTurnEnd(try makeSyntheticM5AgxSnap(alloc, 2, 200, 620 * K, true), 0);
+    try std.testing.expect(cache.findBestMatch(&q51, true, 0) != null);
+
+    // 31K cold + anon turn-end + repeat
+    cache.saveForSession(try makeSyntheticM5AgxSnap(alloc, 3, 199, 395 * K, true), 0);
+    cache.saveTurnEnd(try makeSyntheticM5AgxSnap(alloc, 3, 200, 398 * K, true), 0);
+    try std.testing.expect(cache.findBestMatch(&q31, true, 0) != null);
+
+    // Final 51K repeat MUST HIT (coexists with 31K AND 20K under 2 GiB cap!)
+    const hit51 = cache.findBestMatch(&q51, true, 0);
+    try std.testing.expect(hit51 != null);
+    try std.testing.expectEqual(@as(usize, 199), cache.snaps[hit51.?].?.tokensSlice().len);
+    try std.testing.expect(cache.findBestMatch(&q31, true, 0) != null);
+    try std.testing.expect(cache.findBestMatch(&q20, true, 0) != null);
+    try std.testing.expect(cache.totalBytes() <= cache.max_cache_bytes);
+
+    // 3. Exercise 4-slot LRU eviction: fill 4 prompt slots (docs 1..4), hit oldest doc 1 to refresh LRU,
+    //    then insert doc 5 -> oldest unrefreshed doc 2 must be evicted while refreshed doc 1 survives!
+    cache.clear();
+    var docs: [5][32]u32 = undefined;
+    for (0..5) |d| {
+        for (0..32) |i| docs[d][i] = @as(u32, @intCast(d + 1)) * 100000 + @as(u32, @intCast(i));
+    }
+    for (0..4) |d| {
+        cache.saveForSession(try makeSyntheticM5AgxSnap(alloc, @intCast(d + 1), 31, 16 * K, true), 0);
+    }
+    // Hit doc 0 (oldest slot) so doc 1 becomes true LRU!
+    try std.testing.expect(cache.findBestMatch(&docs[0], true, 0) != null);
+    // Insert 5th distinct prompt -> MUST evict doc 1, keeping refreshed doc 0!
+    cache.saveForSession(try makeSyntheticM5AgxSnap(alloc, 5, 31, 16 * K, true), 0);
+    try std.testing.expect(cache.findBestMatch(&docs[0], true, 0) != null);
+    try std.testing.expect(cache.findBestMatch(&docs[1], true, 0) == null);
+    try std.testing.expect(cache.findBestMatch(&docs[4], true, 0) != null);
+
+    // 4. Plain identical-token save must NOT downgrade an existing MTP-ready prompt-end slot!
+    cache.saveForSession(try makeSyntheticM5AgxSnap(alloc, 1, 31, 16 * K, false), 0);
+    try std.testing.expect(cache.findBestMatch(&docs[0], true, 0) != null);
+
+    // 5. Mixed-tag turn-end slots: incoming anonymous turn-end MUST prefer evicting an existing
+    //    anonymous turn-end over an older session-tagged turn-end!
+    cache.clear();
+    cache.saveTurnEnd(try makeSyntheticM5AgxSnap(alloc, 1, 31, 16 * K, true), 0xCAFE);
+    cache.saveTurnEnd(try makeSyntheticM5AgxSnap(alloc, 2, 31, 16 * K, true), 0);
+    cache.saveTurnEnd(try makeSyntheticM5AgxSnap(alloc, 3, 31, 16 * K, true), 0);
+    try std.testing.expect(cache.findBestMatch(&docs[0], true, 0xCAFE) != null);
+    try std.testing.expect(cache.findBestMatch(&docs[1], true, 0) == null);
+    try std.testing.expect(cache.findBestMatch(&docs[2], true, 0) != null);
+
+    // 6. Session-tagged 20K -> 51K -> 31K -> 51K(repeat+turn-end!) -> 20K coexistence:
+    //    Turn-end admissions yield before Tier 2 so ALL THREE (20K, 31K, 51K) stay cached under 2 GiB!
+    cache.clear();
+    for (0..4) |si| {
+        cache.saveSystemPrompt(try makeSyntheticM5AgxSnap(alloc, @intCast(20 + si), 64, 64 * K, true));
+    }
+    cache.saveForSession(try makeSyntheticM5AgxSnap(alloc, 1, 199, 270 * K, true), 0xA001);
+    cache.saveTurnEnd(try makeSyntheticM5AgxSnap(alloc, 1, 200, 272 * K, true), 0xA001);
+    cache.saveForSession(try makeSyntheticM5AgxSnap(alloc, 2, 199, 617 * K, true), 0xA002);
+    cache.saveTurnEnd(try makeSyntheticM5AgxSnap(alloc, 2, 200, 620 * K, true), 0xA002);
+    cache.saveForSession(try makeSyntheticM5AgxSnap(alloc, 3, 199, 395 * K, true), 0xA003);
+    cache.saveTurnEnd(try makeSyntheticM5AgxSnap(alloc, 3, 200, 398 * K, true), 0xA003);
+    // 51K repeat hits and tries to save a 620 MiB tagged turn-end (would exceed 2048 MiB -> yields cleanly!)
+    try std.testing.expect(cache.findBestMatch(&q51, true, 0xA002) != null);
+    cache.saveTurnEnd(try makeSyntheticM5AgxSnap(alloc, 2, 200, 620 * K, true), 0xA002);
+    // ALL THREE prompt-ends (51K, 31K, AND 20K!) MUST still hit!
+    try std.testing.expect(cache.findBestMatch(&q51, true, 0xA002) != null);
+    try std.testing.expect(cache.findBestMatch(&q31, true, 0xA003) != null);
+    try std.testing.expect(cache.findBestMatch(&q20, true, 0xA001) != null);
+    try std.testing.expect(cache.totalBytes() <= cache.max_cache_bytes);
 }

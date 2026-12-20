@@ -1,0 +1,135 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 25. Weight-Reusing BF16 GEMV for S in {2, 3, 4} (LM head & BF16 linear projections!)
+//     Specialized branch-free S==2 and S==4 inner loops -> batches w + x0..x3 loads!
+//     128 threads = 4 subgroups x 1 row/subgroup = 4 rows/WG -> ULTRA-LOW GPR (<= 64) = ~740 GB/s!
+//     Grid: (ceil(M/4), 1, 1), Block: (128, 1, 1)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;
+    uint64_t w_addr;
+    uint64_t y_addr;
+    uint64_t extra_addr;
+    uint M;
+    uint K;
+    uint S;        // 1..4
+    uint out_mode; // 0=BF16, 1=SquaredReLU, 2=F32, 3=BF16+extra, 4=conditional F32 (skip if extra==0)
+} p;
+
+void emit_out(uint batch, uint row, float acc) {
+    uint64_t idx = uint64_t(batch) * uint64_t(p.M) + uint64_t(row);
+    if (p.out_mode == 0u) {
+        U16BufWO(p.y_addr + idx * 2UL).v[0] = f32_to_bf16(acc);
+    } else if (p.out_mode == 1u) {
+        U16BufWO(p.y_addr + idx * 2UL).v[0] = f32_to_bf16(squared_relu_clamp16(acc));
+    } else if (p.out_mode == 2u || p.out_mode == 4u) {
+        F32BufWO(p.y_addr + idx * 4UL).v[0] = acc;
+    } else {
+        float ex = bf16_to_f32(U16BufRO(p.extra_addr + idx * 2UL).v[0]);
+        U16BufWO(p.y_addr + idx * 2UL).v[0] = f32_to_bf16(acc + ex);
+    }
+}
+
+#define BF16_DOT_W8(XV, ACC) { \
+    float _d = fma(uintBitsToFloat((XV).x << 16u), w0, uintBitsToFloat((XV).x & 0xffff0000u) * w1); \
+    _d = fma(uintBitsToFloat((XV).y << 16u), w2, fma(uintBitsToFloat((XV).y & 0xffff0000u), w3, _d)); \
+    _d = fma(uintBitsToFloat((XV).z << 16u), w4, fma(uintBitsToFloat((XV).z & 0xffff0000u), w5, _d)); \
+    _d = fma(uintBitsToFloat((XV).w << 16u), w6, fma(uintBitsToFloat((XV).w & 0xffff0000u), w7, _d)); \
+    (ACC) += _d; \
+}
+
+void main() {
+    if (p.out_mode == 4u && UintBufRO(p.extra_addr).v[0] == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + sg;
+    if (row >= p.M) return;
+
+    uint v4_per_row = p.K >> 3u;
+    uint64_t row_bytes = uint64_t(p.K) * 2UL;
+
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr + uint64_t(row) * row_bytes);
+    Uvec4BufRO x0_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO x1_v4 = Uvec4BufRO(p.x_addr + row_bytes);
+
+    if (p.S == 2u) {
+        float acc0 = 0.0, acc1 = 0.0;
+        for (uint vi = lane; vi < v4_per_row; vi += 32u) {
+            uvec4 wv = w_v4.v[vi];
+            uvec4 x0 = x0_v4.v[vi];
+            uvec4 x1 = x1_v4.v[vi];
+            float w0 = uintBitsToFloat(wv.x << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+            float w2 = uintBitsToFloat(wv.y << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+            float w4 = uintBitsToFloat(wv.z << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
+            float w6 = uintBitsToFloat(wv.w << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
+            BF16_DOT_W8(x0, acc0)
+            BF16_DOT_W8(x1, acc1)
+        }
+        acc0 = subgroupAdd(acc0);
+        acc1 = subgroupAdd(acc1);
+        if (lane == 0u) {
+            emit_out(0u, row, acc0);
+            emit_out(1u, row, acc1);
+        }
+        return;
+    }
+
+    Uvec4BufRO x2_v4 = Uvec4BufRO(p.x_addr + row_bytes * 2UL);
+    Uvec4BufRO x3_v4 = Uvec4BufRO(p.x_addr + row_bytes * 3UL);
+
+    if (p.S == 4u) {
+        float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+        for (uint vi = lane; vi < v4_per_row; vi += 32u) {
+            uvec4 wv = w_v4.v[vi];
+            uvec4 x0 = x0_v4.v[vi];
+            uvec4 x1 = x1_v4.v[vi];
+            uvec4 x2 = x2_v4.v[vi];
+            uvec4 x3 = x3_v4.v[vi];
+            float w0 = uintBitsToFloat(wv.x << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+            float w2 = uintBitsToFloat(wv.y << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+            float w4 = uintBitsToFloat(wv.z << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
+            float w6 = uintBitsToFloat(wv.w << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
+            BF16_DOT_W8(x0, acc0)
+            BF16_DOT_W8(x1, acc1)
+            BF16_DOT_W8(x2, acc2)
+            BF16_DOT_W8(x3, acc3)
+        }
+        acc0 = subgroupAdd(acc0);
+        acc1 = subgroupAdd(acc1);
+        acc2 = subgroupAdd(acc2);
+        acc3 = subgroupAdd(acc3);
+        if (lane == 0u) {
+            emit_out(0u, row, acc0);
+            emit_out(1u, row, acc1);
+            emit_out(2u, row, acc2);
+            emit_out(3u, row, acc3);
+        }
+        return;
+    }
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0;
+    for (uint vi = lane; vi < v4_per_row; vi += 32u) {
+        uvec4 wv = w_v4.v[vi];
+        float w0 = uintBitsToFloat(wv.x << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+        float w2 = uintBitsToFloat(wv.y << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+        float w4 = uintBitsToFloat(wv.z << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
+        float w6 = uintBitsToFloat(wv.w << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
+        BF16_DOT_W8(x0_v4.v[vi], acc0)
+        if (p.S > 1u) { BF16_DOT_W8(x1_v4.v[vi], acc1) }
+        if (p.S > 2u) { BF16_DOT_W8(x2_v4.v[vi], acc2) }
+    }
+    acc0 = subgroupAdd(acc0);
+    if (lane == 0u) emit_out(0u, row, acc0);
+    if (p.S > 1u) {
+        acc1 = subgroupAdd(acc1);
+        if (lane == 0u) emit_out(1u, row, acc1);
+    }
+    if (p.S > 2u) {
+        acc2 = subgroupAdd(acc2);
+        if (lane == 0u) emit_out(2u, row, acc2);
+    }
+}

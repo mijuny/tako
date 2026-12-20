@@ -1,0 +1,48 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+    uvec4 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out {
+    uint v[];
+};
+
+layout(push_constant) uniform Args {
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint num_vec4;
+    uint stride_vec4;
+    uint num_wgs;
+    uint pad0;
+} args;
+
+shared uint s_acc[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint total_threads = args.num_wgs * 256u;
+    uint idx = wg * 256u + tid;
+
+    Vec4In src = Vec4In(args.src_addr);
+    uvec4 acc = uvec4(0u);
+    uint step = total_threads * args.stride_vec4;
+    for (uint i = idx * args.stride_vec4; i < args.num_vec4; i += step) {
+        acc ^= src.v[i];
+    }
+
+    s_acc[tid] = acc.x ^ acc.y ^ acc.z ^ acc.w;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_acc[tid] ^= s_acc[tid + s];
+        barrier();
+    }
+    if (tid == 0u) {
+        U32Out dst = U32Out(args.dst_addr);
+        dst.v[wg] = s_acc[0];
+    }
+}

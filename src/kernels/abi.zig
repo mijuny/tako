@@ -642,6 +642,84 @@ pub const M5GdpDeltaH3Args = extern struct {
     norm_eps: f32 = 1e-5,
 };
 
+pub const M5GdpConvDeltaS1Args = extern struct {
+    q_in_addr: u64,
+    k_in_addr: u64,
+    v_in_addr: u64,
+    q_conv_st_addr: u64,
+    k_conv_st_addr: u64,
+    v_conv_st_addr: u64,
+    q_conv_w_addr: u64,
+    k_conv_w_addr: u64,
+    v_conv_w_addr: u64,
+    beta_addr: u64,
+    decay_addr: u64,
+    neg_exp_a_addr: u64,
+    dt_bias_addr: u64,
+    z_addr: u64,
+    o_norm_addr: u64,
+    state_addr: u64,
+    out_addr: u64,
+    norm_eps: f32 = 1e-5,
+    _pad0: u32 = 0,
+};
+
+pub const M5GdpOnormArgs = extern struct {
+    in_f32_addr: u64,
+    o_norm_addr: u64,
+    out_bf16_addr: u64,
+    norm_eps: f32 = 1e-5,
+    _pad0: u32 = 0,
+};
+
+pub const M5MtpMixArgs = extern struct {
+    emb_w_addr: u64,
+    tok_ids_addr: u64,
+    h_addr: u64,
+    norm_e_addr: u64,
+    norm_h_addr: u64,
+    out_eh_addr: u64,
+    h_save_addr: u64 = 0,
+    r0: f32 = 0.0,
+    r1: f32 = 0.0,
+    r2: f32 = 0.0,
+    eps: f32 = 1e-5,
+    dim: u32 = 3072,
+    vocab_size: u32 = 262144,
+    num_streams: u32 = 3,
+    flags: u32 = 0,
+};
+
+pub const M5GdpConvDeltaS2Args = extern struct {
+    q_in_addr: u64,
+    k_in_addr: u64,
+    v_in_addr: u64,
+    q_conv_src_addr: u64,
+    q_conv_mid_addr: u64,
+    q_conv_dst_addr: u64,
+    k_conv_src_addr: u64,
+    k_conv_mid_addr: u64,
+    k_conv_dst_addr: u64,
+    v_conv_src_addr: u64,
+    v_conv_mid_addr: u64,
+    v_conv_dst_addr: u64,
+    q_conv_w_addr: u64,
+    k_conv_w_addr: u64,
+    v_conv_w_addr: u64,
+    beta_addr: u64,
+    decay_addr: u64,
+    neg_exp_a_addr: u64,
+    dt_bias_addr: u64,
+    z_addr: u64,
+    o_norm_addr: u64,
+    state_src_addr: u64,
+    state_mid_addr: u64,
+    state_dst_addr: u64,
+    out_addr: u64,
+    norm_eps: f32 = 1e-5,
+    _pad0: u32 = 0,
+};
+
 pub const M5LayerNormArgs = extern struct {
     x_addr: u64,
     w_addr: u64,
@@ -837,6 +915,93 @@ pub const M5MtpConcatNormArgs = extern struct {
     eps: f32 = 1e-5,
 };
 
+pub const M5WideWriteReadNormArgs = extern struct {
+    streams_addr: u64,
+    update1_addr: u64,
+    update2_addr: u64 = 0,
+    norm1_w_addr: u64,
+    out1_addr: u64,
+    norm2_w_addr: u64 = 0,
+    out2_addr: u64 = 0,
+    w0: f32 = 0.0,
+    w1: f32 = 0.0,
+    w2: f32 = 0.0,
+    ret0: f32 = 1.0,
+    ret1: f32 = 1.0,
+    ret2: f32 = 1.0,
+    r1_0: f32 = 0.0,
+    r1_1: f32 = 0.0,
+    r1_2: f32 = 0.0,
+    r2_0: f32 = 0.0,
+    r2_1: f32 = 0.0,
+    r2_2: f32 = 0.0,
+    eps: f32 = 1e-5,
+    dim: u32 = 3072,
+};
+
+pub const M5MoeCombineNormArgs = extern struct {
+    moe_out_addr: u64,
+    idx_addr: u64,
+    rw_addr: u64,
+    norm_w_addr: u64,
+    out_addr: u64,
+    M: u32 = 768,
+    top_k: u32 = 10,
+    eps: f32 = 1e-5,
+    _pad0: u32 = 0,
+};
+
+pub const M5MoeGroupT32Args = extern struct {
+    idx_addr: u64,
+    tile_expert_addr: u64,
+    tile_count_addr: u64,
+    tile_sk_addr: u64,
+    num_tiles_addr: u64,
+    counts_out_addr: u64 = 0,
+    total_pairs: u32,
+    max_tiles: u32,
+};
+
+pub const M5LmCsFilterArgs = extern struct {
+    x_addr: u64,
+    logits_fp8_addr: u64,
+    err_coeff_addr: u64,
+    x_norm_addr: u64,
+    part_lb_addr: u64,
+    max_lb_addr: u64,
+    rescore_cnt_addr: u64,
+    rescore_ids_addr: u64,
+    overflow_addr: u64,
+    delta_addr: u64 = 0,
+    K: u32 = 3072,
+    vocab_size: u32 = 262144,
+    num_wgs_x: u32 = 256,
+    max_rescore: u32 = 4096,
+    phase: u32 = 0,
+    delta: f32 = 0.0,
+};
+
+pub const M5LmBf16RescoreArgs = extern struct {
+    x_addr: u64,
+    w_addr: u64,
+    rescore_cnt_addr: u64,
+    rescore_ids_addr: u64,
+    rescore_vals_addr: u64,
+    out_tok_addr: u64,
+    out_val_addr: u64,
+    cand_cnt_addr: u64,
+    cand_ids_addr: u64,
+    cand_vals_addr: u64,
+    overflow_addr: u64,
+    delta_addr: u64 = 0,
+    K: u32 = 3072,
+    max_rescore: u32 = 4096,
+    max_cands: u32 = 512,
+    phase: u32 = 0,
+    delta: f32 = 0.0,
+    _pad0: u32 = 0,
+};
+
 test "Kernel ABI struct layouts" {
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(AddArgs));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(ReduceArgs));
@@ -879,4 +1044,13 @@ test "Kernel ABI struct layouts" {
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(M5ArgmaxF32Args));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(M5CandCompactF32Args));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(M5MtpConcatNormArgs));
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(M5WideWriteReadNormArgs));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(M5MoeCombineNormArgs));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(M5MoeGroupT32Args));
+    try std.testing.expectEqual(@as(usize, 104), @sizeOf(M5LmCsFilterArgs));
+    try std.testing.expectEqual(@as(usize, 120), @sizeOf(M5LmBf16RescoreArgs));
+    try std.testing.expectEqual(@as(usize, 144), @sizeOf(M5GdpConvDeltaS1Args));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(M5GdpOnormArgs));
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(M5MtpMixArgs));
+    try std.testing.expectEqual(@as(usize, 208), @sizeOf(M5GdpConvDeltaS2Args));
 }

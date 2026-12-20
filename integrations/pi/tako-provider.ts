@@ -89,6 +89,20 @@ const QWEN4_THINKING_MAP = {
   xhigh: "xhigh",
 } as const;
 
+const MISTRAL5_THINKING_MAP = {
+  off: "none",
+  minimal: "low",
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "max",
+} as const;
+
+function isMistral5Model(modelId: string): boolean {
+  const s = modelId.toLowerCase();
+  return s.includes("mistral5") || s.includes("nemochonk") || s.includes("95b");
+}
+
 function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "").replace(/\/v1$/, "");
 }
@@ -199,15 +213,18 @@ function buildModeLabel(h: TakoHealth | null, tag: string, multi: boolean): stri
 
 function buildModelEntry(ep: EndpointSpec, h: TakoHealth | null, multi: boolean) {
   const baseId = h?.model?.trim() || "qwen4-35b-a3b";
+  const isM5 = isMistral5Model(baseId);
   const id = multi ? `${ep.tag}/${baseId}` : baseId;
   const ctxWin =
     typeof h?.max_ctx === "number" && h.max_ctx >= 1024
       ? h.max_ctx
       : ep.fallbackContextWindow || DEFAULT_CONTEXT_WINDOW;
   const maxTokens = Math.min(DEFAULT_MAX_TOKENS, Math.max(2048, Math.floor(ctxWin / 2)));
-  const devSuffix = h?.device ? ` (${h.device})` : "";
+  const devTag = h?.isa && h?.backend === "tako-agx" ? h.isa : h?.device;
+  const devSuffix = devTag ? ` (${devTag})` : "";
   const label = buildModeLabel(h, ep.tag, multi);
-  const name = ep.displayName || `Qwen4 35B-A3B [tako${devSuffix}]`;
+  const defaultTitle = isM5 ? "Mistral 5 Nano 95B-A7B" : "Qwen4 35B-A3B";
+  const name = ep.displayName || `${defaultTitle} [${h?.backend || "tako"}${devSuffix}]`;
 
   return {
     type: "chat" as const,
@@ -217,7 +234,7 @@ function buildModelEntry(ep: EndpointSpec, h: TakoHealth | null, multi: boolean)
     baseUrl: `${ep.baseRoot}/v1`,
     headers: ep.apiKey ? { Authorization: `Bearer ${ep.apiKey}` } : undefined,
     reasoning: true,
-    thinkingLevelMap: QWEN4_THINKING_MAP,
+    thinkingLevelMap: isM5 ? MISTRAL5_THINKING_MAP : QWEN4_THINKING_MAP,
     input: ["text" as const],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: ctxWin,

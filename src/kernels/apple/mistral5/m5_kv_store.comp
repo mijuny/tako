@@ -1,0 +1,27 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 11. KV Cache Store for Sparse MQA (n_kv_heads=1, head_dim=256, NoPE)
+//     Grid: (S, 1, 1), Block: (32, 1, 1) (32 lanes x 8 BF16 = 256!)
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t k_in_addr;
+    uint64_t v_in_addr;
+    uint64_t k_cache_addr;
+    uint64_t v_cache_addr;
+    uint64_t pos_addr;
+    uint pos0;
+    uint S;
+} p;
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint pos0 = (p.pos_addr != 0UL) ? UintBufRO(p.pos_addr).v[0] : p.pos0;
+    uint64_t src_row = uint64_t(s) * 512UL;
+    uint64_t dst_row = uint64_t(pos0 + s) * 512UL;
+    Uvec4BufWO(p.k_cache_addr + dst_row).v[lane] = Uvec4BufRO(p.k_in_addr + src_row).v[lane];
+    Uvec4BufWO(p.v_cache_addr + dst_row).v[lane] = Uvec4BufRO(p.v_in_addr + src_row).v[lane];
+}

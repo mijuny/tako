@@ -1,4 +1,42 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// Apple Silicon UAT (Unified Address Translator) and Asahi Linux OS page size.
+pub const APPLE_UAT_PAGE_SIZE: u64 = 16 * 1024;
+
+/// Runtime host OS page size (e.g. 4096 on x86_64 Linux, 16384 on Apple Silicon / Asahi Linux).
+pub inline fn hostPageSize() usize {
+    return std.heap.pageSize();
+}
+
+/// Portable store ordering fence (x86_64 `sfence` / aarch64 `dmb ishst`).
+/// Note: on Apple Silicon UMA, CPU->GPU visibility is established by the Asahi DRM
+/// submit ioctl and syncobj completion contract rather than inner-shareable DMB alone.
+pub inline fn cpuStoreFence() void {
+    switch (builtin.cpu.arch) {
+        .x86_64 => asm volatile ("sfence" ::: .{ .memory = true }),
+        .aarch64 => asm volatile ("dmb ishst" ::: .{ .memory = true }),
+        else => @compileError("cpuStoreFence requires an explicit barrier for this CPU architecture"),
+    }
+}
+
+/// Portable load ordering fence (x86_64 `lfence` / aarch64 `dmb ishld`).
+pub inline fn cpuLoadFence() void {
+    switch (builtin.cpu.arch) {
+        .x86_64 => asm volatile ("lfence" ::: .{ .memory = true }),
+        .aarch64 => asm volatile ("dmb ishld" ::: .{ .memory = true }),
+        else => @compileError("cpuLoadFence requires an explicit barrier for this CPU architecture"),
+    }
+}
+
+/// Portable full memory barrier (x86_64 `mfence` / aarch64 `dmb ish`).
+pub inline fn cpuFullFence() void {
+    switch (builtin.cpu.arch) {
+        .x86_64 => asm volatile ("mfence" ::: .{ .memory = true }),
+        .aarch64 => asm volatile ("dmb ish" ::: .{ .memory = true }),
+        else => @compileError("cpuFullFence requires an explicit barrier for this CPU architecture"),
+    }
+}
 
 pub const BackendKind = enum {
     nv_bare,
@@ -155,4 +193,14 @@ test "PciDbdf formatting and matching" {
     try std.testing.expect(pci.matchesStr("02:00.0"));
     try std.testing.expect(pci.matchesStr("00000000:02:00.0"));
     try std.testing.expect(!pci.matchesStr("0000:01:00.0"));
+}
+
+test "host page size and portable fences" {
+    const ps = hostPageSize();
+    try std.testing.expect(ps >= 4096);
+    try std.testing.expect((ps & (ps - 1)) == 0); // power of two
+    try std.testing.expectEqual(@as(u64, 16384), APPLE_UAT_PAGE_SIZE);
+    cpuStoreFence();
+    cpuLoadFence();
+    cpuFullFence();
 }

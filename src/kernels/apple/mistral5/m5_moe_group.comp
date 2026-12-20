@@ -1,0 +1,79 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 17. Grouped MoE Prefill Tile Builder (512 experts, top_k=10, TILE_T in {16, 32})
+//     Grid: (1, 1, 1), Block: (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t idx_addr;         // U32 [S * 10]
+    uint64_t tile_expert_addr; // U32 [max_tiles]
+    uint64_t tile_count_addr;  // U32 [max_tiles]
+    uint64_t tile_sk_addr;     // U32 [max_tiles * tile_t] ((s << 4) | k)
+    uint64_t num_tiles_addr;   // U32 [1]
+    uint total_pairs;          // S * 10
+    uint max_tiles;            // 1024
+    uint tile_t;               // 16 (S <= 512) or 32 (S == 1024); clamped to {16, 32}
+    uint _pad;
+} p;
+
+shared uint s_cnt[512];
+shared uint s_tile_base[512];
+shared uint s_cursor[512];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tt = (p.tile_t == 32u) ? 32u : 16u;
+    uint shift = (tt == 32u) ? 5u : 4u;
+    uint mask = tt - 1u;
+
+    s_cnt[tid] = 0u;
+    s_cnt[tid + 256u] = 0u;
+    s_cursor[tid] = 0u;
+    s_cursor[tid + 256u] = 0u;
+    barrier();
+
+    UintBufRO idx = UintBufRO(p.idx_addr);
+    for (uint i = tid; i < p.total_pairs; i += 256u) {
+        uint e = idx.v[i];
+        if (e < 512u) atomicAdd(s_cnt[e], 1u);
+    }
+    barrier();
+
+    if (tid == 0u) {
+        UintBufWO t_exp = UintBufWO(p.tile_expert_addr);
+        UintBufWO t_cnt = UintBufWO(p.tile_count_addr);
+        uint total_tiles = 0u;
+        for (uint e = 0u; e < 512u; ++e) {
+            s_tile_base[e] = total_tiles;
+            uint rem = s_cnt[e];
+            while (rem > 0u) {
+                uint take = (rem > tt) ? tt : rem;
+                if (total_tiles < p.max_tiles) {
+                    t_exp.v[total_tiles] = e;
+                    t_cnt.v[total_tiles] = take;
+                }
+                total_tiles += 1u;
+                rem -= take;
+            }
+        }
+        UintBufWO(p.num_tiles_addr).v[0] = (total_tiles < p.max_tiles) ? total_tiles : p.max_tiles;
+    }
+    barrier();
+
+    UintBufWO t_sk = UintBufWO(p.tile_sk_addr);
+    for (uint i = tid; i < p.total_pairs; i += 256u) {
+        uint e = idx.v[i];
+        if (e < 512u) {
+            uint pos = atomicAdd(s_cursor[e], 1u);
+            uint tile = s_tile_base[e] + (pos >> shift);
+            uint slot = pos & mask;
+            if (tile < p.max_tiles) {
+                uint s = i / 10u;
+                uint k = i - s * 10u;
+                t_sk.v[tile * tt + slot] = (s << 4u) | k;
+            }
+        }
+    }
+}

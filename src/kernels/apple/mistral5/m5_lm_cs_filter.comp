@@ -1,0 +1,185 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 28. Exact Lossless 2-Stage LM Head — Cauchy-Schwarz Interval Filter
+//     Given approximate FP8 logits L_fp8[s, i] and precomputed upward-rounded row error bounds
+//     err_coeff[i] >= ||W_i - W_hat_i||_2 + fp32_slack, computes strict lower/upper bounds:
+//       lb_i = L_fp8[i] - ||x||_2 * err_coeff[i]
+//       ub_i = L_fp8[i] + ||x||_2 * err_coeff[i]
+//     and compacts every vocab row with ub_i >= max_j(lb_j) - eff_delta into rescore_ids[s, 0..max_rescore-1].
+//     Sets overflow_addr[0] |= 1 on any non-finite value or if rescore_cnt > max_rescore,
+//     triggering an in-graph GPU-autonomous exact BF16 fallback BEFORE MTP consumes out_tok[1]!
+//     Phases (Block 256):
+//       0: Grid (1, S, 1)   -> compute upward-inflated ||x[s]||_2, reset rescore_cnt[s]=0, save x to x_save_addr
+//       1: Grid (256, S, 1) -> per-WG max(lb_i) into part_lb[s, 256]
+//       2: Grid (1, S, 1)   -> reduce part_lb[s, 0..255] -> max_lb[s]
+//       3: Grid (256, S, 1) -> compact ub_i >= max_lb[s] - delta into rescore_ids[s, max_rescore]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;           // BF16 [S, K]
+    uint64_t x_save_addr;      // Optional BF16 [S, K] preserved across MTP for lazy CPU fallback
+    uint64_t logits_fp8_addr;  // F32  [S, vocab_size]
+    uint64_t err_coeff_addr;   // F32  [vocab_size]
+    uint64_t part_lb_addr;     // F32  [S, 256]
+    uint64_t max_lb_addr;      // F32  [S]
+    uint64_t x_norm_addr;      // F32  [S]
+    uint64_t rescore_cnt_addr; // U32  [S]
+    uint64_t rescore_ids_addr; // U32  [S, max_rescore]
+    uint64_t overflow_addr;    // U32  [1] (host initializes to lm_force_full; kernel only ORs 1)
+    uint64_t delta_addr;       // Optional F32* dynamic cand_delta
+    uint vocab_size;           // 262144
+    uint K;                    // 3072
+    uint max_rescore;          // 2048
+    uint phase;                // 0, 1, 2, 3
+    uint num_wgs_x;            // 256
+    float delta;               // fallback delta when delta_addr == 0
+    uint _pad0;
+} p;
+
+shared float s_v[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint s = gl_WorkGroupID.y;
+
+    if (p.phase == 0u) {
+        uint64_t row_off = uint64_t(s) * uint64_t(p.K) * 2UL;
+        U16BufRO xb = U16BufRO(p.x_addr + row_off);
+        bool save_x = (p.x_save_addr != 0UL);
+        U16BufWO xsb = U16BufWO(p.x_save_addr + row_off);
+        float sum_sq = 0.0;
+        bool bad = (p.vocab_size == 0u);
+        for (uint k = tid; k < p.K; k += 256u) {
+            uint16_t h = xb.v[k];
+            if (save_x) xsb.v[k] = h;
+            float v = bf16_to_f32(h);
+            if (isnan(v) || isinf(v)) bad = true;
+            sum_sq = fma(v, v, sum_sq);
+        }
+        sum_sq = subgroupAdd(sum_sq);
+        if (lane == 0u) s_v[sg] = sum_sq;
+        if (bad) atomicOr(UintBufRW(p.overflow_addr).v[0], 1u);
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint w = 0u; w < 8u; ++w) tot += s_v[w];
+            float xn = sqrt(tot);
+            float xn_up = xn * 1.0001 + 1e-6;
+            if (isnan(xn_up) || isinf(xn_up)) {
+                atomicOr(UintBufRW(p.overflow_addr).v[0], 1u);
+                xn_up = 0.0;
+            }
+            // Strictly upward-inflated ||x||_2 to cover sqrt & sum_sq FP32 rounding!
+            F32BufWO(p.x_norm_addr).v[s] = xn_up;
+            UintBufWO(p.rescore_cnt_addr).v[s] = 0u;
+        }
+        return;
+    }
+
+    if (p.phase == 1u) {
+        // Never read overflow_addr in phase 1 (which atomicOrs it on non-finite lf/ec):
+        // guarantees 0 barrier divergence and 0 same-dispatch read/write races!
+        float xn = F32BufRO(p.x_norm_addr).v[s];
+        F32BufRO lf_buf = F32BufRO(p.logits_fp8_addr + uint64_t(s) * uint64_t(p.vocab_size) * 4UL);
+        F32BufRO ec_buf = F32BufRO(p.err_coeff_addr);
+        float best_lb = -3.402823466e+38;
+        bool bad = false;
+        uint stride = p.num_wgs_x * 256u;
+        for (uint i = gl_WorkGroupID.x * 256u + tid; i < p.vocab_size; i += stride) {
+            float lf = lf_buf.v[i];
+            float ec = ec_buf.v[i];
+            if (isnan(lf) || isinf(lf) || isnan(ec) || isinf(ec)) {
+                bad = true;
+            } else {
+                float eps = xn * ec;
+                float lb = lf - eps;
+                lb = lb - abs(lb) * 1e-6 - 1e-6;
+                if (isnan(lb) || isinf(lb)) {
+                    bad = true;
+                } else if (lb > best_lb) {
+                    best_lb = lb;
+                }
+            }
+        }
+        if (bad) atomicOr(UintBufRW(p.overflow_addr).v[0], 1u);
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            best_lb = max(best_lb, subgroupShuffleXor(best_lb, off));
+        }
+        if (lane == 0u) s_v[sg] = best_lb;
+        barrier();
+        if (tid == 0u) {
+            float gv = s_v[0];
+            for (uint w = 1u; w < 8u; ++w) gv = max(gv, s_v[w]);
+            F32BufWO(p.part_lb_addr + uint64_t(s) * 256UL * 4UL).v[gl_WorkGroupID.x] = gv;
+        }
+        return;
+    }
+
+    if (p.phase == 2u) {
+        // Phase 2 is strictly read-only on overflow_addr (stable after phase 1 barrier).
+        if (UintBufRO(p.overflow_addr).v[0] != 0u) return;
+        float v = (tid < p.num_wgs_x)
+            ? F32BufRO(p.part_lb_addr + uint64_t(s) * 256UL * 4UL).v[tid]
+            : -3.402823466e+38;
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            v = max(v, subgroupShuffleXor(v, off));
+        }
+        if (lane == 0u) s_v[sg] = v;
+        barrier();
+        if (tid == 0u) {
+            float gv = s_v[0];
+            for (uint w = 1u; w < 8u; ++w) gv = max(gv, s_v[w]);
+            F32BufWO(p.max_lb_addr).v[s] = gv;
+        }
+        return;
+    }
+
+    // phase == 3: WG-local reduce part_lb[s, 0..num_wgs_x-1] -> max_lb, then compact
+    // all vocab rows with ub_i >= max_lb - eff_delta (eliminates phase 2 dispatch & barrier!).
+    // Never reads overflow_addr while atomicOr-ing it on compaction overflow/non-finite!
+    float v_lb = (tid < p.num_wgs_x)
+        ? F32BufRO(p.part_lb_addr + uint64_t(s) * 256UL * 4UL).v[tid]
+        : -3.402823466e+38;
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        v_lb = max(v_lb, subgroupShuffleXor(v_lb, off));
+    }
+    if (lane == 0u) s_v[sg] = v_lb;
+    barrier();
+    float mlb = s_v[0];
+    for (uint w = 1u; w < 8u; ++w) mlb = max(mlb, s_v[w]);
+
+    float xn = F32BufRO(p.x_norm_addr).v[s];
+    float raw_delta = (p.delta_addr != 0UL) ? F32BufRO(p.delta_addr).v[0] : p.delta;
+    bool overflowed = (isnan(raw_delta) || isinf(raw_delta));
+    float eff_delta = overflowed ? 0.0 : max(raw_delta, 0.0);
+    float thresh = mlb - eff_delta;
+    thresh = thresh - abs(thresh) * 1e-6 - 1e-5;
+    if (isnan(thresh) || isinf(thresh)) overflowed = true;
+
+    F32BufRO lf_buf = F32BufRO(p.logits_fp8_addr + uint64_t(s) * uint64_t(p.vocab_size) * 4UL);
+    F32BufRO ec_buf = F32BufRO(p.err_coeff_addr);
+    UintBufRW cnt_buf = UintBufRW(p.rescore_cnt_addr + uint64_t(s) * 4UL);
+    UintBufWO ids_buf = UintBufWO(p.rescore_ids_addr + uint64_t(s) * uint64_t(p.max_rescore) * 4UL);
+
+    uint stride = p.num_wgs_x * 256u;
+    for (uint i = gl_WorkGroupID.x * 256u + tid; i < p.vocab_size; i += stride) {
+        float lf = lf_buf.v[i];
+        float eps = xn * ec_buf.v[i];
+        float ub = lf + eps + abs(lf) * 1e-6 + 1e-6;
+        if (isnan(ub) || isinf(ub)) {
+            overflowed = true;
+        } else if (ub >= thresh) {
+            uint pos = atomicAdd(cnt_buf.v[0], 1u);
+            if (pos < p.max_rescore) {
+                ids_buf.v[pos] = i;
+            } else {
+                overflowed = true;
+            }
+        }
+    }
+    if (overflowed) atomicOr(UintBufRW(p.overflow_addr).v[0], 1u);
+}

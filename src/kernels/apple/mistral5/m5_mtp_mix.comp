@@ -1,0 +1,109 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 26. Mistral 5 Native MTP Input Builder:
+//     eh[s, 0..2*dim-1] = concat(RMSNorm(tok_emb[tok[s]], mtp_norm_e), RMSNorm(h[s], mtp_norm_h))
+//     - Supports BOTH 3-stream wide-residual readout (`num_streams == 3`: h = r0*s0 + r1*s1 + r2*s2)
+//       AND 1-stream direct BF16 hidden state (`num_streams == 1`: for depth=2,3 chaining or cached tail).
+//     - Optional `h_save_addr` saves raw `h` (post-readout, pre-norm) so `mtp_prev_tail` is captured in 0 extra dispatches!
+//     - Optional `tok_idx_offset` selects `tok_ids[tok_idx_offset + s]` (e.g. direct `out_tok` on speculative draft!).
+//     Grid: (S, 1, 1), Block: (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t emb_w_addr;    // BF16 [vocab_size, dim]
+    uint64_t tok_ids_addr;  // U32  [...]
+    uint64_t h_addr;        // BF16 [S, num_streams, dim]
+    uint64_t norm_e_addr;   // BF16 [dim] (mtp_norm_e.weight)
+    uint64_t norm_h_addr;   // BF16 [dim] (mtp_norm_h.weight)
+    uint64_t out_eh_addr;   // BF16 [S, 2*dim]
+    uint64_t h_save_addr;   // optional BF16 [S, dim] (0 to skip)
+    float r0;
+    float r1;
+    float r2;
+    float eps;
+    uint dim;               // 3072
+    uint vocab_size;        // 262144
+    uint num_streams;       // 3 (wide readout) or 1 (direct h)
+    uint flags;             // bit 0: swap_eh (put [h, e] instead of [e, h])
+} p;
+
+shared float s_sum_e[8];
+shared float s_sum_h[8];
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint dim = p.dim;
+    uint64_t dim_b2 = uint64_t(dim) * 2UL;
+
+    uint tok = UintBufRO(p.tok_ids_addr).v[s];
+    if (tok >= p.vocab_size) tok = 0u;
+    U16BufRO emb = U16BufRO(p.emb_w_addr + uint64_t(tok) * dim_b2);
+
+    uint64_t h_s_addr = p.h_addr + uint64_t(s) * uint64_t(p.num_streams) * dim_b2;
+    U16BufRO h0 = U16BufRO(h_s_addr);
+    U16BufRO h1 = U16BufRO(h_s_addr + dim_b2);
+    U16BufRO h2 = U16BufRO(h_s_addr + dim_b2 * 2UL);
+
+    float sq_e = 0.0;
+    float sq_h = 0.0;
+    for (uint i = tid; i < dim; i += 256u) {
+        float ve = bf16_to_f32(emb.v[i]);
+        sq_e = fma(ve, ve, sq_e);
+        float vh;
+        if (p.num_streams == 3u) {
+            vh = fma(p.r2, bf16_to_f32(h2.v[i]),
+                 fma(p.r1, bf16_to_f32(h1.v[i]), p.r0 * bf16_to_f32(h0.v[i])));
+        } else {
+            vh = bf16_to_f32(h0.v[i]);
+        }
+        sq_h = fma(vh, vh, sq_h);
+    }
+
+    sq_e = subgroupAdd(sq_e);
+    sq_h = subgroupAdd(sq_h);
+    if (lane == 0u) {
+        s_sum_e[sg] = sq_e;
+        s_sum_h[sg] = sq_h;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float te = (s_sum_e[0] + s_sum_e[1]) + (s_sum_e[2] + s_sum_e[3])
+                 + (s_sum_e[4] + s_sum_e[5]) + (s_sum_e[6] + s_sum_e[7]);
+        float th = (s_sum_h[0] + s_sum_h[1]) + (s_sum_h[2] + s_sum_h[3])
+                 + (s_sum_h[4] + s_sum_h[5]) + (s_sum_h[6] + s_sum_h[7]);
+        s_sum_e[0] = inversesqrt(te / float(dim) + p.eps);
+        s_sum_h[0] = inversesqrt(th / float(dim) + p.eps);
+    }
+    barrier();
+
+    float inv_e = s_sum_e[0];
+    float inv_h = s_sum_h[0];
+    U16BufRO nwe = U16BufRO(p.norm_e_addr);
+    U16BufRO nwh = U16BufRO(p.norm_h_addr);
+    bool swap_eh = (p.flags & 1u) != 0u;
+    uint64_t out_base = p.out_eh_addr + uint64_t(s) * dim_b2 * 2UL;
+    U16BufWO out_e = U16BufWO(out_base + (swap_eh ? dim_b2 : 0UL));
+    U16BufWO out_h = U16BufWO(out_base + (swap_eh ? 0UL : dim_b2));
+    bool save_h = (p.h_save_addr != 0UL);
+    U16BufWO hs = U16BufWO(p.h_save_addr + uint64_t(s) * dim_b2);
+
+    for (uint i = tid; i < dim; i += 256u) {
+        float ve = bf16_to_f32(emb.v[i]);
+        out_e.v[i] = f32_to_bf16(ve * inv_e * bf16_to_f32(nwe.v[i]));
+        float vh;
+        if (p.num_streams == 3u) {
+            vh = fma(p.r2, bf16_to_f32(h2.v[i]),
+                 fma(p.r1, bf16_to_f32(h1.v[i]), p.r0 * bf16_to_f32(h0.v[i])));
+        } else {
+            vh = bf16_to_f32(h0.v[i]);
+        }
+        if (save_h) hs.v[i] = f32_to_bf16(vh);
+        out_h.v[i] = f32_to_bf16(vh * inv_h * bf16_to_f32(nwh.v[i]));
+    }
+}

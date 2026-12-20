@@ -1,0 +1,149 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_control_flow_attributes : require
+#include "m5_common.glsl"
+
+// 35. Direct-K-Load Exact BF16->FP32 HW 8x8x8 Coopmat DSA Indexer Score (Prefill S >= 8)
+//     128 threads (4 subgroups x 2 queries = 8 queries x 4 heads = 32 columns per WG):
+//     - Stages Q^T [128, 32] BF16 ONCE per WG (8,192 B SMEM, raw 16-bit copy, 0 conversions);
+//     - Loads K rows DIRECTLY from k_idx_cache via BF16 coopMatLoad (ZERO K staging, ZERO loop barriers!);
+//     - Exact FP32 HW 8x8x8 coopmat dot products + ReLU + head-weight sum, exact scalar tail for final 1..7 keys;
+//     - 9,216 B SMEM (3 WGs/core!), <= 80 GPRs, 0 spills!
+//     Grid: (num_wgs_x, ceil(S / 8), 1), Block: (128, 1, 1)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Bf16BufRO { bfloat16_t v[]; };
+
+layout(push_constant) uniform Params {
+    uint64_t q_idx_addr;   // [S, 4, 128] BF16
+    uint64_t k_idx_cache;  // [max_ctx, 128] BF16
+    uint64_t w_idx_addr;   // [S, 4] F32
+    uint64_t scores_addr;  // [S, kv_stride] F32
+    uint64_t pos_addr;     // U32 [1] or 0 (additive with pos0 for striped prefill)
+    uint pos0;
+    uint kv_stride;
+    uint S;
+    uint num_wgs_x;
+} p;
+
+shared bfloat16_t sQT[128 * 32]; // 8,192 B: [D=128, Q=32 (8 queries x 4 heads)]
+shared float sC[4 * 64];         // 1,024 B: 4 SGs x [8 keys, 8 head-cols]
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;   // 0..3
+    uint lane = tid & 31u; // 0..31
+
+    uint pos0 = ((p.pos_addr != 0UL) ? UintBufRO(p.pos_addr).v[0] : 0u) + p.pos0;
+    uint s_base = gl_WorkGroupID.y * 8u;
+    if (s_base >= p.S) return;
+    uint s_cnt = min(8u, p.S - s_base);
+    uint max_len = min(pos0 + s_base + s_cnt, p.kv_stride);
+
+    // Stage Q^T [128, 32] ONCE per workgroup
+    {
+        uint r = tid >> 2u;         // 0..31
+        uint d0 = (tid & 3u) * 32u; // 0, 32, 64, 96
+        uint ls = r >> 2u;          // 0..7
+        if (ls < s_cnt) {
+            Bf16BufRO qb = Bf16BufRO(p.q_idx_addr + uint64_t(s_base * 4u + r) * 256UL);
+            [[dont_unroll]] for (uint d = 0u; d < 32u; ++d) sQT[(d0 + d) * 32u + r] = qb.v[d0 + d];
+        } else {
+            [[dont_unroll]] for (uint d = 0u; d < 32u; ++d) sQT[(d0 + d) * 32u + r] = bfloat16_t(0.0);
+        }
+    }
+    barrier();
+
+    // Each SG owns 2 queries = 8 columns of sQT (cols sg*8 .. sg*8+7)
+    uint ls0 = sg * 2u;
+    F32BufRO wb = F32BufRO(p.w_idx_addr);
+    float w0 = (ls0 < s_cnt)      ? wb.v[(s_base + ls0) * 4u + 0u] * 0.0441941738 : 0.0;
+    float w1 = (ls0 < s_cnt)      ? wb.v[(s_base + ls0) * 4u + 1u] * 0.0441941738 : 0.0;
+    float w2 = (ls0 < s_cnt)      ? wb.v[(s_base + ls0) * 4u + 2u] * 0.0441941738 : 0.0;
+    float w3 = (ls0 < s_cnt)      ? wb.v[(s_base + ls0) * 4u + 3u] * 0.0441941738 : 0.0;
+    float w4 = (ls0 + 1u < s_cnt) ? wb.v[(s_base + ls0 + 1u) * 4u + 0u] * 0.0441941738 : 0.0;
+    float w5 = (ls0 + 1u < s_cnt) ? wb.v[(s_base + ls0 + 1u) * 4u + 1u] * 0.0441941738 : 0.0;
+    float w6 = (ls0 + 1u < s_cnt) ? wb.v[(s_base + ls0 + 1u) * 4u + 2u] * 0.0441941738 : 0.0;
+    float w7 = (ls0 + 1u < s_cnt) ? wb.v[(s_base + ls0 + 1u) * 4u + 3u] * 0.0441941738 : 0.0;
+
+    Bf16BufRO kb = Bf16BufRO(p.k_idx_cache);
+    for (uint j0 = gl_WorkGroupID.x * 8u; j0 < max_len; j0 += p.num_wgs_x * 8u) {
+        if (j0 + 8u <= max_len) {
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc =
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+            for (uint ks = 0u; ks < 128u; ks += 8u) {
+                coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> k_bf;
+                coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> q_bf;
+                coopMatLoad(k_bf, kb.v, j0 * 128u + ks, 128u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(q_bf, sQT, ks * 32u + sg * 8u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>(k_bf),
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>(q_bf),
+                    acc);
+            }
+            coopMatStore(acc, sC, sg * 64u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupBarrier();
+            if (lane < 16u) {
+                uint kk = lane & 7u;  // key offset 0..7
+                uint lq = lane >> 3u; // local query 0 or 1
+                uint gs = s_base + ls0 + lq;
+                uint gj = j0 + kk;
+                if ((ls0 + lq) < s_cnt && gj <= pos0 + gs) {
+                    uint sb = sg * 64u + kk * 8u + lq * 4u;
+                    float s0v = max(sC[sb + 0u], 0.0), s1v = max(sC[sb + 1u], 0.0);
+                    float s2v = max(sC[sb + 2u], 0.0), s3v = max(sC[sb + 3u], 0.0);
+                    float tot = (lq == 0u) ? (w0 * s0v + w1 * s1v + w2 * s2v + w3 * s3v)
+                                           : (w4 * s0v + w5 * s1v + w6 * s2v + w7 * s3v);
+                    F32BufWO(p.scores_addr + (uint64_t(gs) * uint64_t(p.kv_stride) + uint64_t(gj)) * 4UL).v[0] = tot;
+                }
+            }
+            subgroupBarrier();
+        } else {
+            // Exact scalar tail for final 1..7 keys (never reads past max_len - 1)
+            for (uint gj = j0; gj < max_len; ++gj) {
+                uvec2 kv = Uvec2BufRO(p.k_idx_cache + uint64_t(gj) * 256UL).v[lane];
+                float k0 = uintBitsToFloat(kv.x << 16u);
+                float k1 = uintBitsToFloat(kv.x & 0xffff0000u);
+                float k2 = uintBitsToFloat(kv.y << 16u);
+                float k3 = uintBitsToFloat(kv.y & 0xffff0000u);
+                for (uint lq = 0u; lq < 2u; ++lq) {
+                    uint q_loc = ls0 + lq;
+                    uint gs = s_base + q_loc;
+                    if (q_loc < s_cnt && gj <= pos0 + gs) {
+                        uint r0 = q_loc * 4u;
+                        float d0 = subgroupAdd(
+                            float(sQT[(lane * 4u + 0u) * 32u + r0 + 0u]) * k0 +
+                            float(sQT[(lane * 4u + 1u) * 32u + r0 + 0u]) * k1 +
+                            float(sQT[(lane * 4u + 2u) * 32u + r0 + 0u]) * k2 +
+                            float(sQT[(lane * 4u + 3u) * 32u + r0 + 0u]) * k3);
+                        float d1 = subgroupAdd(
+                            float(sQT[(lane * 4u + 0u) * 32u + r0 + 1u]) * k0 +
+                            float(sQT[(lane * 4u + 1u) * 32u + r0 + 1u]) * k1 +
+                            float(sQT[(lane * 4u + 2u) * 32u + r0 + 1u]) * k2 +
+                            float(sQT[(lane * 4u + 3u) * 32u + r0 + 1u]) * k3);
+                        float d2 = subgroupAdd(
+                            float(sQT[(lane * 4u + 0u) * 32u + r0 + 2u]) * k0 +
+                            float(sQT[(lane * 4u + 1u) * 32u + r0 + 2u]) * k1 +
+                            float(sQT[(lane * 4u + 2u) * 32u + r0 + 2u]) * k2 +
+                            float(sQT[(lane * 4u + 3u) * 32u + r0 + 2u]) * k3);
+                        float d3 = subgroupAdd(
+                            float(sQT[(lane * 4u + 0u) * 32u + r0 + 3u]) * k0 +
+                            float(sQT[(lane * 4u + 1u) * 32u + r0 + 3u]) * k1 +
+                            float(sQT[(lane * 4u + 2u) * 32u + r0 + 3u]) * k2 +
+                            float(sQT[(lane * 4u + 3u) * 32u + r0 + 3u]) * k3);
+                        if (lane == 0u) {
+                            float s0v = max(d0, 0.0), s1v = max(d1, 0.0);
+                            float s2v = max(d2, 0.0), s3v = max(d3, 0.0);
+                            float tot = (lq == 0u) ? (w0 * s0v + w1 * s1v + w2 * s2v + w3 * s3v)
+                                                   : (w4 * s0v + w5 * s1v + w6 * s2v + w7 * s3v);
+                            F32BufWO(p.scores_addr + (uint64_t(gs) * uint64_t(p.kv_stride) + uint64_t(gj)) * 4UL).v[0] = tot;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

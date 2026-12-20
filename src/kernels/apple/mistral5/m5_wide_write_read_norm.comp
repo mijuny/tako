@@ -1,0 +1,106 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 33. Fused Wide Residual Write + Next Sublayer Wide Read & RMSNorm (0-ULP Bit-Exact!)
+//     Eliminates 71 dispatches + 71 G13X GPU barriers + 71 stream round-trips per forward pass!
+//     Grid: (S, 1, 1), Block: (256, 1, 1), SMEM: 64 B, <= 48 GPRs, 0 spills!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t streams_addr;  // [S, 3, dim] BF16 (read + updated in place)
+    uint64_t update1_addr;  // [S, dim] BF16
+    uint64_t update2_addr;  // [S, dim] BF16 or 0
+    uint64_t norm1_w_addr;  // [dim] BF16
+    uint64_t out1_addr;     // [S, dim] BF16
+    uint64_t norm2_w_addr;  // [dim] BF16 or 0 (optional MoE shortcut pre-norm)
+    uint64_t out2_addr;     // [S, dim] BF16 or 0
+    float w0, w1, w2;
+    float ret0, ret1, ret2;
+    float r1_0, r1_1, r1_2;
+    float r2_0, r2_1, r2_2;
+    float eps;
+    uint dim;
+} p;
+
+shared float s_sum1[8];
+shared float s_sum2[8];
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint64_t d_off = uint64_t(s) * uint64_t(p.dim);
+    U16BufRW st0 = U16BufRW(p.streams_addr + (d_off * 3UL + 0UL * uint64_t(p.dim)) * 2UL);
+    U16BufRW st1 = U16BufRW(p.streams_addr + (d_off * 3UL + 1UL * uint64_t(p.dim)) * 2UL);
+    U16BufRW st2 = U16BufRW(p.streams_addr + (d_off * 3UL + 2UL * uint64_t(p.dim)) * 2UL);
+    U16BufRO u1  = U16BufRO(p.update1_addr + d_off * 2UL);
+    bool has_u2  = (p.update2_addr != 0UL);
+    U16BufRO u2  = U16BufRO(p.update2_addr + d_off * 2UL);
+    bool has_n2  = (p.norm2_w_addr != 0UL);
+
+    float sq1 = 0.0;
+    float sq2 = 0.0;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float u = bf16_to_f32(u1.v[i]);
+        if (has_u2) u += bf16_to_f32(u2.v[i]);
+        uint16_t b0 = f32_to_bf16(fma(u, p.w0, bf16_to_f32(st0.v[i]) * p.ret0));
+        uint16_t b1 = f32_to_bf16(fma(u, p.w1, bf16_to_f32(st1.v[i]) * p.ret1));
+        uint16_t b2 = f32_to_bf16(fma(u, p.w2, bf16_to_f32(st2.v[i]) * p.ret2));
+        st0.v[i] = b0;
+        st1.v[i] = b1;
+        st2.v[i] = b2;
+
+        float x0 = bf16_to_f32(b0);
+        float x1 = bf16_to_f32(b1);
+        float x2 = bf16_to_f32(b2);
+        float v1 = fma(p.r1_2, x2, fma(p.r1_1, x1, p.r1_0 * x0));
+        sq1 = fma(v1, v1, sq1);
+        if (has_n2) {
+            float v2 = fma(p.r2_2, x2, fma(p.r2_1, x1, p.r2_0 * x0));
+            sq2 = fma(v2, v2, sq2);
+        }
+    }
+
+    sq1 = sg_sum(sq1);
+    if (has_n2) sq2 = sg_sum(sq2);
+    if (lane == 0u) {
+        s_sum1[sg] = sq1;
+        if (has_n2) s_sum2[sg] = sq2;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float tot1 = (s_sum1[0] + s_sum1[1]) + (s_sum1[2] + s_sum1[3])
+                   + (s_sum1[4] + s_sum1[5]) + (s_sum1[6] + s_sum1[7]);
+        s_sum1[0] = inversesqrt(tot1 / float(p.dim) + p.eps);
+        if (has_n2) {
+            float tot2 = (s_sum2[0] + s_sum2[1]) + (s_sum2[2] + s_sum2[3])
+                       + (s_sum2[4] + s_sum2[5]) + (s_sum2[6] + s_sum2[7]);
+            s_sum2[0] = inversesqrt(tot2 / float(p.dim) + p.eps);
+        }
+    }
+    barrier();
+
+    float inv1 = s_sum1[0];
+    float inv2 = has_n2 ? s_sum2[0] : 0.0;
+
+    U16BufRO nw1 = U16BufRO(p.norm1_w_addr);
+    U16BufWO o1  = U16BufWO(p.out1_addr + d_off * 2UL);
+    U16BufRO nw2 = U16BufRO(p.norm2_w_addr);
+    U16BufWO o2  = U16BufWO(p.out2_addr + d_off * 2UL);
+
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float x0 = bf16_to_f32(st0.v[i]);
+        float x1 = bf16_to_f32(st1.v[i]);
+        float x2 = bf16_to_f32(st2.v[i]);
+        float v1 = fma(p.r1_2, x2, fma(p.r1_1, x1, p.r1_0 * x0));
+        o1.v[i] = f32_to_bf16(v1 * inv1 * bf16_to_f32(nw1.v[i]));
+        if (has_n2) {
+            float v2 = fma(p.r2_2, x2, fma(p.r2_1, x1, p.r2_0 * x0));
+            o2.v[i] = f32_to_bf16(v2 * inv2 * bf16_to_f32(nw2.v[i]));
+        }
+    }
+}

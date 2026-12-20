@@ -123,3 +123,11 @@ Because AGX drives the desktop compositor and the `asahi` kernel driver does not
    - Start with single-layer numerical parity tests against reference tensors, then full `S=1` `AgxReplayGraph` decode and `S=128..512` grouped MoE prefill, then wire into `tako serve`.
 5. **Gate 3 — Dual-ANE Prefill Acceleration (Optional, After GPU-Only Cutover):**
    - Requires Die-1 ANE + ABI 1.1 host kernel readiness and passing the 100K-iteration DMA-BUF coherency stress test.
+
+---
+
+## 6. Completion Status (`feat/apple-agx`)
+
+- **Gate 0a / Gate 0b / Gate 1 / Gate 2 (Mistral 5 Nano 95B-A7B): COMPLETE.**
+- Full architecture, 40 zero-spill G13X kernels, verified end-to-end M1 Ultra benchmarks (`507–521 tok/s` prefill, `79–98 tok/s` MTP decode, `23 s` multi-file agent debugging, `20K+31K+51K` coexisting prefix cache under 2 GiB), build/test commands, and merge notes are documented in `docs/APPLE_AGX_MISTRAL5.md`.
+- **Gate 3 (Dual-ANE prefill):** Deferred / optional (GPU-only `S=1024` prefill already sustains ~7.5 TFLOPS across 95B and `54.74 GiB` (`56,057 MiB`) UMA residency leaves ~`7.3 GiB` nominal / ~`4.5–6 GiB` measured available headroom on `62 GiB` UMA).

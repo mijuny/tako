@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 1. Embedding Lookup + Wide Residual Broadcast (tile_count = 3 for trunk)
+//    Grid: (S, 1, 1), Block: (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t w_addr;
+    uint64_t out_bf16;
+    uint64_t tok_ids_addr;
+    uint tok_id;
+    uint dim;
+    uint vocab_size;
+    uint tile_count;
+} p;
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint tok = (p.tok_ids_addr != 0UL) ? UintBufRO(p.tok_ids_addr).v[s] : p.tok_id;
+    if (tok >= p.vocab_size) return;
+
+    uint v4_dim = p.dim >> 3u;
+    uint64_t row_bytes = uint64_t(p.dim) * 2UL;
+    Uvec4BufRO w_row = Uvec4BufRO(p.w_addr + uint64_t(tok) * row_bytes);
+    uint64_t dst_s_addr = p.out_bf16 + uint64_t(s) * uint64_t(p.tile_count) * row_bytes;
+
+    for (uint i = tid; i < v4_dim; i += 256u) {
+        uvec4 v = w_row.v[i];
+        for (uint c = 0u; c < p.tile_count; ++c) {
+            Uvec4BufWO(dst_s_addr + uint64_t(c) * row_bytes).v[i] = v;
+        }
+    }
+}

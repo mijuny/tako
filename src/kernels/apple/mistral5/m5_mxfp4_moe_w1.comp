@@ -1,0 +1,71 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 15. Ultra-Low-GPR 2-Row/Lane Direct UMA OCP-MXFP4 MoE W1 + SquaredReLU(clamp=16)
+//     128 threads = 16 groups x 8 lanes/group x 2 rows/lane = 32 rows/WG (ZERO SMEM, ZERO barriers!)
+//     Streams 1 uvec4 of x (8 BF16) + 1 u32 of w0 & w1 -> 68 GPRs, 2x less L1D X traffic & BF16 unpack!
+//     Grid: (ceil(H/32), top_k, S), Block: (128, 1, 1)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;
+    uint64_t experts_base_va;
+    uint64_t idx_addr;
+    uint64_t out_addr;
+    uint H;
+    uint K;
+    uint top_k;
+    uint _pad0;
+} p;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint local_g = tid >> 3u; // 0..15
+    uint lane8 = tid & 7u;    // 0..7
+    uint row0 = gl_WorkGroupID.x * 32u + local_g * 2u;
+    uint row1 = row0 + 1u;
+    uint k_slot = gl_WorkGroupID.y;
+    uint s = gl_WorkGroupID.z;
+    if (row0 >= p.H) return;
+    bool has1 = (row1 < p.H);
+
+    uint eid = UintBufRO(p.idx_addr + (uint64_t(s) * uint64_t(p.top_k) + uint64_t(k_slot)) * 4UL).v[0];
+    if (eid >= 512u) return;
+
+    uint64_t exp_va = p.experts_base_va + uint64_t(eid) * M5_EXP_TOTAL_BYTES;
+    uint n_blk = p.K >> 5u;
+    uint n_u32 = p.K >> 3u;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr + uint64_t(s) * uint64_t(p.K) * 2UL);
+    UintBufRO w0_u32 = UintBufRO(exp_va + M5_OFF_W1 + uint64_t(row0) * uint64_t(n_blk) * 16UL);
+    U8BufRO sc0_row = U8BufRO(exp_va + M5_OFF_W1S + uint64_t(row0) * uint64_t(n_blk));
+    UintBufRO w1_u32 = UintBufRO(exp_va + M5_OFF_W1 + uint64_t(has1 ? row1 : row0) * uint64_t(n_blk) * 16UL);
+    U8BufRO sc1_row = U8BufRO(exp_va + M5_OFF_W1S + uint64_t(has1 ? row1 : row0) * uint64_t(n_blk));
+
+    float acc0 = 0.0, acc1 = 0.0;
+    for (uint qi = lane8; qi < n_u32; qi += 8u) {
+        uvec4 xv = x_v4.v[qi];
+        uint w0 = w0_u32.v[qi];
+        uint w1 = w1_u32.v[qi];
+        uint bi = qi >> 2u;
+        float sc0 = ue8m0_to_f32(uint(sc0_row.v[bi])) * 16384.0;
+        float sc1 = ue8m0_to_f32(uint(sc1_row.v[bi])) * 16384.0;
+
+        float p0 = uintBitsToFloat(xv.x << 16u), p1 = uintBitsToFloat(xv.x & 0xffff0000u);
+        float p2 = uintBitsToFloat(xv.y << 16u), p3 = uintBitsToFloat(xv.y & 0xffff0000u);
+        float p4 = uintBitsToFloat(xv.z << 16u), p5 = uintBitsToFloat(xv.z & 0xffff0000u);
+        float p6 = uintBitsToFloat(xv.w << 16u), p7 = uintBitsToFloat(xv.w & 0xffff0000u);
+        acc0 = fma(dot8_f32_e2m1_scaled(p0, p1, p2, p3, p4, p5, p6, p7, w0), sc0, acc0);
+        acc1 = fma(dot8_f32_e2m1_scaled(p0, p1, p2, p3, p4, p5, p6, p7, w1), sc1, acc1);
+    }
+
+    acc0 += subgroupShuffleXor(acc0, 4u); acc0 += subgroupShuffleXor(acc0, 2u); acc0 += subgroupShuffleXor(acc0, 1u);
+    acc1 += subgroupShuffleXor(acc1, 4u); acc1 += subgroupShuffleXor(acc1, 2u); acc1 += subgroupShuffleXor(acc1, 1u);
+
+    if (lane8 == 0u) {
+        uint64_t base_off = (uint64_t(s) * uint64_t(p.top_k) + uint64_t(k_slot)) * uint64_t(p.H);
+        U16BufWO(p.out_addr + (base_off + uint64_t(row0)) * 2UL).v[0] = f32_to_bf16(squared_relu_clamp16(acc0));
+        if (has1) U16BufWO(p.out_addr + (base_off + uint64_t(row1)) * 2UL).v[0] = f32_to_bf16(squared_relu_clamp16(acc1));
+    }
+}

@@ -7,6 +7,7 @@ const linux = std.os.linux;
 const abi = @import("kfd_abi.zig");
 const topo = @import("topology.zig");
 const hsaco = @import("hsaco.zig");
+const capabilities = @import("../capabilities.zig");
 
 pub const KfdError = error{
     KfdOpenFailed,
@@ -249,7 +250,7 @@ pub const AqlQueue = struct {
         // 0. Reset slot header to INVALID before payload write (safe across ring wrap laps!).
         const slot_dw0: *u32 = @ptrCast(@alignCast(slot));
         @atomicStore(u32, slot_dw0, @as(u32, abi.HSA_PACKET_TYPE_INVALID), .release);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         // 1. Write payload bytes [4..64) FIRST while header is INVALID!
         const dst_bytes: [*]u8 = @ptrCast(slot);
@@ -261,7 +262,7 @@ pub const AqlQueue = struct {
         @atomicStore(u64, @as(*u64, @ptrCast(@volatileCast(self.write_ptr.?))), self.next_pkt_idx, .release);
 
         // 3. Flush payload + kernarg writes (important on WC/uncached mappings) before header publication.
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         const first_dw: u32 = @as(u32, pkt.header) | (@as(u32, pkt.setup) << 16);
         @atomicStore(u32, slot_dw0, first_dw, .release);
 
@@ -308,7 +309,7 @@ pub const AqlQueue = struct {
             self.staged_unsubmitted = false;
         }
         self.last_doorbell_pkt_end = self.next_pkt_idx;
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         self.doorbell_ptr.?.* = last_pkt_idx;
     }
 
@@ -886,7 +887,7 @@ pub const KfdDevice = struct {
         q.doorbell_ptr = @ptrCast(@alignCast(db_base + db_in_page));
         aq.id = cq.queue_id;
         aq.doorbell_signal = 0;
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         q.ready = true;
     }
 
@@ -896,7 +897,7 @@ pub const KfdDevice = struct {
         var code_mem = try self.allocVram(img.load_span, true, true);
         errdefer self.freeMem(&code_mem);
         try hsaco.loadSegments(elf_bytes, img, code_mem.slice().?, code_mem.gpu_va);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         return .{
             .code_mem = code_mem,
             .img = img,

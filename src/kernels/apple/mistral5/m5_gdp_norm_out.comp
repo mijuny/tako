@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 31. Bit-Identical Per-Head RMSNorm + o_norm Post-Pass for Split 48-WG GDP Prefill!
+//     Matches m5_gdp_delta_h3 Stage 3 lane pairing (lane, lane+32) and single BF16 rounding 0-ULP.
+//     Grid: (3, S, 1), Block: (256, 1, 1) -> 8 heads/WG x 3 WGs = 24 heads!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t yg_addr;     // F32  [S, 24, 64]
+    uint64_t o_norm_addr; // BF16 [24, 64]
+    uint64_t out_addr;    // BF16 [S, 24, 64]
+    uint S;
+    float norm_eps;
+} p;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;   // 0..7
+    uint lane = tid & 31u; // 0..31
+    uint h = gl_WorkGroupID.x * 8u + sg;
+    uint tok = gl_WorkGroupID.y;
+    if (h >= 24u || tok >= p.S) return;
+
+    uint64_t off = (uint64_t(tok) * 24UL + uint64_t(h)) * 64UL;
+    F32BufRO ygb = F32BufRO(p.yg_addr + off * 4UL);
+    U16BufRO onb = U16BufRO(p.o_norm_addr + uint64_t(h) * 128UL);
+    U16BufWO ob  = U16BufWO(p.out_addr + off * 2UL);
+
+    float g0 = ygb.v[lane];
+    float g1 = ygb.v[lane + 32u];
+    float sq = subgroupAdd(g0 * g0 + g1 * g1);
+    float inv_rms = inversesqrt(sq * 0.015625 + p.norm_eps);
+    ob.v[lane]       = f32_to_bf16(g0 * inv_rms * bf16_to_f32(onb.v[lane]));
+    ob.v[lane + 32u] = f32_to_bf16(g1 * inv_rms * bf16_to_f32(onb.v[lane + 32u]));
+}

@@ -1,0 +1,126 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 2. Wide Residual Read + RMSNorm
+//    Supports 3-stream dual read (shortcut_moe_pos1) and 1-stream BF16/F32 RMSNorm.
+//    Grid: (S, 1, 1), Block: (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t streams_addr;
+    uint64_t norm1_w_addr;
+    uint64_t out1_addr;
+    uint64_t norm2_w_addr;
+    uint64_t out2_addr;
+    uint64_t add_f32_addr;
+    float r1_0;
+    float r1_1;
+    float r1_2;
+    float r2_0;
+    float r2_1;
+    float r2_2;
+    float eps;
+    uint dim;
+    uint num_streams;
+    uint in_f32;
+} p;
+
+shared float s_sum1[8];
+shared float s_sum2[8];
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint dim = p.dim;
+    bool dual = (p.out2_addr != 0UL);
+    bool has_add = (p.add_f32_addr != 0UL);
+
+    uint64_t dim_b2 = uint64_t(dim) * 2UL;
+    uint64_t dim_b4 = uint64_t(dim) * 4UL;
+    uint64_t st_s_addr = p.streams_addr + uint64_t(s) * uint64_t(p.num_streams) * ((p.in_f32 != 0u) ? dim_b4 : dim_b2);
+
+    U16BufRO s0 = U16BufRO(st_s_addr);
+    U16BufRO s1 = U16BufRO(st_s_addr + dim_b2);
+    U16BufRO s2 = U16BufRO(st_s_addr + dim_b2 * 2UL);
+    F32BufRO st_f32 = F32BufRO(st_s_addr);
+    F32BufRO add_f32 = F32BufRO(p.add_f32_addr + uint64_t(s) * dim_b4);
+    U16BufRO nw1 = U16BufRO(p.norm1_w_addr);
+    U16BufWO o1 = U16BufWO(p.out1_addr + uint64_t(s) * dim_b2);
+
+    float sq1 = 0.0;
+    float sq2 = 0.0;
+
+    if (p.num_streams == 3u) {
+        for (uint i = tid; i < dim; i += 256u) {
+            float x0 = bf16_to_f32(s0.v[i]);
+            float x1 = bf16_to_f32(s1.v[i]);
+            float x2 = bf16_to_f32(s2.v[i]);
+            float v1 = fma(p.r1_2, x2, fma(p.r1_1, x1, p.r1_0 * x0));
+            sq1 = fma(v1, v1, sq1);
+            if (dual) {
+                float v2 = fma(p.r2_2, x2, fma(p.r2_1, x1, p.r2_0 * x0));
+                sq2 = fma(v2, v2, sq2);
+            }
+        }
+    } else {
+        for (uint i = tid; i < dim; i += 256u) {
+            float v1 = (p.in_f32 != 0u) ? st_f32.v[i] : bf16_to_f32(s0.v[i]);
+            if (has_add) v1 += add_f32.v[i];
+            sq1 = fma(v1, v1, sq1);
+        }
+    }
+
+    sq1 = sg_sum(sq1);
+    if (dual) sq2 = sg_sum(sq2);
+    if (lane == 0u) {
+        s_sum1[sg] = sq1;
+        if (dual) s_sum2[sg] = sq2;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float tot1 = (s_sum1[0] + s_sum1[1]) + (s_sum1[2] + s_sum1[3])
+                   + (s_sum1[4] + s_sum1[5]) + (s_sum1[6] + s_sum1[7]);
+        s_sum1[0] = inversesqrt(tot1 / float(dim) + p.eps);
+        if (dual) {
+            float tot2 = (s_sum2[0] + s_sum2[1]) + (s_sum2[2] + s_sum2[3])
+                       + (s_sum2[4] + s_sum2[5]) + (s_sum2[6] + s_sum2[7]);
+            s_sum2[0] = inversesqrt(tot2 / float(dim) + p.eps);
+        }
+    }
+    barrier();
+
+    float inv1 = s_sum1[0];
+    float inv2 = dual ? s_sum2[0] : 0.0;
+
+    if (p.num_streams == 3u) {
+        U16BufRO nw2 = U16BufRO(p.norm2_w_addr);
+        U16BufWO o2 = U16BufWO(p.out2_addr + uint64_t(s) * dim_b2);
+        for (uint i = tid; i < dim; i += 256u) {
+            float x0 = bf16_to_f32(s0.v[i]);
+            float x1 = bf16_to_f32(s1.v[i]);
+            float x2 = bf16_to_f32(s2.v[i]);
+            float v1 = fma(p.r1_2, x2, fma(p.r1_1, x1, p.r1_0 * x0));
+            o1.v[i] = f32_to_bf16(v1 * inv1 * bf16_to_f32(nw1.v[i]));
+            if (dual) {
+                float v2 = fma(p.r2_2, x2, fma(p.r2_1, x1, p.r2_0 * x0));
+                o2.v[i] = f32_to_bf16(v2 * inv2 * bf16_to_f32(nw2.v[i]));
+            }
+        }
+    } else {
+        U16BufRO nw2 = U16BufRO(p.norm2_w_addr);
+        U16BufWO o2 = U16BufWO(p.out2_addr + uint64_t(s) * dim_b2);
+        for (uint i = tid; i < dim; i += 256u) {
+            float v1 = (p.in_f32 != 0u) ? st_f32.v[i] : bf16_to_f32(s0.v[i]);
+            if (has_add) v1 += add_f32.v[i];
+            float vn = v1 * inv1;
+            o1.v[i] = f32_to_bf16(vn * bf16_to_f32(nw1.v[i]));
+            if (dual) {
+                o2.v[i] = f32_to_bf16(vn * bf16_to_f32(nw2.v[i]));
+            }
+        }
+    }
+}

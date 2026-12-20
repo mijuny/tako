@@ -1,0 +1,79 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 12A. DSA Lightning Indexer Score Computation (S_TILE=4 batched k_idx reuse!)
+//      score[s, j] = sum_{h=0..3} (w[s, h] / sqrt(512)) * ReLU(dot(q[s, h], k_cache[j]))
+//      Reads k_idx_cache[j] ONCE for up to 4 query tokens (2x BW cut in S=2 MTP, 4x in prefill!).
+//      Uses 64-bit Uvec2BufRO loads (4 BF16/load) + HW subgroupAdd.
+//      Grid: (num_wgs_x, ceil(S/4), 1), Block: (256, 1, 1) (8 subgroups = 8 positions/WG)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_idx_addr;     // BF16 [S, 4, 128]
+    uint64_t k_idx_cache;    // BF16 [max_ctx, 128]
+    uint64_t w_idx_addr;     // F32  [S, 4]
+    uint64_t scores_addr;    // F32  [S, kv_stride]
+    uint64_t pos_addr;       // Optional U32* dynamic pos0
+    uint pos0;
+    uint kv_stride;
+    uint S;
+    uint num_wgs_x;
+} p;
+
+shared float s_q[4][512]; // 8 KiB
+shared float s_w[4][4];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint s_base = gl_WorkGroupID.y * 4u;
+    uint s_cnt = (p.S > s_base) ? min(4u, p.S - s_base) : 0u;
+    if (s_cnt == 0u) return;
+
+    uint pos0 = ((p.pos_addr != 0UL) ? UintBufRO(p.pos_addr).v[0] : 0u) + p.pos0;
+    uint max_pos = pos0 + s_base + s_cnt - 1u;
+
+    const float INV_SQRT_512 = 0.04419417382415922;
+    for (uint st = 0u; st < s_cnt; ++st) {
+        uint s = s_base + st;
+        U16BufRO q_tok = U16BufRO(p.q_idx_addr + uint64_t(s) * 1024UL);
+        for (uint i = tid; i < 512u; i += 256u) {
+            s_q[st][i] = bf16_to_f32(q_tok.v[i]);
+        }
+        if (tid < 4u) {
+            s_w[st][tid] = F32BufRO(p.w_idx_addr + uint64_t(s) * 16UL).v[tid] * INV_SQRT_512;
+        }
+    }
+    barrier();
+
+    uint d = lane * 4u;
+    uint j_stride = p.num_wgs_x * 8u;
+    uint64_t score_stride_bytes = uint64_t(p.kv_stride) * 4UL;
+
+    for (uint j = gl_WorkGroupID.x * 8u + sg; j <= max_pos && j < p.kv_stride; j += j_stride) {
+        uvec2 kv = Uvec2BufRO(p.k_idx_cache + uint64_t(j) * 256UL).v[lane];
+        float k0 = uintBitsToFloat(kv.x << 16u);
+        float k1 = uintBitsToFloat(kv.x & 0xffff0000u);
+        float k2 = uintBitsToFloat(kv.y << 16u);
+        float k3 = uintBitsToFloat(kv.y & 0xffff0000u);
+
+        for (uint st = 0u; st < s_cnt; ++st) {
+            uint s = s_base + st;
+            // j depends only on (WorkGroupID.x, sg), so (j <= pos0 + s) is 100% subgroup-uniform!
+            if (j <= pos0 + s) {
+                float total = 0.0;
+                for (uint h = 0u; h < 4u; ++h) {
+                    uint hb = h * 128u + d;
+                    float dot = fma(s_q[st][hb + 0u], k0, fma(s_q[st][hb + 1u], k1, fma(s_q[st][hb + 2u], k2, s_q[st][hb + 3u] * k3)));
+                    dot = subgroupAdd(dot);
+                    if (dot > 0.0) total = fma(s_w[st][h], dot, total);
+                }
+                if (lane == 0u) {
+                    F32BufWO(p.scores_addr + uint64_t(s) * score_stride_bytes).v[j] = total;
+                }
+            }
+        }
+    }
+}

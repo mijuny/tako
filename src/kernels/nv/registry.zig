@@ -81,6 +81,20 @@ pub const KernelId = enum {
     m5_mxfp4_moe_w1_grouped,
     m5_mxfp4_moe_w2_grouped,
     m5_moe_combine_s,
+    m5_wide_write_read_norm,
+    m5_moe_combine_norm,
+    m5_moe_group_t32,
+    m5_mxfp4_moe_w1_grouped_t32,
+    m5_mxfp4_moe_w2_grouped_t32,
+    m5_lm_cs_filter,
+    m5_lm_bf16_rescore,
+    m5_gdp_conv_delta_h3_s1,
+    m5_gdp_delta_h3_split,
+    m5_gdp_onorm,
+    m5_fp8_gemv_s2,
+    m5_bf16_gemv_s2,
+    m5_mtp_mix,
+    m5_gdp_conv_delta_h3_s2,
 };
 
 pub const KernelArtifact = struct {
@@ -189,6 +203,20 @@ pub fn getKernel(isa: capabilities.ComputeIsa, id: KernelId) RegistryError!Kerne
         .m5_mxfp4_moe_w1_grouped => .{ .entry = "m5_mxfp4_moe_w1_grouped", .cubin = m5 },
         .m5_mxfp4_moe_w2_grouped => .{ .entry = "m5_mxfp4_moe_w2_grouped", .cubin = m5 },
         .m5_moe_combine_s => .{ .entry = "m5_moe_combine_s", .cubin = m5 },
+        .m5_wide_write_read_norm => .{ .entry = "m5_wide_write_read_norm", .cubin = m5 },
+        .m5_moe_combine_norm => .{ .entry = "m5_moe_combine_norm", .cubin = m5 },
+        .m5_moe_group_t32 => .{ .entry = "m5_moe_group_t32", .cubin = m5 },
+        .m5_mxfp4_moe_w1_grouped_t32 => .{ .entry = "m5_mxfp4_moe_w1_grouped_t32", .cubin = m5 },
+        .m5_mxfp4_moe_w2_grouped_t32 => .{ .entry = "m5_mxfp4_moe_w2_grouped_t32", .cubin = m5 },
+        .m5_lm_cs_filter => .{ .entry = "m5_lm_cs_filter", .cubin = m5 },
+        .m5_lm_bf16_rescore => .{ .entry = "m5_lm_bf16_rescore", .cubin = m5 },
+        .m5_gdp_conv_delta_h3_s1 => .{ .entry = "m5_gdp_conv_delta_h3_s1", .cubin = m5 },
+        .m5_gdp_delta_h3_split => .{ .entry = "m5_gdp_delta_h3_split", .cubin = m5 },
+        .m5_gdp_onorm => .{ .entry = "m5_gdp_onorm", .cubin = m5 },
+        .m5_fp8_gemv_s2 => .{ .entry = "m5_fp8_gemv_s2", .cubin = m5 },
+        .m5_bf16_gemv_s2 => .{ .entry = "m5_bf16_gemv_s2", .cubin = m5 },
+        .m5_mtp_mix => .{ .entry = "m5_mtp_mix", .cubin = m5 },
+        .m5_gdp_conv_delta_h3_s2 => .{ .entry = "m5_gdp_conv_delta_h3_s2", .cubin = m5 },
     };
 }
 

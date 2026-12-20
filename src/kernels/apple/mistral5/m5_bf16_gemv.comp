@@ -1,0 +1,54 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 4. Coalesced BF16 GEMV (4 subgroups = 4 rows/WG, 128-bit uvec4 loads)
+//    Grid: (ceil(M/4), S, 1), Block: (128, 1, 1)
+//    out_mode: 0 = BF16, 1 = SquaredReLU(clamp=16)->BF16, 2 = F32, 3 = BF16 + extra_addr,
+//              4 = conditional F32 (returns immediately if UintBufRO(extra_addr).v[0] == 0)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;
+    uint64_t w_addr;
+    uint64_t y_addr;
+    uint64_t extra_addr;
+    uint M;
+    uint K;
+    uint S;
+    uint out_mode;
+} p;
+
+void main() {
+    if (p.out_mode == 4u && UintBufRO(p.extra_addr).v[0] == 0u) return;
+    uint sg = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row = gl_WorkGroupID.x * 4u + sg;
+    uint batch = gl_WorkGroupID.y;
+    if (row >= p.M || batch >= p.S) return;
+
+    uint v4_per_row = p.K >> 3u;
+    uint64_t row_bytes = uint64_t(p.K) * 2UL;
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr + uint64_t(batch) * row_bytes);
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr + uint64_t(row) * row_bytes);
+
+    float acc = 0.0;
+    for (uint vi = lane; vi < v4_per_row; vi += 32u) {
+        acc += dot8_bf16_bf16(x_v4.v[vi], w_v4.v[vi]);
+    }
+    acc = sg_sum(acc);
+
+    if (lane == 0u) {
+        uint64_t idx = uint64_t(batch) * uint64_t(p.M) + uint64_t(row);
+        if (p.out_mode == 0u) {
+            U16BufWO(p.y_addr + idx * 2UL).v[0] = f32_to_bf16(acc);
+        } else if (p.out_mode == 1u) {
+            U16BufWO(p.y_addr + idx * 2UL).v[0] = f32_to_bf16(squared_relu_clamp16(acc));
+        } else if (p.out_mode == 2u || p.out_mode == 4u) {
+            F32BufWO(p.y_addr + idx * 4UL).v[0] = acc;
+        } else {
+            float ex = bf16_to_f32(U16BufRO(p.extra_addr + idx * 2UL).v[0]);
+            U16BufWO(p.y_addr + idx * 2UL).v[0] = f32_to_bf16(acc + ex);
+        }
+    }
+}

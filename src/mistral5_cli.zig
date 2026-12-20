@@ -20,6 +20,9 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
     var raw_mode: bool = false;
     var effort: m5_tpl.MistralEffort = .low;
     var temperature: f32 = 0.0;
+    var profile_mode: bool = false;
+    var use_mtp: bool = false;
+    var prompt_repeat: usize = 1;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -57,6 +60,13 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         } else if (std.mem.eql(u8, a, "--temp") and i + 1 < args.len) {
             i += 1;
             temperature = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, a, "--profile")) {
+            profile_mode = true;
+        } else if (std.mem.eql(u8, a, "--mtp")) {
+            use_mtp = true;
+        } else if (std.mem.eql(u8, a, "--prompt-repeat") and i + 1 < args.len) {
+            i += 1;
+            prompt_repeat = @max(1, try std.fmt.parseInt(usize, args[i], 10));
         } else {
             std.debug.print("unknown flag: {s}\n", .{a});
             return error.InvalidArgument;
@@ -84,8 +94,14 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         try tokenizer.encodeAppend(cfg_str, false, &ids, allocator);
         try ids.append(allocator, tok_mod.TEKKEN_MODEL_SETTINGS_END);
         try ids.append(allocator, tok_mod.TEKKEN_INST);
-        try tokenizer.encodeAppend(prompt, false, &ids, allocator);
+        for (0..prompt_repeat) |_| {
+            try tokenizer.encodeAppend(prompt, false, &ids, allocator);
+        }
         try ids.append(allocator, tok_mod.TEKKEN_INST_END);
+        if (effort == .none) {
+            try ids.append(allocator, tok_mod.TEKKEN_THINK);
+            try ids.append(allocator, tok_mod.TEKKEN_THINK_END);
+        }
         break :blk try ids.toOwnedSlice(allocator);
     };
     defer allocator.free(prompt_ids);
@@ -116,7 +132,9 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
             .hybrid_moe = hybrid_moe,
             .cpu_threads = cpu_threads,
             .fp8_dense = fp8_dense,
+            .use_mtp = use_mtp,
         });
+        model.profile_enabled = profile_mode;
         defer {
             model.deinitChecked() catch |e| {
                 std.debug.print("Model teardown error: {}\n", .{e});
@@ -145,20 +163,70 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         var gen_count: usize = 0;
         var dec_steps: usize = 0;
         var decode_ns: u64 = 0;
+        var mtp_verifies: usize = 0;
+        var mtp_accepts: usize = 0;
 
-        while (gen_count < max_tokens) {
-            if (cur == mistral5.EOS_TOKEN_ID) break;
-            const piece = tokenizer.tokenBytes(cur);
-            if (piece.len > 0) {
-                std.debug.print("{s}", .{piece});
-            }
+        if (use_mtp and model.canMtpDraft() and max_tokens > 1 and cur != mistral5.EOS_TOKEN_ID) {
+            const piece0 = tokenizer.tokenBytes(cur);
+            if (piece0.len > 0) std.debug.print("{s}", .{piece0});
             gen_count += 1;
-            if (gen_count >= max_tokens) break;
 
-            const st = try model.decodeOne(cur, samp_cfg, &rng, null);
-            dec_steps += 1;
-            decode_ns += st.elapsed_ns;
-            cur = st.token_id;
+            var draft = try model.mtpDraftInitial(cur);
+            while (gen_count < max_tokens) {
+                if (model.pos + 2 > model.max_ctx) {
+                    const st = try model.decodeOne(cur, samp_cfg, &rng, null);
+                    dec_steps += 1;
+                    decode_ns += st.elapsed_ns;
+                    cur = st.token_id;
+                    if (cur == mistral5.EOS_TOKEN_ID) break;
+                    const p = tokenizer.tokenBytes(cur);
+                    if (p.len > 0) std.debug.print("{s}", .{p});
+                    gen_count += 1;
+                    continue;
+                }
+                const want_next = (gen_count + 2 < max_tokens);
+                const res = try model.stepVerifyAndDraft(cur, draft, samp_cfg, &rng, null, want_next);
+                mtp_verifies += 1;
+                decode_ns += res.elapsed_ns;
+
+                if (res.accepted) {
+                    mtp_accepts += 1;
+                    dec_steps += 2;
+                    if (res.tok0 == mistral5.EOS_TOKEN_ID) break;
+                    const p0 = tokenizer.tokenBytes(res.tok0);
+                    if (p0.len > 0) std.debug.print("{s}", .{p0});
+                    gen_count += 1;
+                    if (gen_count >= max_tokens or res.tok1 == mistral5.EOS_TOKEN_ID) break;
+                    const p1 = tokenizer.tokenBytes(res.tok1);
+                    if (p1.len > 0) std.debug.print("{s}", .{p1});
+                    gen_count += 1;
+                    cur = res.tok1;
+                    draft = res.next_draft;
+                } else {
+                    dec_steps += 1;
+                    if (res.tok0 == mistral5.EOS_TOKEN_ID) break;
+                    const p0 = tokenizer.tokenBytes(res.tok0);
+                    if (p0.len > 0) std.debug.print("{s}", .{p0});
+                    gen_count += 1;
+                    cur = res.tok0;
+                    draft = res.next_draft;
+                }
+            }
+        } else {
+            while (gen_count < max_tokens) {
+                if (cur == mistral5.EOS_TOKEN_ID) break;
+                const piece = tokenizer.tokenBytes(cur);
+                if (piece.len > 0) {
+                    std.debug.print("{s}", .{piece});
+                }
+                gen_count += 1;
+                if (gen_count >= max_tokens) break;
+
+                const st = try model.decodeOne(cur, samp_cfg, &rng, null);
+                dec_steps += 1;
+                decode_ns += st.elapsed_ns;
+                cur = st.token_id;
+            }
         }
         std.debug.print("\n--- END ---\n", .{});
 
@@ -169,25 +237,46 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
             0.0;
         const total_hits = model.tier.stats.vram_hits + model.tier.stats.ram_hits;
         const hit_pct = if (total_hits > 0) 100.0 * @as(f64, @floatFromInt(model.tier.stats.vram_hits)) / @as(f64, @floatFromInt(total_hits)) else 0.0;
-        std.debug.print(
-            "Decode: {d} tok in {d:.1} ms ({d:.2} tok/s) | VRAM hit={d:.1}% ({d}/{d}) | cpu_exp={d} | dma_promos={d}\n",
-            .{
-                dec_steps,
-                dec_ms,
-                dec_tps,
-                hit_pct,
-                model.tier.stats.vram_hits,
-                total_hits,
-                model.tier.stats.cpu_experts,
-                model.tier.stats.dma_promotions,
-            },
-        );
+        if (profile_mode) model.profile.printReport();
+        if (mtp_verifies > 0) {
+            const acc_pct = 100.0 * @as(f64, @floatFromInt(mtp_accepts)) / @as(f64, @floatFromInt(mtp_verifies));
+            std.debug.print(
+                "Decode (MTP S=2): {d} tok in {d:.1} ms ({d:.2} tok/s) | accept={d}/{d} ({d:.1}%) | VRAM hit={d:.1}% ({d}/{d}) | cpu_exp={d} | dma_promos={d}\n",
+                .{
+                    dec_steps,
+                    dec_ms,
+                    dec_tps,
+                    mtp_accepts,
+                    mtp_verifies,
+                    acc_pct,
+                    hit_pct,
+                    model.tier.stats.vram_hits,
+                    total_hits,
+                    model.tier.stats.cpu_experts,
+                    model.tier.stats.dma_promotions,
+                },
+            );
+        } else {
+            std.debug.print(
+                "Decode: {d} tok in {d:.1} ms ({d:.2} tok/s) | VRAM hit={d:.1}% ({d}/{d}) | cpu_exp={d} | dma_promos={d}\n",
+                .{
+                    dec_steps,
+                    dec_ms,
+                    dec_tps,
+                    hit_pct,
+                    model.tier.stats.vram_hits,
+                    total_hits,
+                    model.tier.stats.cpu_experts,
+                    model.tier.stats.dma_promotions,
+                },
+            );
+        }
     }
 
     const free_after = try dev.queryFreeVram();
     const leak_mb: i64 = @divTrunc(@as(i64, @intCast(free_before)) - @as(i64, @intCast(free_after)), 1024 * 1024);
-    const active = dev.nv.mem.active_allocations;
     try dev.deinitChecked();
+    const active = dev.nv.mem.active_allocations;
     std.debug.print("VRAM check: before={d} MiB after={d} MiB delta={d} MiB active_allocs={d}\n", .{
         free_before / (1024 * 1024),
         free_after / (1024 * 1024),

@@ -1,0 +1,34 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 20. Weighted Combine across top_k=10 grouped MoE FP32 outputs -> lat_out F32 [S, 768]
+//     Grid: (ceil(768/256), S, 1), Block: (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t moe_out_addr; // F32 [S, 10, 768]
+    uint64_t idx_addr;     // U32 [S, 10]
+    uint64_t rw_addr;      // F32 [S, 10]
+    uint64_t out_addr;     // F32 [S, 768]
+    uint M;                // 768
+    uint top_k;            // 10
+} p;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint s = gl_WorkGroupID.y;
+    if (row >= p.M) return;
+
+    uint64_t moe_s_addr = p.moe_out_addr + uint64_t(s) * uint64_t(p.top_k) * uint64_t(p.M) * 4UL;
+    UintBufRO idx_s = UintBufRO(p.idx_addr + uint64_t(s) * uint64_t(p.top_k) * 4UL);
+    F32BufRO rw_s = F32BufRO(p.rw_addr + uint64_t(s) * uint64_t(p.top_k) * 4UL);
+
+    float acc = 0.0;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        if (idx_s.v[k] >= 512u) continue;
+        float v = F32BufRO(moe_s_addr + (uint64_t(k) * uint64_t(p.M) + uint64_t(row)) * 4UL).v[0];
+        acc = fma(v, rw_s.v[k], acc);
+    }
+    F32BufWO(p.out_addr + (uint64_t(s) * uint64_t(p.M) + uint64_t(row)) * 4UL).v[0] = acc;
+}

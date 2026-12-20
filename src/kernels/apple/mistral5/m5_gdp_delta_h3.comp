@@ -1,0 +1,212 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 9. Gated DeltaProduct (GDP, H=24, dk=128, dv=64, R=3 Householder updates/tok)
+//    HARDWARE-OPTIMAL COALESCED VEC4 + SUBGROUPADD + 2-BARRIER REWRITE!
+//    State layout: F32 [24, 64, 128] (32 KiB/head — 100% bit-compatible with PrefixSnapshot).
+//    512 threads = 16 subgroups x 32 lanes:
+//      - lane (0..31) owns d = lane*4 .. lane*4+3 -> 100% COALESCED 128-bit vec4 loads/stores!
+//      - subgroup sg (0..15) owns 4 rows j = sg*4 + {0..3} -> ZERO SMEM reduction, HW subgroupAdd!
+//      - ALL 3 k[0..2], q, v[0..2], z, beta[0..2], decay preloaded once per token -> ONLY 2 barriers/tok
+//        (down from 17 barriers/tok = 8.5x fewer barriers, 32x better memory coalescing!).
+//    Grid: (24, 1, 1), Block: (512, 1, 1)
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;         // BF16 [S, 24, 128]
+    uint64_t k_addr;         // BF16 [S, 24, 3, 128]
+    uint64_t v_addr;         // BF16 [S, 24, 3, 64]
+    uint64_t beta_addr;      // F32  [S, 24, 3]
+    uint64_t decay_addr;     // F32  [S, 24]
+    uint64_t neg_exp_a_addr; // F32  [24]
+    uint64_t dt_bias_addr;   // F32  [24]
+    uint64_t z_addr;         // BF16 [S, 24, 64]
+    uint64_t o_norm_addr;    // BF16 [24, 64]
+    uint64_t state_addr;       // F32  [24, 64, 128] (input; also output when state_out_addr == 0)
+    uint64_t out_addr;         // BF16 [S, 24, 64]
+    uint S;
+    float norm_eps;            // 1e-5
+    uint64_t state_out_addr;   // optional F32 [24, 64, 128] (0 => in-place on state_addr)
+    uint64_t state_keep1_addr; // optional F32 [24, 64, 128] (non-zero => snapshot after tok == 0!)
+    uint64_t state_keep2_addr; // optional F32 [24, 64, 128] (non-zero => snapshot after tok == 1!)
+    uint64_t state_keep3_addr; // optional F32 [24, 64, 128] (non-zero => snapshot after tok == 2!)
+} p;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4BufRW {
+    vec4 v[];
+};
+
+shared vec4 s_k0[32];    // 512 B: L2-normalized k[r=0]
+shared vec4 s_k1[32];    // 512 B: L2-normalized k[r=1]
+shared vec4 s_k2[32];    // 512 B: L2-normalized k[r=2]
+shared vec4 s_q[32];     // 512 B: L2-normalized q * (1/sqrt(128))
+shared float s_v0[64];   // 256 B
+shared float s_v1[64];   // 256 B
+shared float s_v2[64];   // 256 B
+shared float s_z[64];    // 256 B
+shared float s_yg[64];   // 256 B: gated output for per-head RMSNorm
+shared float s_meta[4];  // [0..2]=beta[0..2], [3]=decay
+// Total SMEM = 3,344 B (fits effortlessly!)
+
+vec4 load_bf16_vec4(uint64_t addr, uint lane) {
+    uvec2 u = Uvec2BufRO(addr).v[lane];
+    return vec4(
+        uintBitsToFloat(u.x << 16u),
+        uintBitsToFloat(u.x & 0xffff0000u),
+        uintBitsToFloat(u.y << 16u),
+        uintBitsToFloat(u.y & 0xffff0000u)
+    );
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;   // 0..15 (owns rows j0..j3 = sg*4 + 0..3)
+    uint lane = tid & 31u; // 0..31 (owns d = lane*4 .. lane*4+3)
+
+    uint j0 = sg * 4u;
+    uint64_t head_st_va = p.state_addr + uint64_t(h) * 64UL * 128UL * 4UL;
+    Vec4BufRW st0 = Vec4BufRW(head_st_va + uint64_t(j0 + 0u) * 512UL);
+    Vec4BufRW st1 = Vec4BufRW(head_st_va + uint64_t(j0 + 1u) * 512UL);
+    Vec4BufRW st2 = Vec4BufRW(head_st_va + uint64_t(j0 + 2u) * 512UL);
+    Vec4BufRW st3 = Vec4BufRW(head_st_va + uint64_t(j0 + 3u) * 512UL);
+
+    // 100% coalesced 128-bit vec4 loads (32 lanes x 16 B = 512 B = 1 contiguous row!)
+    vec4 r0 = st0.v[lane];
+    vec4 r1 = st1.v[lane];
+    vec4 r2 = st2.v[lane];
+    vec4 r3 = st3.v[lane];
+
+    float neg_exp_a = F32BufRO(p.neg_exp_a_addr).v[h];
+    float dt_b = F32BufRO(p.dt_bias_addr).v[h];
+    U16BufRO o_norm_h = U16BufRO(p.o_norm_addr + uint64_t(h) * 128UL);
+
+    const float INV_SQRT_128 = 0.08838834764831845;
+
+    for (uint tok = 0u; tok < p.S; ++tok) {
+        // Stage 1: Parallel subgroup-specialized preload & L2-norm of ALL inputs for this token!
+        if (sg < 3u) {
+            uint64_t k_base = p.k_addr + (((uint64_t(tok) * 24UL + uint64_t(h)) * 3UL + uint64_t(sg)) * 128UL) * 2UL;
+            vec4 kv = load_bf16_vec4(k_base, lane);
+            float n2 = subgroupAdd(dot(kv, kv));
+            vec4 kn = kv * inversesqrt(n2 + 1e-6);
+            if (sg == 0u) s_k0[lane] = kn;
+            else if (sg == 1u) s_k1[lane] = kn;
+            else s_k2[lane] = kn;
+        } else if (sg == 3u) {
+            uint64_t q_base = p.q_addr + ((uint64_t(tok) * 24UL + uint64_t(h)) * 128UL) * 2UL;
+            vec4 qv = load_bf16_vec4(q_base, lane);
+            float n2 = subgroupAdd(dot(qv, qv));
+            s_q[lane] = qv * (inversesqrt(n2 + 1e-6) * INV_SQRT_128);
+        } else if (sg == 4u) {
+            uint64_t v_base = p.v_addr + (((uint64_t(tok) * 24UL + uint64_t(h)) * 3UL) * 64UL) * 2UL;
+            uint v0i = lane;
+            uint v1i = lane + 32u;
+            U16BufRO vb = U16BufRO(v_base);
+            s_v0[v0i] = bf16_to_f32(vb.v[v0i]);
+            s_v0[v1i] = bf16_to_f32(vb.v[v1i]);
+            s_v1[v0i] = bf16_to_f32(vb.v[64u + v0i]);
+            s_v1[v1i] = bf16_to_f32(vb.v[64u + v1i]);
+            s_v2[v0i] = bf16_to_f32(vb.v[128u + v0i]);
+            s_v2[v1i] = bf16_to_f32(vb.v[128u + v1i]);
+        } else if (sg == 5u) {
+            uint64_t z_base = p.z_addr + ((uint64_t(tok) * 24UL + uint64_t(h)) * 64UL) * 2UL;
+            U16BufRO zb = U16BufRO(z_base);
+            s_z[lane] = bf16_to_f32(zb.v[lane]);
+            s_z[lane + 32u] = bf16_to_f32(zb.v[lane + 32u]);
+            if (lane < 3u) {
+                uint64_t bo = (((uint64_t(tok) * 24UL + uint64_t(h)) * 3UL + uint64_t(lane)) * 4UL);
+                float br = F32BufRO(p.beta_addr + bo).v[0];
+                s_meta[lane] = 1.0 / (1.0 + exp(-br));
+            } else if (lane == 3u) {
+                float gr = F32BufRO(p.decay_addr + (uint64_t(tok) * 24UL + uint64_t(h)) * 4UL).v[0];
+                s_meta[3] = exp(neg_exp_a * softplus_f32(gr + dt_b));
+            }
+        }
+        barrier(); // Barrier #1 (ALL inputs ready!)
+
+        // Stage 2: Exponential decay + 3 Householder updates + Query read — ZERO barriers in between!
+        float decay = s_meta[3];
+        r0 *= decay;
+        r1 *= decay;
+        r2 *= decay;
+        r3 *= decay;
+
+        // Householder r = 0
+        {
+            vec4 k = s_k0[lane];
+            float b = s_meta[0];
+            r0 = fma(vec4(b * (s_v0[j0 + 0u] - subgroupAdd(dot(r0, k)))), k, r0);
+            r1 = fma(vec4(b * (s_v0[j0 + 1u] - subgroupAdd(dot(r1, k)))), k, r1);
+            r2 = fma(vec4(b * (s_v0[j0 + 2u] - subgroupAdd(dot(r2, k)))), k, r2);
+            r3 = fma(vec4(b * (s_v0[j0 + 3u] - subgroupAdd(dot(r3, k)))), k, r3);
+        }
+        // Householder r = 1
+        {
+            vec4 k = s_k1[lane];
+            float b = s_meta[1];
+            r0 = fma(vec4(b * (s_v1[j0 + 0u] - subgroupAdd(dot(r0, k)))), k, r0);
+            r1 = fma(vec4(b * (s_v1[j0 + 1u] - subgroupAdd(dot(r1, k)))), k, r1);
+            r2 = fma(vec4(b * (s_v1[j0 + 2u] - subgroupAdd(dot(r2, k)))), k, r2);
+            r3 = fma(vec4(b * (s_v1[j0 + 3u] - subgroupAdd(dot(r3, k)))), k, r3);
+        }
+        // Householder r = 2
+        {
+            vec4 k = s_k2[lane];
+            float b = s_meta[2];
+            r0 = fma(vec4(b * (s_v2[j0 + 0u] - subgroupAdd(dot(r0, k)))), k, r0);
+            r1 = fma(vec4(b * (s_v2[j0 + 1u] - subgroupAdd(dot(r1, k)))), k, r1);
+            r2 = fma(vec4(b * (s_v2[j0 + 2u] - subgroupAdd(dot(r2, k)))), k, r2);
+            r3 = fma(vec4(b * (s_v2[j0 + 3u] - subgroupAdd(dot(r3, k)))), k, r3);
+        }
+
+        // Optional O(1) speculative keep=1/2/3 state snapshots (zero extra reads!)
+        uint64_t keep_va = (tok == 0u) ? p.state_keep1_addr :
+                           (tok == 1u) ? p.state_keep2_addr :
+                           (tok == 2u) ? p.state_keep3_addr : 0UL;
+        if (keep_va != 0UL) {
+            uint64_t k_head = keep_va + uint64_t(h) * 32768UL + uint64_t(j0) * 512UL;
+            Vec4BufRW(k_head +    0UL).v[lane] = r0;
+            Vec4BufRW(k_head +  512UL).v[lane] = r1;
+            Vec4BufRW(k_head + 1024UL).v[lane] = r2;
+            Vec4BufRW(k_head + 1536UL).v[lane] = r3;
+        }
+
+        // Query read + Mamba-2 gate -> s_yg[0..63]
+        {
+            vec4 q = s_q[lane];
+            float y0 = subgroupAdd(dot(r0, q));
+            float y1 = subgroupAdd(dot(r1, q));
+            float y2 = subgroupAdd(dot(r2, q));
+            float y3 = subgroupAdd(dot(r3, q));
+            if (lane == 0u) {
+                s_yg[j0 + 0u] = y0 * silu_f32(s_z[j0 + 0u]);
+                s_yg[j0 + 1u] = y1 * silu_f32(s_z[j0 + 1u]);
+                s_yg[j0 + 2u] = y2 * silu_f32(s_z[j0 + 2u]);
+                s_yg[j0 + 3u] = y3 * silu_f32(s_z[j0 + 3u]);
+            }
+        }
+        barrier(); // Barrier #2 (s_yg ready; also synchronizes SMEM before next tok's preload!)
+
+        // Stage 3: Per-head RMSNorm + o_norm (subgroup 0 handles all 64 dims in 1 subgroupAdd!)
+        if (sg == 0u) {
+            float g0 = s_yg[lane];
+            float g1 = s_yg[lane + 32u];
+            float sq = subgroupAdd(g0 * g0 + g1 * g1);
+            float inv_rms = inversesqrt(sq * 0.015625 + p.norm_eps);
+            uint64_t o_base = p.out_addr + ((uint64_t(tok) * 24UL + uint64_t(h)) * 64UL) * 2UL;
+            U16BufWO ob = U16BufWO(o_base);
+            ob.v[lane]       = f32_to_bf16(g0 * inv_rms * bf16_to_f32(o_norm_h.v[lane]));
+            ob.v[lane + 32u] = f32_to_bf16(g1 * inv_rms * bf16_to_f32(o_norm_h.v[lane + 32u]));
+        }
+    }
+
+    // 100% coalesced 128-bit vec4 state writeback (ping-pong or in-place)!
+    uint64_t out_st_base = (p.state_out_addr != 0UL) ? p.state_out_addr : p.state_addr;
+    uint64_t out_st_head = out_st_base + uint64_t(h) * 32768UL + uint64_t(j0) * 512UL;
+    Vec4BufRW(out_st_head +    0UL).v[lane] = r0;
+    Vec4BufRW(out_st_head +  512UL).v[lane] = r1;
+    Vec4BufRW(out_st_head + 1024UL).v[lane] = r2;
+    Vec4BufRW(out_st_head + 1536UL).v[lane] = r3;
+}

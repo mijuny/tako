@@ -1,0 +1,103 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 14. MoE Router: NORMALIZED_SIGMOID + score-space router_biases + top-10 + scale 3.16
+//     Deterministic lower-index tie-breaking (100% parity with CUDA!).
+//     Grid: (S, 1, 1), Block: (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t logits_f32_addr; // F32 [S, 512]
+    uint64_t bias_f32_addr;   // F32 [512]
+    uint64_t idx_out_addr;    // U32 [S, 10]
+    uint64_t w_out_addr;      // F32 [S, 10]
+    uint num_experts;         // 512
+    uint top_k;               // 10
+    float routed_scale;       // 3.16
+    uint _pad0;
+} p;
+
+shared float s_prob[512];
+shared float s_score[512];
+shared float s_wmax[8];
+shared uint s_widx[8];
+shared uint s_top_idx[16];
+shared float s_top_prob[16];
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint E = (p.num_experts <= 512u) ? p.num_experts : 512u;
+    uint K = (p.top_k <= 16u) ? p.top_k : 16u;
+
+    F32BufRO logits = F32BufRO(p.logits_f32_addr + uint64_t(s) * uint64_t(E) * 4UL);
+    F32BufRO bias = F32BufRO(p.bias_f32_addr);
+
+    for (uint e = tid; e < E; e += 256u) {
+        float lg = logits.v[e];
+        float prob = (!isnan(lg) && !isinf(lg)) ? (1.0 / (1.0 + exp(-lg))) : 0.0;
+        if (isnan(prob) || isinf(prob)) prob = 0.0;
+        float sc = prob + bias.v[e];
+        if (isnan(sc) || isinf(sc)) sc = -1e30;
+        s_prob[e] = prob;
+        s_score[e] = sc;
+    }
+    barrier();
+
+    for (uint k = 0u; k < K; ++k) {
+        float best_v = -3.402823466e+38;
+        uint best_i = 0u;
+        for (uint e = tid; e < E; e += 256u) {
+            float v = s_score[e];
+            if (v > best_v || (v == best_v && e < best_i)) {
+                best_v = v;
+                best_i = e;
+            }
+        }
+        // Subgroup reduction keeping tie-break to lower index
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            float ov = subgroupShuffleXor(best_v, off);
+            uint oi = subgroupShuffleXor(best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_wmax[sg] = best_v;
+            s_widx[sg] = best_i;
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float gv = s_wmax[0];
+            uint gi = s_widx[0];
+            for (uint w = 1u; w < 8u; ++w) {
+                if (s_wmax[w] > gv || (s_wmax[w] == gv && s_widx[w] < gi)) {
+                    gv = s_wmax[w];
+                    gi = s_widx[w];
+                }
+            }
+            if (gi >= E) gi = 0u;
+            s_top_idx[k] = gi;
+            s_top_prob[k] = s_prob[gi];
+            s_score[gi] = -3.402823466e+38;
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float psum = 0.0;
+        for (uint k = 0u; k < K; ++k) psum += s_top_prob[k];
+        float inv = p.routed_scale / max(psum, 1e-20);
+        UintBufWO idx_out = UintBufWO(p.idx_out_addr + uint64_t(s) * uint64_t(K) * 4UL);
+        F32BufWO w_out = F32BufWO(p.w_out_addr + uint64_t(s) * uint64_t(K) * 4UL);
+        for (uint k = 0u; k < K; ++k) {
+            idx_out.v[k] = s_top_idx[k];
+            w_out.v[k] = s_top_prob[k] * inv;
+        }
+    }
+}

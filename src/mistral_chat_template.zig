@@ -3,21 +3,25 @@ const tok_mod = @import("tokenizer.zig");
 const chat_mod = @import("chat_template.zig");
 
 /// Mistral 5 Nano (`NemoChonk`) reasoning effort levels (`model_settings_builder`).
+/// `.none` emits `reasoning_effort: "low"` in `[MODEL_SETTINGS]` and prefills an empty
+/// `[THINK][/THINK]` block after `[/INST]` (mirroring Qwen4's `enable_thinking: false`!).
 pub const MistralEffort = enum {
+    none,
     low,
     high,
     max,
 
     pub fn str(self: MistralEffort) []const u8 {
         return switch (self) {
-            .low => "low",
+            .none, .low => "low",
             .high => "high",
             .max => "max",
         };
     }
 
     pub fn parse(s: []const u8) !MistralEffort {
-        if (std.mem.eql(u8, s, "low") or std.mem.eql(u8, s, "minimal") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "none")) return .low;
+        if (std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "off")) return .none;
+        if (std.mem.eql(u8, s, "low") or std.mem.eql(u8, s, "minimal")) return .low;
         if (std.mem.eql(u8, s, "high") or std.mem.eql(u8, s, "medium")) return .high;
         if (std.mem.eql(u8, s, "max") or std.mem.eql(u8, s, "xhigh")) return .max;
         return error.InvalidReasoningEffort;
@@ -27,6 +31,7 @@ pub const MistralEffort = enum {
 pub const RenderedMistralPrompt = struct {
     ids: []u32,
     sys_end: usize,
+    sys_msg_end: usize = 0, // End of [SYSTEM_PROMPT]...[/SYSTEM_PROMPT] BEFORE [AVAILABLE_TOOLS]/[MODEL_SETTINGS]
     effort: MistralEffort,
 };
 
@@ -101,6 +106,7 @@ pub fn renderMistral5Prompt(
     var preamble_emitted = false;
     var has_text = false;
     var sys_end: usize = 0;
+    var sys_msg_end: usize = 0;
 
     // Collect consecutive assistant tool calls for matching subsequent tool results
     const CallSpec = struct { id: []const u8, name: []const u8, args: []const u8, args_owned: bool = false };
@@ -185,7 +191,10 @@ pub fn renderMistral5Prompt(
             try ids.append(allocator, tok_mod.TEKKEN_SYSTEM_PROMPT);
             try appendMessageContent(allocator, tok, m, role, &has_text, &ids);
             try ids.append(allocator, tok_mod.TEKKEN_SYSTEM_PROMPT_END);
-            if (!preamble_emitted) sys_end = ids.items.len;
+            if (!preamble_emitted) {
+                sys_end = ids.items.len;
+                sys_msg_end = ids.items.len;
+            }
         } else if (std.mem.eql(u8, role, "user")) {
             if (!preamble_emitted) {
                 preamble_emitted = true;
@@ -300,9 +309,27 @@ pub fn renderMistral5Prompt(
         }
     }
 
+    // When reasoning is explicitly disabled (`.none` / `enable_thinking: false`), prefill an empty
+    // `[THINK][/THINK]` block unless the prompt ends on an explicit assistant prefix message.
+    if (effort == .none) {
+        const ends_with_prefix = blk: {
+            if (msgs.len == 0) break :blk false;
+            const last = msgs[msgs.len - 1];
+            if (last != .object) break :blk false;
+            const r = getObjString(last.object, "role") orelse break :blk false;
+            if (!std.mem.eql(u8, r, "assistant")) break :blk false;
+            break :blk if (last.object.get("prefix")) |pv| (pv == .bool and pv.bool) else false;
+        };
+        if (!ends_with_prefix) {
+            try ids.append(allocator, tok_mod.TEKKEN_THINK);
+            try ids.append(allocator, tok_mod.TEKKEN_THINK_END);
+        }
+    }
+
     return .{
         .ids = try ids.toOwnedSlice(allocator),
         .sys_end = sys_end,
+        .sys_msg_end = sys_msg_end,
         .effort = effort,
     };
 }
@@ -530,4 +557,13 @@ test "Mistral 5 Tekken v15 chat template and stream parser handle thinking and t
     defer dec_buf.deinit(alloc);
     for (r_obj.ids) |tid| try dec_buf.appendSlice(alloc, tok.tokenBytes(tid));
     try std.testing.expect(std.mem.indexOf(u8, dec_buf.items, "{\"city\": \"Oulu\"}") != null);
+
+    // Verify reasoning_effort="none" prefills empty [THINK][/THINK] right after [/INST]!
+    const r_none = try renderMistral5Prompt(alloc, &tok, parsed_msgs.value, null, "none");
+    defer alloc.free(r_none.ids);
+    try std.testing.expectEqual(MistralEffort.none, r_none.effort);
+    try std.testing.expect(r_none.ids.len >= 3);
+    try std.testing.expectEqual(tok_mod.TEKKEN_INST_END, r_none.ids[r_none.ids.len - 3]);
+    try std.testing.expectEqual(tok_mod.TEKKEN_THINK, r_none.ids[r_none.ids.len - 2]);
+    try std.testing.expectEqual(tok_mod.TEKKEN_THINK_END, r_none.ids[r_none.ids.len - 1]);
 }

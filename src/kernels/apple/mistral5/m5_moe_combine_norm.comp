@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 35. Fused Weighted MoE Combine (top_k=10 FP32) + Routed RMSNorm -> BF16 [S, 768]
+//     Eliminates lat_out DRAM/L2 write+read AND 28 G13X barriers per prefill/decode forward!
+//     Preserves exact top_k FMA order, invalid-expert skip, and wide_read_norm 0-ULP RMS reduction.
+//     Grid: (S, 1, 1), Block: (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t moe_out_addr; // F32  [S, top_k, M]
+    uint64_t idx_addr;     // U32  [S, top_k]
+    uint64_t rw_addr;      // F32  [S, top_k]
+    uint64_t norm_w_addr;  // BF16 [M]
+    uint64_t out_addr;     // BF16 [S, M]
+    uint M;                // 768 (must be <= 1024; 3 * 256 for Mistral 5 Nano)
+    uint top_k;            // 10
+    float eps;             // 1e-5
+    uint _pad0;
+} p;
+
+shared float s_sum[8];
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint M = p.M;
+
+    uint64_t moe_s_addr = p.moe_out_addr + uint64_t(s) * uint64_t(p.top_k) * uint64_t(M) * 4UL;
+    UintBufRO idx_s = UintBufRO(p.idx_addr + uint64_t(s) * uint64_t(p.top_k) * 4UL);
+    F32BufRO rw_s = F32BufRO(p.rw_addr + uint64_t(s) * uint64_t(p.top_k) * 4UL);
+
+    uint d0 = tid;
+    uint d1 = tid + 256u;
+    uint d2 = tid + 512u;
+    uint d3 = tid + 768u;
+    float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+
+    for (uint k = 0u; k < p.top_k; ++k) {
+        if (idx_s.v[k] >= 512u) continue;
+        float rw = rw_s.v[k];
+        F32BufRO mk = F32BufRO(moe_s_addr + uint64_t(k) * uint64_t(M) * 4UL);
+        if (d0 < M) v0 = fma(mk.v[d0], rw, v0);
+        if (d1 < M) v1 = fma(mk.v[d1], rw, v1);
+        if (d2 < M) v2 = fma(mk.v[d2], rw, v2);
+        if (d3 < M) v3 = fma(mk.v[d3], rw, v3);
+    }
+
+    float sq = 0.0;
+    if (d0 < M) sq = fma(v0, v0, sq);
+    if (d1 < M) sq = fma(v1, v1, sq);
+    if (d2 < M) sq = fma(v2, v2, sq);
+    if (d3 < M) sq = fma(v3, v3, sq);
+    sq = sg_sum(sq);
+    if (lane == 0u) s_sum[sg] = sq;
+    barrier();
+
+    if (tid == 0u) {
+        float tot = (s_sum[0] + s_sum[1]) + (s_sum[2] + s_sum[3])
+                  + (s_sum[4] + s_sum[5]) + (s_sum[6] + s_sum[7]);
+        s_sum[0] = inversesqrt(tot / float(M) + p.eps);
+    }
+    barrier();
+
+    float inv = s_sum[0];
+    U16BufRO nw = U16BufRO(p.norm_w_addr);
+    U16BufWO ob = U16BufWO(p.out_addr + uint64_t(s) * uint64_t(M) * 2UL);
+    if (d0 < M) ob.v[d0] = f32_to_bf16(v0 * inv * bf16_to_f32(nw.v[d0]));
+    if (d1 < M) ob.v[d1] = f32_to_bf16(v1 * inv * bf16_to_f32(nw.v[d1]));
+    if (d2 < M) ob.v[d2] = f32_to_bf16(v2 * inv * bf16_to_f32(nw.v[d2]));
+    if (d3 < M) ob.v[d3] = f32_to_bf16(v3 * inv * bf16_to_f32(nw.v[d3]));
+}

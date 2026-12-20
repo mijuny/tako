@@ -1,15 +1,21 @@
 # tako
 
-**Bare-metal Qwen4 inference engine in pure Zig.**
+**Bare-metal Qwen4 & Mistral 5 Nano inference engine in pure Zig.**
 
-`tako` (*takoa*, Finnish for *to forge*) compiles into a **single 100% static Linux x86_64 ELF binary** (`readelf -d`: `There is no dynamic section in this file.`) with **zero** user-space GPU libraries and **zero** libc dependencies: no `libvulkan.so`, no `libcuda.so`, no `libcudart.so`, no `libhsa-runtime64.so`, and no `libc.so.6`.
+`tako` (*takoa*, Finnish for *to forge*) compiles into a **single 100% static Linux ELF binary** (`x86_64` or `aarch64`, `readelf -d`: `There is no dynamic section in this file.`) with **zero** user-space GPU libraries and **zero** libc dependencies: no `libvulkan.so`, no `libcuda.so`, no `libcudart.so`, no `libhsa-runtime64.so`, and no `libc.so.6`.
 
 One static binary talks directly via Linux syscalls to:
 - **NVIDIA RTX (`sm_86`, `sm_120`)** via `/dev/nvidiactl`, `/dev/nvidiaN`, and `/dev/nvidia-uvm` (RM + UVM, TSG/GPFIFO/USERD, QMDv3/QMDv5, `DMA_COPY`, VRAM-resident replay graphs, AOT `cubin` kernels).
 - **AMD RDNA 4 (`gfx1200`)** via `/dev/kfd` and `/dev/dri/renderDN` (KFD VM, balanced ReBAR VRAM hot-slot pool + GPU-cached GTT, HSA 1.2 AQL user-mode queues, RDNA 4 `v_wmma_f32_16x16x16_bf16` Tensor-Core dense + grouped MoE prefill, `S=2` weight-sharing MTP verify, 1-doorbell `AmdReplayGraph`, AOT `.hsaco` kernels).
+- **Apple Silicon M1 Ultra (`G13X` / Asahi Linux `aarch64`)** via `/dev/dri/renderDN` (`drm_asahi` ioctls, zero-libc AGX compute command queues, `AgxReplayGraph`, 40 embedded AOT `.agxbin` shaders, 8×8×8 HW `simdmat` coopmat GEMM/MoE/SDPA, `S=2` native MTP).
 - **CPU SIMD Hybrid MoE (x86_64 AVX2/FMA)** via a zero-libc persistent Linux futex thread pool executing RAM-resident cold experts concurrently with GPU VRAM-resident hot experts.
 
-## Highlights (`v0.2.0`)
+## Highlights (`v0.4.0`)
+
+- **Mistral 5 Nano 95B-A7B bare-metal engine (NVIDIA RTX 5090 + Apple M1 Ultra AGX)**: Full 36-layer hybrid GDP-H3 + Sparse MQA/DSA + 512-expert MXFP4 MoE + Tekken v15 (`262,144` vocab) + native `S=2` MTP speculative decoding (`mtp_layers.0`), Block-32 FP8-E4M3 dense projections, lossless 2-stage Cauchy-Schwarz FP8 LM head, and true `enable_thinking: false` support:
+  - **1× RTX 5090 (`sm_120`, 32 GB VRAM + host RAM):** Hybrid GPU+CPU MXFP4 MoE (`8,136/14,848` hot experts in VRAM + 16-thread AVX2 `vpermps` CPU pool + overlapped `DMA_COPY` promotion), `TILE_M=32` Tensor-Core prefill (`629 tok/s` 4K cold prefill), and native `S=2` MTP decode (**`140–158 tok/s`** live/cold decode, 64K context).
+  - **Apple M1 Ultra (`G13X`, 64 GB UMA):** Direct `drm_asahi` bare-metal backend (`--backend agx`, `aarch64-linux-none` static ELF), exact-`S` replay graphs, HW coopmat FP8/MXFP4/SDPA, and native `S=2` MTP (**`124 tok/s`** decode, **`485+ tok/s`** prefill, 64K context). See [docs/APPLE_AGX_MISTRAL5.md](docs/APPLE_AGX_MISTRAL5.md).
+- **Dual-Stack Server, 4-Slot LRU `PrefixCache` & `ThinkingBudget`**: IPv4/IPv6 (`--host ::` with mandatory API-key auth), 10-slot tiered `PrefixCache` (4 system/LCP + 4 prompt-end + 2 turn-end with `EvictLimit` coexistence up to 51K+31K+20K), Dynamic LCP + `sys_msg_end` cross-session prefix hits, and automatic `ThinkingBudget` soft-close with answer-token reserve.
 
 - **Full Qwen4-35B-A3B inference (up to 128K+ context)**: Gated DeltaNet (GDN) + Full Attention + Routed MoE + Shared Expert + Hyper-Connections + 6-bit LM head, `Q8_0` (default) and `BF16` KV cache.
 - **AMD RDNA 4 (`gfx1200`) High-Throughput Prefill & Balanced LFU MoE (`v0.2.0`)**: `MAX_BATCH=512` prefill with `TILE_T=32` grouped WMMA MoE (128-byte coalesced wave-private LDS Q4 panels eliminating PCIe stride amplification, 0 stack spills), WMMA HC up-mix & router, `S=2` weight-sharing MTP verify kernels, cached dynamic-position MTP draft graphs, ReBAR VRAM expert pointer tables, and a fixed per-layer balanced ReBAR VRAM hot-slot pool with prefill-seeded + hysteresis LFU promotion (**`448-560 tok/s` cold prefill** up to 8K ctx, **6.9x-8.6x** vs `v0.1.1`; **`57.4 tok/s` MTP / `50.2 tok/s` plain decode**, **2.80x** MTP speedup; hard 2 GiB desktop VRAM cushion; 0 kernel faults).
@@ -31,6 +37,9 @@ zig build test -Doptimize=ReleaseSafe
 
 # Build 100% static x86_64_v3 (AVX2/FMA) ReleaseFast binary
 zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v3
+
+# Or build 100% static aarch64 (Apple Silicon / Asahi Linux) ReleaseFast binary
+zig build -Doptimize=ReleaseFast -Dtarget=aarch64-linux-none
 
 # Verify zero dynamic library dependencies
 readelf -d zig-out/bin/tako
@@ -73,13 +82,13 @@ openssl rand -hex 32 > ~/.config/tako/api-keys && chmod 600 ~/.config/tako/api-k
 
 | Flag | Default | Description |
 |---|---|---|
-| `--backend auto\|nv\|amd` | `auto` | Force NVIDIA RM/UVM or AMD KFD backend |
+| `--backend auto\|nv\|amd\|agx` | `auto` | Force NVIDIA RM/UVM, AMD KFD, or Apple AGX (`drm_asahi`) backend |
 | `--gpu <pci\|index>` | auto | Select GPU by PCI DBDF (e.g. `0000:02:00.0`) or index |
-| `--host`, `--port` | `127.0.0.1`, `8098` | Bind address and port |
+| `--host`, `--port` | `127.0.0.1`, `8098` | Bind address (IPv4 or IPv6 `::`) and port |
 | `--max-ctx <N>` | `32768` | Maximum context window (e.g. `65536`, `131072`) |
 | `--kv-q8` / `--kv-bf16` | `--kv-q8` | KV cache precision (`Q8_0` uses ~715 MiB @ 64K, ~1.4 GiB @ 128K) |
 | `--kv-archive-slots <N>` | `4` | Multi-slot KV+GDN archive slots (`0` disables, max `8`) |
-| `--vram-mb <N>` | `0` (auto) | Explicit VRAM cap in MiB (triggers tiered MoE on NVIDIA or GTT spill on AMD) |
+| `--vram-mb <N>` / `--uma-mb <N>` | `0` (auto) | Explicit VRAM/UMA cap in MiB (triggers tiered MoE on NVIDIA, GTT spill on AMD, UMA cap on AGX) |
 | `--cache <path.tako>` | none | Load pre-packed `.tako` v1 binary weight cache |
 | `--hybrid-moe`, `--cpu-threads <N>` | off, auto | Enable AVX2/FMA CPU+GPU Hybrid MoE (NVIDIA tiered mode) |
 | `--no-mtp`, `--no-prefix-cache` | off | Disable MTP speculation or prefix caching (enables per-request zero-retention scrub) |
@@ -116,6 +125,8 @@ Then run `pi --list-models` to confirm discovery, switch endpoints with `/model`
 
 | Target | Workload | `tako` Bare-Metal | Notes |
 |---|---|---|---|
+| **RTX 5090 (`sm_120`)** | Mistral 5 Nano 95B-A7B hybrid `S=2` MTP (64K ctx) | **`140–158 tok/s`** | `629 tok/s` 4K cold prefill, FP8 dense + 8K hot MXFP4 experts + AVX2 CPU pool |
+| **Apple M1 Ultra (`G13X`)** | Mistral 5 Nano 95B-A7B UMA `S=2` MTP (`--uma-mb 58000`) | **`124 tok/s`** | `485+ tok/s` prefill, 40 embedded `.agxbin` shaders, `drm_asahi`, `0 MiB` leak |
 | **RTX 5090 (`sm_120`)** | Qwen4-35B-A3B `S=1` / `S=2` fused MTP | `316` / `405-425 tok/s` | `128/128` exact parity, `0 MiB` leak |
 | **RTX 5090 (`sm_120`)** | Qwen4-35B-A3B `S=512` prefill (`Q8_0` / `BF16`) | `8,622` / `8,607 tok/s` | BF16 Tensor-Core GEMM + FlashAttention-2 |
 | **RTX 5090 (`sm_120`)** | Qwen4-35B-A3B **45,056-tok** cold prefill (`Q8_0`) | **`5,753 tok/s` (`7.83 s`)** | 4-way split FlashAttention-2 (2.75x vs scalar `21.84 s`) |
@@ -131,5 +142,6 @@ Then run `pi --list-models` to confirm discovery, switch endpoints with `/model`
 ## Architecture & Docs
 
 - [docs/tako-architecture.md](docs/tako-architecture.md) — Bare-metal HAL architecture, NVIDIA/AMD ISA details, verified benchmark matrix, and RDNA 4 desktop safety guidelines.
+- [docs/APPLE_AGX_MISTRAL5.md](docs/APPLE_AGX_MISTRAL5.md) — Apple Silicon M1 Ultra (`G13X` / Asahi Linux) bare-metal AGX backend and Mistral 5 Nano benchmarks.
 - [AGENTS.md](AGENTS.md) — Contributor build/test commands, static-binary invariants, and hardware safety rules.
 - [LICENSE](LICENSE) — MIT License.

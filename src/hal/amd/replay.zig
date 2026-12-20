@@ -12,6 +12,7 @@
 const std = @import("std");
 const abi = @import("kfd_abi.zig");
 const kfd = @import("kfd.zig");
+const capabilities = @import("../capabilities.zig");
 
 pub const AmdReplayError = error{
     GraphAlreadyCompiled,
@@ -100,7 +101,7 @@ pub const AmdReplayGraph = struct {
         if (self.staged_args.items.len > 0) {
             @memcpy(ka_mem.host_ptr.?[0..self.staged_args.items.len], self.staged_args.items);
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         for (self.nodes.items, 0..) |node, i| {
             const is_first = (i == 0);
@@ -155,7 +156,7 @@ pub const AmdReplayGraph = struct {
         const inv_dw0: u32 = abi.HSA_PACKET_TYPE_INVALID;
         const slot0_dw0: *u32 = @ptrCast(@alignCast(&ring[first_slot_idx]));
         @atomicStore(u32, slot0_dw0, inv_dw0, .release);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         // 1. Write payload bytes [4..64) for ALL packets [0..n) while packet [0] header stays INVALID!
         for (0..n) |i| {
@@ -166,7 +167,7 @@ pub const AmdReplayGraph = struct {
             const src: [*]const u8 = @ptrCast(&pkt);
             @memcpy(dst[4..64], src[4..64]);
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         // 2. Release-publish aligned 32-bit header+setup dwords for packets [1..n)
         for (1..n) |i| {
@@ -183,11 +184,11 @@ pub const AmdReplayGraph = struct {
         @atomicStore(u64, @as(*u64, @ptrCast(@volatileCast(q.write_ptr.?))), new_next, .release);
 
         // 4. Flush all writes, release-publish packet [0] header dword LAST, then ring doorbell ONCE!
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         const pkt0 = self.templates[0];
         const dw0_first: u32 = @as(u32, pkt0.header) | (@as(u32, pkt0.setup) << 16);
         @atomicStore(u32, slot0_dw0, dw0_first, .release);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         if (q.hasStickyFault()) return kfd.KfdError.GpuException;
         q.markPendingSignalAttached(new_next - 1, true);
         try q.ringDoorbellGraph(new_next - 1);

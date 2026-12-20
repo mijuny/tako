@@ -1,0 +1,76 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 10. Standard LayerNorm (eps=1e-6 for DSA indexer k_norm[128] & q_input_norm[3072])
+//     Supports writing directly into cache at offset (pos0 + s) * dim!
+//     Grid: (S, 1, 1), Block: (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;
+    uint64_t w_addr;
+    uint64_t b_addr;
+    uint64_t out_addr;
+    uint64_t pos_addr;
+    uint dim;
+    uint dst_pos0;
+    float eps;
+    uint _pad0;
+} p;
+
+shared float s_sum[8];
+shared float s_sq[8];
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint dim = p.dim;
+    uint pos0 = (p.pos_addr != 0UL) ? UintBufRO(p.pos_addr).v[0] : p.dst_pos0;
+
+    uint64_t dim_b2 = uint64_t(dim) * 2UL;
+    U16BufRO x = U16BufRO(p.x_addr + uint64_t(s) * dim_b2);
+    U16BufRO w = U16BufRO(p.w_addr);
+    U16BufRO b = U16BufRO(p.b_addr);
+    U16BufWO out_b = U16BufWO(p.out_addr + uint64_t(pos0 + s) * dim_b2);
+
+    float sum = 0.0;
+    for (uint i = tid; i < dim; i += 256u) {
+        sum += bf16_to_f32(x.v[i]);
+    }
+    sum = sg_sum(sum);
+    if (lane == 0u) s_sum[sg] = sum;
+    barrier();
+
+    if (tid == 0u) {
+        float tot = (s_sum[0] + s_sum[1]) + (s_sum[2] + s_sum[3])
+                  + (s_sum[4] + s_sum[5]) + (s_sum[6] + s_sum[7]);
+        s_sum[0] = tot / float(dim);
+    }
+    barrier();
+    float mean = s_sum[0];
+
+    float var = 0.0;
+    for (uint i = tid; i < dim; i += 256u) {
+        float d = bf16_to_f32(x.v[i]) - mean;
+        var = fma(d, d, var);
+    }
+    var = sg_sum(var);
+    if (lane == 0u) s_sq[sg] = var;
+    barrier();
+
+    if (tid == 0u) {
+        float tot = (s_sq[0] + s_sq[1]) + (s_sq[2] + s_sq[3])
+                  + (s_sq[4] + s_sq[5]) + (s_sq[6] + s_sq[7]);
+        s_sq[0] = inversesqrt(tot / float(dim) + p.eps);
+    }
+    barrier();
+    float inv_std = s_sq[0];
+
+    for (uint i = tid; i < dim; i += 256u) {
+        float v = (bf16_to_f32(x.v[i]) - mean) * inv_std;
+        out_b.v[i] = f32_to_bf16(fma(v, bf16_to_f32(w.v[i]), bf16_to_f32(b.v[i])));
+    }
+}

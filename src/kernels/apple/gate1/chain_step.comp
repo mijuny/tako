@@ -1,0 +1,22 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf {
+    uint v[];
+};
+
+layout(push_constant) uniform Args {
+    uint64_t buf_addr;
+    uint add_val;
+    uint pad0;
+} args;
+
+void main() {
+    if (gl_GlobalInvocationID.x == 0u) {
+        U32Buf b = U32Buf(args.buf_addr);
+        b.v[0] = b.v[0] + args.add_val;
+    }
+}

@@ -390,7 +390,7 @@ const PleMmapTable = struct {
 
         const eos = EOS_TOKEN_ID;
         const ws = self.weight_scale;
-        const page_sz: usize = 4096;
+        const page_sz: usize = std.heap.pageSize();
         const page_mask: usize = ~(page_sz - 1);
 
         var coords_sid: [MAX_BATCH][PLE_HEADS]u16 = undefined;

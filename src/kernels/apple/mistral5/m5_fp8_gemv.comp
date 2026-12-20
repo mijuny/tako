@@ -1,0 +1,147 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 6. Block-32 OCP FP8 E4M3FN + UE8M0 Coalesced GEMV (ZERO SMEM, ZERO branches!)
+//    Uses HW unpackHalf2x16 FP8 decode (2 weights/op) + 128-bit uvec4 X & W loads:
+//    - K <= 1024: 16 lanes/row x 4 rows/WG (K=768 -> 48 uvec4 / 16 = 3 exact iters, 0 idle lanes!)
+//    - K >  1024: 2 subgroups x 2 rows/subgroup = 4 rows/WG (2x less X traffic & BF16 unpack!)
+//    Grid: (ceil(M/4), S, 1), Block: (64, 1, 1)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;
+    uint64_t w_addr;
+    uint64_t s_addr;
+    uint64_t y_addr;
+    uint64_t extra_addr;
+    uint M;
+    uint K;
+    uint S;
+    uint out_mode;
+} p;
+
+void emit_out(uint batch, uint row, float acc) {
+    uint64_t idx = uint64_t(batch) * uint64_t(p.M) + uint64_t(row);
+    if (p.out_mode == 0u) {
+        U16BufWO(p.y_addr + idx * 2UL).v[0] = f32_to_bf16(acc);
+    } else if (p.out_mode == 1u) {
+        U16BufWO(p.y_addr + idx * 2UL).v[0] = f32_to_bf16(squared_relu_clamp16(acc));
+    } else if (p.out_mode == 2u || p.out_mode == 5u) {
+        F32BufWO(p.y_addr + idx * 4UL).v[0] = acc;
+    } else {
+        float ex = bf16_to_f32(U16BufRO(p.extra_addr + idx * 2UL).v[0]);
+        U16BufWO(p.y_addr + idx * 2UL).v[0] = f32_to_bf16(acc + ex);
+    }
+}
+
+void main() {
+    if (p.out_mode == 5u && p.extra_addr != 0UL && UintBufRO(p.extra_addr).v[0] != 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint batch = gl_WorkGroupID.y;
+    if (batch >= p.S) return;
+
+    uint v4w_per_row = p.K >> 4u;
+    uint n_blk = p.K >> 5u;
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr + uint64_t(batch) * uint64_t(p.K) * 2UL);
+
+    if (p.K <= 1024u) {
+        uint local_row = tid >> 4u;
+        uint lane16 = tid & 15u;
+        uint row = gl_WorkGroupID.x * 4u + local_row;
+        if (row >= p.M) return;
+
+        Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr + uint64_t(row) * uint64_t(p.K));
+        U8BufRO sc_row = U8BufRO(p.s_addr + uint64_t(row) * uint64_t(n_blk));
+
+        float acc = 0.0;
+        for (uint vi = lane16; vi < v4w_per_row; vi += 16u) {
+            uvec4 w = w_v4.v[vi];
+            float sc = ue8m0_to_f32(uint(sc_row.v[vi >> 1u]));
+            float d0;
+            {
+                uvec4 xa = x_v4.v[vi * 2u];
+                d0 = dot8_f32_fp8_scaled(
+                    uintBitsToFloat(xa.x << 16u), uintBitsToFloat(xa.x & 0xffff0000u),
+                    uintBitsToFloat(xa.y << 16u), uintBitsToFloat(xa.y & 0xffff0000u),
+                    uintBitsToFloat(xa.z << 16u), uintBitsToFloat(xa.z & 0xffff0000u),
+                    uintBitsToFloat(xa.w << 16u), uintBitsToFloat(xa.w & 0xffff0000u),
+                    w.x, w.y);
+            }
+            {
+                uvec4 xb = x_v4.v[vi * 2u + 1u];
+                d0 += dot8_f32_fp8_scaled(
+                    uintBitsToFloat(xb.x << 16u), uintBitsToFloat(xb.x & 0xffff0000u),
+                    uintBitsToFloat(xb.y << 16u), uintBitsToFloat(xb.y & 0xffff0000u),
+                    uintBitsToFloat(xb.z << 16u), uintBitsToFloat(xb.z & 0xffff0000u),
+                    uintBitsToFloat(xb.w << 16u), uintBitsToFloat(xb.w & 0xffff0000u),
+                    w.z, w.w);
+            }
+            acc = fma(d0 * 256.0, sc, acc);
+        }
+        acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+        if (lane16 == 0u) emit_out(batch, row, acc);
+        return;
+    }
+
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row0 = gl_WorkGroupID.x * 4u + sg * 2u;
+    uint row1 = row0 + 1u;
+    if (row0 >= p.M) return;
+    bool has1 = (row1 < p.M);
+
+    Uvec4BufRO w0_v4 = Uvec4BufRO(p.w_addr + uint64_t(row0) * uint64_t(p.K));
+    U8BufRO sc0_row = U8BufRO(p.s_addr + uint64_t(row0) * uint64_t(n_blk));
+    Uvec4BufRO w1_v4 = Uvec4BufRO(p.w_addr + uint64_t(has1 ? row1 : row0) * uint64_t(p.K));
+    U8BufRO sc1_row = U8BufRO(p.s_addr + uint64_t(has1 ? row1 : row0) * uint64_t(n_blk));
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    for (uint vi = lane; vi < v4w_per_row; vi += 32u) {
+        uvec4 w0 = w0_v4.v[vi];
+        uvec4 w1 = w1_v4.v[vi];
+        float sc0 = ue8m0_to_f32(uint(sc0_row.v[vi >> 1u]));
+        float sc1 = ue8m0_to_f32(uint(sc1_row.v[vi >> 1u]));
+
+        float d0a, d1a;
+        {
+            uvec4 xa = x_v4.v[vi * 2u];
+            float x0 = uintBitsToFloat(xa.x << 16u);
+            float x1 = uintBitsToFloat(xa.x & 0xffff0000u);
+            float x2 = uintBitsToFloat(xa.y << 16u);
+            float x3 = uintBitsToFloat(xa.y & 0xffff0000u);
+            float x4 = uintBitsToFloat(xa.z << 16u);
+            float x5 = uintBitsToFloat(xa.z & 0xffff0000u);
+            float x6 = uintBitsToFloat(xa.w << 16u);
+            float x7 = uintBitsToFloat(xa.w & 0xffff0000u);
+            d0a = dot8_f32_fp8_scaled(x0, x1, x2, x3, x4, x5, x6, x7, w0.x, w0.y);
+            d1a = dot8_f32_fp8_scaled(x0, x1, x2, x3, x4, x5, x6, x7, w1.x, w1.y);
+        }
+        {
+            uvec4 xb = x_v4.v[vi * 2u + 1u];
+            float x0 = uintBitsToFloat(xb.x << 16u);
+            float x1 = uintBitsToFloat(xb.x & 0xffff0000u);
+            float x2 = uintBitsToFloat(xb.y << 16u);
+            float x3 = uintBitsToFloat(xb.y & 0xffff0000u);
+            float x4 = uintBitsToFloat(xb.z << 16u);
+            float x5 = uintBitsToFloat(xb.z & 0xffff0000u);
+            float x6 = uintBitsToFloat(xb.w << 16u);
+            float x7 = uintBitsToFloat(xb.w & 0xffff0000u);
+            float d0b = dot8_f32_fp8_scaled(x0, x1, x2, x3, x4, x5, x6, x7, w0.z, w0.w);
+            float d1b = dot8_f32_fp8_scaled(x0, x1, x2, x3, x4, x5, x6, x7, w1.z, w1.w);
+            acc0 = fma((d0a + d0b) * 256.0, sc0, acc0);
+            acc1 = fma((d1a + d1b) * 256.0, sc1, acc1);
+        }
+    }
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+
+    if (lane == 0u) {
+        emit_out(batch, row0, acc0);
+        if (has1) emit_out(batch, row1, acc1);
+    }
+}

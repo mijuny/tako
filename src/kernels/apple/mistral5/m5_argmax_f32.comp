@@ -1,0 +1,88 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 21. Exact FP32 Argmax (2-phase for vocab_size=262144)
+//     Pass num_wgs_x explicitly (AGX hardware has no gl_NumWorkGroups).
+//     Phase 0: Grid (256, 1, 1), Block (256, 1, 1)
+//     Phase 1: Grid (1, 1, 1),   Block (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t logits_f32;
+    uint64_t part_val_addr;
+    uint64_t part_idx_addr;
+    uint64_t out_tok_addr;
+    uint64_t out_val_addr;
+    uint64_t cand_cnt_addr;
+    uint64_t guard_addr; // Optional U32*: if non-zero and *guard_addr == 0, skip immediately!
+    uint vocab_size;
+    uint phase;
+    uint num_wgs_x;
+    uint _pad0;
+} p;
+
+shared float s_v[8];
+shared uint s_i[8];
+
+void main() {
+    if (p.guard_addr != 0UL && UintBufRO(p.guard_addr).v[0] == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    float best_v = -3.402823466e+38;
+    uint best_i = 0xffffffffu;
+
+    if (p.phase == 0u) {
+        F32BufRO logits = F32BufRO(p.logits_f32);
+        uint stride = p.num_wgs_x * 256u;
+        for (uint i = gl_WorkGroupID.x * 256u + tid; i < p.vocab_size; i += stride) {
+            float v = logits.v[i];
+            if (!isnan(v) && (best_i == 0xffffffffu || v > best_v || (v == best_v && i < best_i))) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    } else {
+        if (tid < p.num_wgs_x) {
+            best_v = F32BufRO(p.part_val_addr).v[tid];
+            best_i = UintBufRO(p.part_idx_addr).v[tid];
+        }
+    }
+
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = subgroupShuffleXor(best_v, off);
+        uint oi = subgroupShuffleXor(best_i, off);
+        if (oi != 0xffffffffu && (best_i == 0xffffffffu || ov > best_v || (ov == best_v && oi < best_i))) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0u) {
+        s_v[sg] = best_v;
+        s_i[sg] = best_i;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float gv = s_v[0];
+        uint gi = s_i[0];
+        for (uint w = 1u; w < 8u; ++w) {
+            uint wi = s_i[w];
+            float wv = s_v[w];
+            if (wi != 0xffffffffu && (gi == 0xffffffffu || wv > gv || (wv == gv && wi < gi))) {
+                gv = wv;
+                gi = wi;
+            }
+        }
+        if (p.phase == 0u) {
+            F32BufWO(p.part_val_addr).v[gl_WorkGroupID.x] = gv;
+            UintBufWO(p.part_idx_addr).v[gl_WorkGroupID.x] = gi;
+        } else {
+            UintBufWO(p.out_tok_addr).v[0] = gi;
+            F32BufWO(p.out_val_addr).v[0] = gv;
+            if (p.cand_cnt_addr != 0UL) UintBufWO(p.cand_cnt_addr).v[0] = 0u;
+        }
+    }
+}

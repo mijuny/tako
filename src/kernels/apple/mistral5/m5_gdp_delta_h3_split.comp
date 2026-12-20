@@ -1,0 +1,165 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 30. Split 4-WG/Head (96 WGs = 2 WGs/core!) Gated DeltaProduct Prefill w/ 4-Token SMEM Prefetch
+//     256 threads = 8 subgroups x 2 rows/SG = 16 disjoint state rows per WG (q_idx = gl_WorkGroupID.y in 0..3).
+//     All 8 SGs load 4 tokens in parallel (0 idle SGs!), 2 barriers per 4 tokens (4x fewer barriers!),
+//     9,280 B SMEM (2 WGs/core = 16 warps/core!), <= 80 GPRs, 0 spills, 0-ULP bit-identical!
+//     Writes gated FP32 yg[S, 24, 64] for bit-exact m5_gdp_norm_out post-pass.
+//     Grid: (24, 4, 1), Block: (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;         // BF16 [S, 24, 128]
+    uint64_t k_addr;         // BF16 [S, 24, 3, 128]
+    uint64_t v_addr;         // BF16 [S, 24, 3, 64]
+    uint64_t beta_addr;      // F32  [S, 24, 3]
+    uint64_t decay_addr;     // F32  [S, 24]
+    uint64_t neg_exp_a_addr; // F32  [24]
+    uint64_t dt_bias_addr;   // F32  [24]
+    uint64_t z_addr;         // BF16 [S, 24, 64]
+    uint64_t o_norm_addr;    // BF16 [24, 64] (unused here; consumed by m5_gdp_norm_out)
+    uint64_t state_addr;     // F32  [24, 64, 128]
+    uint64_t yg_addr;        // F32  [S, 24, 64]
+    uint S;
+    float norm_eps;
+    uint64_t state_out_addr;
+    uint64_t state_keep1_addr;
+    uint64_t state_keep2_addr;
+    uint64_t state_keep3_addr;
+} p;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4BufRW {
+    vec4 v[];
+};
+
+shared vec4 s_k0[4][32];   // 2048 B
+shared vec4 s_k1[4][32];   // 2048 B
+shared vec4 s_k2[4][32];   // 2048 B
+shared vec4 s_q[4][32];    // 2048 B
+shared float s_v0[4][16];  //  256 B (only this quarter's 16 rows)
+shared float s_v1[4][16];  //  256 B
+shared float s_v2[4][16];  //  256 B
+shared float s_z[4][16];   //  256 B
+shared float s_meta[4][4]; //   64 B -> Total = 9,280 B
+
+vec4 load_bf16_vec4(uint64_t addr, uint lane) {
+    uvec2 u = Uvec2BufRO(addr).v[lane];
+    return vec4(
+        uintBitsToFloat(u.x << 16u),
+        uintBitsToFloat(u.x & 0xffff0000u),
+        uintBitsToFloat(u.y << 16u),
+        uintBitsToFloat(u.y & 0xffff0000u)
+    );
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint q_idx = gl_WorkGroupID.y; // 0..3
+    if (h >= 24u || q_idx >= 4u) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;   // 0..7
+    uint lane = tid & 31u; // 0..31
+
+    uint row_base = q_idx * 16u;
+    uint j_loc = sg * 2u;       // 0..14
+    uint j0 = row_base + j_loc; // 0..62
+
+    uint64_t head_st_va = p.state_addr + uint64_t(h) * 64UL * 128UL * 4UL;
+    vec4 r0 = Vec4BufRW(head_st_va + uint64_t(j0 + 0u) * 512UL).v[lane];
+    vec4 r1 = Vec4BufRW(head_st_va + uint64_t(j0 + 1u) * 512UL).v[lane];
+
+    float neg_exp_a = F32BufRO(p.neg_exp_a_addr).v[h];
+    float dt_b = F32BufRO(p.dt_bias_addr).v[h];
+    const float INV_SQRT_128 = 0.08838834764831845;
+
+    for (uint base = 0u; base < p.S; base += 4u) {
+        uint cnt = min(4u, p.S - base);
+        uint t_off = sg >> 1u; // 0..3 (2 SGs per token across all 8 SGs!)
+        uint sub = sg & 1u;
+        if (t_off < cnt) {
+            uint tok = base + t_off;
+            if (sub == 0u) {
+                uint64_t k0_base = p.k_addr + (((uint64_t(tok) * 24UL + uint64_t(h)) * 3UL + 0UL) * 128UL) * 2UL;
+                vec4 kv0 = load_bf16_vec4(k0_base, lane);
+                s_k0[t_off][lane] = kv0 * inversesqrt(subgroupAdd(dot(kv0, kv0)) + 1e-6);
+
+                vec4 kv1 = load_bf16_vec4(k0_base + 256UL, lane);
+                s_k1[t_off][lane] = kv1 * inversesqrt(subgroupAdd(dot(kv1, kv1)) + 1e-6);
+
+                if (lane < 16u) {
+                    uint64_t v_base = p.v_addr + (((uint64_t(tok) * 24UL + uint64_t(h)) * 3UL) * 64UL) * 2UL;
+                    U16BufRO vb = U16BufRO(v_base);
+                    s_v0[t_off][lane] = bf16_to_f32(vb.v[row_base + lane]);
+                    s_v1[t_off][lane] = bf16_to_f32(vb.v[64u + row_base + lane]);
+                    s_v2[t_off][lane] = bf16_to_f32(vb.v[128u + row_base + lane]);
+                }
+            } else {
+                uint64_t k2_base = p.k_addr + (((uint64_t(tok) * 24UL + uint64_t(h)) * 3UL + 2UL) * 128UL) * 2UL;
+                vec4 kv2 = load_bf16_vec4(k2_base, lane);
+                s_k2[t_off][lane] = kv2 * inversesqrt(subgroupAdd(dot(kv2, kv2)) + 1e-6);
+
+                uint64_t q_base = p.q_addr + ((uint64_t(tok) * 24UL + uint64_t(h)) * 128UL) * 2UL;
+                vec4 qv = load_bf16_vec4(q_base, lane);
+                s_q[t_off][lane] = qv * (inversesqrt(subgroupAdd(dot(qv, qv)) + 1e-6) * INV_SQRT_128);
+
+                if (lane < 16u) {
+                    uint64_t z_base = p.z_addr + ((uint64_t(tok) * 24UL + uint64_t(h)) * 64UL) * 2UL;
+                    s_z[t_off][lane] = bf16_to_f32(U16BufRO(z_base).v[row_base + lane]);
+                }
+                if (lane < 3u) {
+                    uint64_t bo = (((uint64_t(tok) * 24UL + uint64_t(h)) * 3UL + uint64_t(lane)) * 4UL);
+                    s_meta[t_off][lane] = 1.0 / (1.0 + exp(-F32BufRO(p.beta_addr + bo).v[0]));
+                } else if (lane == 3u) {
+                    float gr = F32BufRO(p.decay_addr + (uint64_t(tok) * 24UL + uint64_t(h)) * 4UL).v[0];
+                    s_meta[t_off][3] = exp(neg_exp_a * softplus_f32(gr + dt_b));
+                }
+            }
+        }
+        barrier();
+
+        for (uint t = 0u; t < cnt; ++t) {
+            uint tok = base + t;
+            float decay = s_meta[t][3];
+            r0 *= decay;
+            r1 *= decay;
+            {
+                vec4 k = s_k0[t][lane];
+                float b = s_meta[t][0];
+                r0 = fma(vec4(b * (s_v0[t][j_loc + 0u] - subgroupAdd(dot(r0, k)))), k, r0);
+                r1 = fma(vec4(b * (s_v0[t][j_loc + 1u] - subgroupAdd(dot(r1, k)))), k, r1);
+            }
+            {
+                vec4 k = s_k1[t][lane];
+                float b = s_meta[t][1];
+                r0 = fma(vec4(b * (s_v1[t][j_loc + 0u] - subgroupAdd(dot(r0, k)))), k, r0);
+                r1 = fma(vec4(b * (s_v1[t][j_loc + 1u] - subgroupAdd(dot(r1, k)))), k, r1);
+            }
+            {
+                vec4 k = s_k2[t][lane];
+                float b = s_meta[t][2];
+                r0 = fma(vec4(b * (s_v2[t][j_loc + 0u] - subgroupAdd(dot(r0, k)))), k, r0);
+                r1 = fma(vec4(b * (s_v2[t][j_loc + 1u] - subgroupAdd(dot(r1, k)))), k, r1);
+            }
+            {
+                vec4 q = s_q[t][lane];
+                float y0 = subgroupAdd(dot(r0, q));
+                float y1 = subgroupAdd(dot(r1, q));
+                if (lane == 0u) {
+                    uint64_t yg_base = p.yg_addr + ((uint64_t(tok) * 24UL + uint64_t(h)) * 64UL + uint64_t(j0)) * 4UL;
+                    F32BufWO ygb = F32BufWO(yg_base);
+                    ygb.v[0] = y0 * silu_f32(s_z[t][j_loc + 0u]);
+                    ygb.v[1] = y1 * silu_f32(s_z[t][j_loc + 1u]);
+                }
+            }
+        }
+        barrier(); // Consume all 4 staged tokens before next group overwrites shared storage
+    }
+
+    uint64_t out_st_base = (p.state_out_addr != 0UL) ? p.state_out_addr : p.state_addr;
+    uint64_t out_st_head = out_st_base + uint64_t(h) * 32768UL + uint64_t(j0) * 512UL;
+    Vec4BufRW(out_st_head +   0UL).v[lane] = r0;
+    Vec4BufRW(out_st_head + 512UL).v[lane] = r1;
+}

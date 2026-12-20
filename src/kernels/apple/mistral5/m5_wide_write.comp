@@ -1,0 +1,53 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 3. Wide Residual Write (mode 0 = 3-stream wide write, mode 1 = 1-stream residual add)
+//    Grid: (S, 1, 1), Block: (256, 1, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t streams_addr;
+    uint64_t update1_addr;
+    uint64_t update2_addr;
+    float w0;
+    float w1;
+    float w2;
+    float ret0;
+    float ret1;
+    float ret2;
+    uint dim;
+    uint mode;
+} p;
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint dim = p.dim;
+    bool has_u2 = (p.update2_addr != 0UL);
+    uint64_t dim_b2 = uint64_t(dim) * 2UL;
+
+    U16BufRO u1 = U16BufRO(p.update1_addr + uint64_t(s) * dim_b2);
+    U16BufRO u2 = U16BufRO(p.update2_addr + uint64_t(s) * dim_b2);
+
+    if (p.mode == 0u) {
+        uint64_t st_s = p.streams_addr + uint64_t(s) * 3UL * dim_b2;
+        U16BufRW s0 = U16BufRW(st_s);
+        U16BufRW s1 = U16BufRW(st_s + dim_b2);
+        U16BufRW s2 = U16BufRW(st_s + dim_b2 * 2UL);
+        for (uint i = tid; i < dim; i += 256u) {
+            float u = bf16_to_f32(u1.v[i]);
+            if (has_u2) u += bf16_to_f32(u2.v[i]);
+            s0.v[i] = f32_to_bf16(fma(u, p.w0, bf16_to_f32(s0.v[i]) * p.ret0));
+            s1.v[i] = f32_to_bf16(fma(u, p.w1, bf16_to_f32(s1.v[i]) * p.ret1));
+            s2.v[i] = f32_to_bf16(fma(u, p.w2, bf16_to_f32(s2.v[i]) * p.ret2));
+        }
+    } else {
+        U16BufRW dst = U16BufRW(p.streams_addr + uint64_t(s) * dim_b2);
+        for (uint i = tid; i < dim; i += 256u) {
+            float u = bf16_to_f32(u1.v[i]);
+            if (has_u2) u += bf16_to_f32(u2.v[i]);
+            dst.v[i] = f32_to_bf16(bf16_to_f32(dst.v[i]) + u);
+        }
+    }
+}

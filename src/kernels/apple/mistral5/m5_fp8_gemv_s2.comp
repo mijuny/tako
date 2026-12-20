@@ -1,0 +1,121 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "m5_common.glsl"
+
+// 24a. 2-Row/Subgroup Ultra-Low-GPR Block-32 FP8 GEMV specialized for S == 2!
+//      Uses 64-bit uvec2 W loads (256B coalesced/warp!) + 128-bit uvec4 X loads:
+//      - Halves L1D X-bandwidth & BF16 unpack (loads x0, x1 once for row0 + row1)
+//      - Halves UMA W-bandwidth (loads w0, w1 once for batch 0 + batch 1)
+//      - Keeps GPRs <= 80 for MAX Apple G13D occupancy!
+//      Grid: (ceil(M/4), 1, 1), Block: (64, 1, 1)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;
+    uint64_t w_addr;
+    uint64_t s_addr;
+    uint64_t y_addr;
+    uint64_t extra_addr;
+    uint M;
+    uint K;
+    uint S;        // 2
+    uint out_mode; // 0=BF16, 1=SquaredReLU, 2=F32, 3=BF16+extra
+} p;
+
+void emit_out(uint batch, uint row, float acc) {
+    uint64_t idx = uint64_t(batch) * uint64_t(p.M) + uint64_t(row);
+    if (p.out_mode == 0u) {
+        U16BufWO(p.y_addr + idx * 2UL).v[0] = f32_to_bf16(acc);
+    } else if (p.out_mode == 1u) {
+        U16BufWO(p.y_addr + idx * 2UL).v[0] = f32_to_bf16(squared_relu_clamp16(acc));
+    } else if (p.out_mode == 2u || p.out_mode == 5u) {
+        F32BufWO(p.y_addr + idx * 4UL).v[0] = acc;
+    } else {
+        float ex = bf16_to_f32(U16BufRO(p.extra_addr + idx * 2UL).v[0]);
+        U16BufWO(p.y_addr + idx * 2UL).v[0] = f32_to_bf16(acc + ex);
+    }
+}
+
+void main() {
+    if (p.out_mode == 5u && p.extra_addr != 0UL && UintBufRO(p.extra_addr).v[0] != 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row0 = gl_WorkGroupID.x * 4u + sg * 2u;
+    uint row1 = row0 + 1u;
+    if (row0 >= p.M) return;
+    bool has1 = (row1 < p.M);
+
+    uint v2w_per_row = p.K >> 3u;
+    uint n_blk = p.K >> 5u;
+    uint64_t x_stride = uint64_t(p.K) * 2UL;
+
+    Uvec2BufRO w0_v2 = Uvec2BufRO(p.w_addr + uint64_t(row0) * uint64_t(p.K));
+    U8BufRO sc0_row = U8BufRO(p.s_addr + uint64_t(row0) * uint64_t(n_blk));
+    Uvec2BufRO w1_v2 = Uvec2BufRO(p.w_addr + uint64_t(has1 ? row1 : row0) * uint64_t(p.K));
+    U8BufRO sc1_row = U8BufRO(p.s_addr + uint64_t(has1 ? row1 : row0) * uint64_t(n_blk));
+    Uvec4BufRO x0_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO x1_v4 = Uvec4BufRO(p.x_addr + x_stride);
+
+    float a00 = 0.0, a01 = 0.0;
+    float a10 = 0.0, a11 = 0.0;
+
+    for (uint vi = lane; vi < v2w_per_row; vi += 32u) {
+        uvec2 w0 = w0_v2.v[vi];
+        uvec2 w1 = w1_v2.v[vi];
+        uvec4 x0 = x0_v4.v[vi];
+        uvec4 x1 = x1_v4.v[vi];
+        uint bi = vi >> 2u;
+        float sc0 = ue8m0_to_f32(uint(sc0_row.v[bi])) * 256.0;
+        float sc1 = ue8m0_to_f32(uint(sc1_row.v[bi])) * 256.0;
+
+        vec2 w0a02 = unpackHalf2x16(((w0.x & 0x00800080u) << 8u) + ((w0.x & 0x007f007fu) << 7u));
+        vec2 w0a13 = unpackHalf2x16((w0.x & 0x80008000u) + ((w0.x & 0x7f007f00u) >> 1u));
+        vec2 w0b02 = unpackHalf2x16(((w0.y & 0x00800080u) << 8u) + ((w0.y & 0x007f007fu) << 7u));
+        vec2 w0b13 = unpackHalf2x16((w0.y & 0x80008000u) + ((w0.y & 0x7f007f00u) >> 1u));
+
+        vec2 w1a02 = unpackHalf2x16(((w1.x & 0x00800080u) << 8u) + ((w1.x & 0x007f007fu) << 7u));
+        vec2 w1a13 = unpackHalf2x16((w1.x & 0x80008000u) + ((w1.x & 0x7f007f00u) >> 1u));
+        vec2 w1b02 = unpackHalf2x16(((w1.y & 0x00800080u) << 8u) + ((w1.y & 0x007f007fu) << 7u));
+        vec2 w1b13 = unpackHalf2x16((w1.y & 0x80008000u) + ((w1.y & 0x7f007f00u) >> 1u));
+
+        {
+            float p0 = uintBitsToFloat(x0.x << 16u), p1 = uintBitsToFloat(x0.x & 0xffff0000u);
+            float p2 = uintBitsToFloat(x0.y << 16u), p3 = uintBitsToFloat(x0.y & 0xffff0000u);
+            float p4 = uintBitsToFloat(x0.z << 16u), p5 = uintBitsToFloat(x0.z & 0xffff0000u);
+            float p6 = uintBitsToFloat(x0.w << 16u), p7 = uintBitsToFloat(x0.w & 0xffff0000u);
+            float d0 = fma(p0, w0a02.x, fma(p1, w0a13.x, fma(p2, w0a02.y, p3 * w0a13.y)));
+            d0 = fma(p4, w0b02.x, fma(p5, w0b13.x, fma(p6, w0b02.y, fma(p7, w0b13.y, d0))));
+            float d1 = fma(p0, w1a02.x, fma(p1, w1a13.x, fma(p2, w1a02.y, p3 * w1a13.y)));
+            d1 = fma(p4, w1b02.x, fma(p5, w1b13.x, fma(p6, w1b02.y, fma(p7, w1b13.y, d1))));
+            a00 = fma(d0, sc0, a00);
+            a01 = fma(d1, sc1, a01);
+        }
+        {
+            float p0 = uintBitsToFloat(x1.x << 16u), p1 = uintBitsToFloat(x1.x & 0xffff0000u);
+            float p2 = uintBitsToFloat(x1.y << 16u), p3 = uintBitsToFloat(x1.y & 0xffff0000u);
+            float p4 = uintBitsToFloat(x1.z << 16u), p5 = uintBitsToFloat(x1.z & 0xffff0000u);
+            float p6 = uintBitsToFloat(x1.w << 16u), p7 = uintBitsToFloat(x1.w & 0xffff0000u);
+            float d0 = fma(p0, w0a02.x, fma(p1, w0a13.x, fma(p2, w0a02.y, p3 * w0a13.y)));
+            d0 = fma(p4, w0b02.x, fma(p5, w0b13.x, fma(p6, w0b02.y, fma(p7, w0b13.y, d0))));
+            float d1 = fma(p0, w1a02.x, fma(p1, w1a13.x, fma(p2, w1a02.y, p3 * w1a13.y)));
+            d1 = fma(p4, w1b02.x, fma(p5, w1b13.x, fma(p6, w1b02.y, fma(p7, w1b13.y, d1))));
+            a10 = fma(d0, sc0, a10);
+            a11 = fma(d1, sc1, a11);
+        }
+    }
+
+    a00 = subgroupAdd(a00);
+    a01 = subgroupAdd(a01);
+    a10 = subgroupAdd(a10);
+    a11 = subgroupAdd(a11);
+
+    if (lane == 0u) {
+        emit_out(0u, row0, a00);
+        emit_out(1u, row0, a10);
+        if (has1) {
+            emit_out(0u, row1, a01);
+            emit_out(1u, row1, a11);
+        }
+    }
+}

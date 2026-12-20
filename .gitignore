@@ -4,3 +4,4 @@ zig-out/
 *.nano
 *.tmp
 /tests/fixtures/
+tools/agx_aot_compile/agx_aot_compile

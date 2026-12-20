@@ -8,6 +8,7 @@ const amd_topo = @import("hal/amd/topology.zig");
 const amd_hsaco = @import("hal/amd/hsaco.zig");
 const amd_kfd = @import("hal/amd/kfd.zig");
 const amd_replay = @import("hal/amd/replay.zig");
+const capabilities = @import("hal/capabilities.zig");
 const kabi = @import("kernels/abi.zig");
 const qwen4_amd = @import("models/qwen4_amd.zig");
 const tokenizer = @import("tokenizer.zig");
@@ -181,7 +182,7 @@ pub fn cmdAmdLaunchTest(gpu_selector: ?[]const u8) !void {
         sb[i] = @as(f32, @floatFromInt((i * 7) & 511)) * 0.25;
         so[i] = -999.0;
     }
-    asm volatile ("sfence" ::: .{ .memory = true });
+    capabilities.cpuStoreFence();
 
     const args = VecAddArgs{
         .a_addr = buf_a.gpu_va,
@@ -209,7 +210,7 @@ pub fn cmdAmdLaunchTest(gpu_selector: ?[]const u8) !void {
     try dev.queue.waitSignalZero(0, 2_000_000_000);
     const dt_us = @as(f64, @floatFromInt(nowNs() - t0)) / 1e3;
 
-    asm volatile ("lfence" ::: .{ .memory = true });
+    capabilities.cpuLoadFence();
     var mismatches: usize = 0;
     for (0..N) |i| {
         const exp = sa[i] + sb[i];
@@ -223,7 +224,7 @@ pub fn cmdAmdLaunchTest(gpu_selector: ?[]const u8) !void {
     const cnt = cnt_buf.sliceAs(u32).?;
     cnt[0] = 0;
     cnt[1] = 0;
-    asm volatile ("sfence" ::: .{ .memory = true });
+    capabilities.cpuStoreFence();
 
     const wave_steps: u32 = 2500;
     const total_steps: u32 = wave_steps * 2;
@@ -257,7 +258,7 @@ pub fn cmdAmdLaunchTest(gpu_selector: ?[]const u8) !void {
         total_gpu_ns += nowNs() - tc0;
     }
 
-    asm volatile ("lfence" ::: .{ .memory = true });
+    capabilities.cpuLoadFence();
     if (cnt[0] != total_steps or cnt[1] != 0) {
         std.debug.print("  [FAIL] chain ordering mismatch: cnt[0]={d} (expected {d}), err=0x{x}\n", .{ cnt[0], total_steps, cnt[1] });
         return error.BarrierOrderingFailed;
@@ -420,7 +421,7 @@ pub fn cmdAmdMembw(gpu_selector: ?[]const u8) !void {
         gtt_u32[idx] = v ^ 0x5555_AAAA;
         dst_u32[idx] = 0xDEAD_BEEF;
     }
-    asm volatile ("sfence" ::: .{ .memory = true });
+    capabilities.cpuStoreFence();
 
     const groups: u32 = 1024;
     const block: u16 = 256;
@@ -469,7 +470,7 @@ pub fn cmdAmdMembw(gpu_selector: ?[]const u8) !void {
     // Full changed-pattern checksum AFTER timing!
     src_u32[0] ^= 0x1234_5678;
     src_u32[src_u32.len - 1] ^= 0x8765_4321;
-    asm volatile ("sfence" ::: .{ .memory = true });
+    capabilities.cpuStoreFence();
     {
         try dev.queue.reserveBatch(1, 0, 0);
         const sig = try dev.queue.prepareSignal(0, 1);
@@ -477,7 +478,7 @@ pub fn cmdAmdMembw(gpu_selector: ?[]const u8) !void {
         try dev.queue.ringDoorbell(pkt);
         try dev.queue.waitSignalZero(0, 2_000_000_000);
     }
-    asm volatile ("lfence" ::: .{ .memory = true });
+    capabilities.cpuLoadFence();
     var mismatches: usize = 0;
     for (0..src_u32.len) |idx| {
         if (dst_u32[idx] != src_u32[idx]) mismatches += 1;
@@ -502,7 +503,7 @@ pub fn cmdAmdMembw(gpu_selector: ?[]const u8) !void {
         try dev.queue.waitSignalZero(0, 2_000_000_000);
         gtt_times[it] = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
     }
-    asm volatile ("lfence" ::: .{ .memory = true });
+    capabilities.cpuLoadFence();
     for (0..gtt_u32.len) |idx| {
         if (dst_u32[idx] != gtt_u32[idx]) return error.MembwVerifyMismatch;
     }
@@ -610,7 +611,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             const w: f32 = 0.75 + @as(f32, @floatFromInt(i % 23)) * 0.02;
             w16[i] = f32ToBf16(w);
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         const a = kabi.RmsNormArgs{
             .x_addr = buf_x.gpu_va,
@@ -621,7 +622,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             .flags = 0,
         };
         const us = try runSingleAmdKernel(&dev, k_rms, .{ S, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&a));
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         var max_err: f32 = 0.0;
         for (0..S) |s| {
             var sq: f32 = 0.0;
@@ -660,7 +661,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
                 b16[v * gpr + g] = f32ToBf16(-0.5 + @as(f32, @floatFromInt(g % 5)) * 0.1);
             }
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         const a = kabi.Qwen4EmbedAffine8Args{
             .w_addr = buf_w.gpu_va,
             .s_addr = buf_sb.gpu_va,
@@ -673,7 +674,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             .tile_count = 4,
         };
         const us = try runSingleAmdKernel(&dev, k_emb, .{ S, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&a));
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         var mismatches: usize = 0;
         for (0..S) |s| {
             const tok: usize = ids[s];
@@ -708,7 +709,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
                 b16[m * gpr + g] = f32ToBf16(-0.25 + @as(f32, @floatFromInt((m * 3 + g) % 7)) * 0.04);
             }
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         const a = kabi.Qwen4QmmAffine8Args{
             .x_addr = buf_x.gpu_va,
@@ -729,7 +730,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             const us = try runSingleAmdKernel(&dev, k_q8, .{ (M + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a));
             if (us < best_us) best_us = us;
         }
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
 
         var max_err: f32 = 0.0;
         for (0..64) |m_idx| {
@@ -763,7 +764,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         for (0..S_wmma * K) |i| {
             x16[i] = f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + 7) % 41)) - 20)) * 0.02);
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         var a_ref = a;
         a_ref.S = S_wmma;
@@ -778,7 +779,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             const us_w = try runSingleAmdKernel(&dev, k_q8w, .{ (M + 63) / 64, (S_wmma + 15) / 16, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a_wmma));
             if (us_w < best_wmma_us) best_wmma_us = us_w;
         }
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
 
         const y_wmma = buf_aux.sliceAs(u16).?;
         var max_wmma_diff: f32 = 0.0;
@@ -806,7 +807,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         const b16 = buf_sb.sliceAs(u16).?[M * gpr ..];
         const y16 = buf_y.sliceAs(u16).?;
         for (0..M * blk16 * 3) |i| w32[i] = @truncate((i *% 0x27d4_eb2d) ^ 0x1357_9bdf);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         const a = kabi.Qwen4QmmAffine6Args{
             .x_addr = buf_x.gpu_va,
@@ -825,7 +826,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             const us = try runSingleAmdKernel(&dev, k_q6, .{ (M + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a));
             if (us < best_us) best_us = us;
         }
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
 
         var max_err: f32 = 0.0;
         for (0..64) |m_idx| {
@@ -895,7 +896,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             sb16[us_off + i] = f32ToBf16(0.015 + @as(f32, @floatFromInt((i + 1) % 5)) * 0.004);
             sb16[ub_off + i] = f32ToBf16(-0.12 + @as(f32, @floatFromInt((i + 2) % 7)) * 0.02);
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         const gu = kabi.Qwen4MoeGateUpArgs{
             .x_addr = buf_x.gpu_va,
@@ -913,7 +914,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             .group_size = 64,
         };
         const us_gu = try runSingleAmdKernel(&dev, k_mgu, .{ H / 4, 8, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&gu));
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
 
         var max_err: f32 = 0.0;
         for (0..8) |ks| {
@@ -963,7 +964,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         for (0..8) |k| rw_f32[k] = 0.125;
         for (0..K) |m| sh_out16[m] = f32ToBf16(0.25);
         sh_eg16[0] = f32ToBf16(0.0); // sigmoid(0) = 0.5
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         const dn = kabi.Qwen4MoeDownFusedArgs{
             .mid_addr = buf_y.gpu_va,
@@ -980,7 +981,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             .K = H,
         };
         const us_dn = try runSingleAmdKernel(&dev, k_mdn, .{ K / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&dn));
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         const out16: [*]u16 = @ptrCast(@alignCast(buf_x.host_ptr.? + 65536));
         const gpr_dn = H / 64;
         var max_err_dn: f32 = 0.0;
@@ -1038,7 +1039,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
                 .db = buf_sb.gpu_va + gb_off * 2 + ex * exp_dn_sb_bytes,
             };
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         const gu_t = kabi.AmdMoeGateUpTierArgs{
             .x_addr = buf_x.gpu_va,
@@ -1066,7 +1067,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             .num_experts = E,
         };
         const us_dnt = try runSingleAmdKernel(&dev, k_mdn_t, .{ K / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&dn_t));
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
 
         const mid16_t: [*]const u16 = @ptrCast(@alignCast(buf_y.host_ptr.? + 65536));
         for (0..8 * H) |ii| {
@@ -1099,7 +1100,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             ab16[512 + h] = f32ToBf16(-2.0 + @as(f32, @floatFromInt(h % 4)) * 0.1);
             ab16[768 + h] = f32ToBf16(0.25);
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         const gd = kabi.Qwen4GdnDeltaArgs{
             .qkv_addr = buf_x.gpu_va,
@@ -1114,7 +1115,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             .flags = 3,
         };
         const us_gd = try runSingleAmdKernel(&dev, k_gdn, .{ 8, 32, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&gd));
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
 
         // Verify head hv=0, dv=0..3 across S=2 on CPU!
         var max_err_y: f32 = 0.0;
@@ -1165,10 +1166,10 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             b16[i] = one_bf;
             c32[i] = -1.0;
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         const wp = WmmaProbeArgs{ .a_addr = buf_x.gpu_va, .b_addr = buf_sb.gpu_va, .c_addr = buf_y.gpu_va };
         const us_w = try runSingleAmdKernel(&dev, k_wmma, .{ 1, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&wp));
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         var all_16 = true;
         for (0..256) |i| {
             if (c32[i] != 16.0) all_16 = false;
@@ -1180,9 +1181,9 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         @memset(b16[0..256], 0);
         a16[3 * 8 + 5] = f32ToBf16(2.0);
         b16[7 * 8 + 5] = f32ToBf16(3.0);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         _ = try runSingleAmdKernel(&dev, k_wmma, .{ 1, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&wp));
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         var hit_lane: usize = 999;
         var hit_idx: usize = 999;
         var hit_count: usize = 0;
@@ -1218,7 +1219,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         const wt32: [*]f32 = @ptrCast(@alignCast(buf_aux.host_ptr.? + 4096));
         for (0..S * D) |i| x16[i] = f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 11) % 31)) - 15)) * 0.03);
         for (0..NE * D) |i| w16[i] = f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + 5) % 37)) - 18)) * 0.02);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         const r0 = kabi.Qwen4MoeRouterArgs{
             .x_addr = buf_x.gpu_va,
@@ -1242,7 +1243,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             .phase = 1,
         };
         const us_r1 = try runSingleAmdKernel(&dev, k_rt, .{ (S + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&r1));
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
 
         // Verify token 0 logits & top-8 against CPU oracle + large-gap & NaN-row regression!
         var cpu_lg: [NE]f32 = undefined;
@@ -1266,9 +1267,9 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             lg32[e] = if (e == 255) 100.0 else @as(f32, @floatFromInt(e)) * 0.01;
             lg32[NE + e] = if (e == 17) std.math.nan(f32) else @as(f32, @floatFromInt(e)) * 0.01;
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         _ = try runSingleAmdKernel(&dev, k_rt, .{ 1, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&r1));
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
         for (0..8) |k| {
             if (idx32[k] != @as(u32, @intCast(255 - k))) return error.AmdRouterMismatch;
             if (idx32[8 + k] != @as(u32, @intCast(k)) or wt32[8 + k] != 0.0) return error.AmdRouterMismatch;
@@ -1293,7 +1294,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             kv_in16[65536 + d] = f32ToBf16(1.0);
             kv_in16[65792 + d] = f32ToBf16(1.0);
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         // KV cache in buf_w: k_cache @0 (2*64*256), v_cache @65536, k_sc @131072, v_sc @196608, q_out @262144
         const qkr = kabi.Qwen4AttnQkRopeQ8Args{
@@ -1340,7 +1341,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         _ = try runSingleAmdKernel(&dev, k_sdpa, .{ 2, S, 4 }, .{ 256, 1, 1 }, std.mem.asBytes(&sd1));
         sd1.phase = 2;
         const us_s2 = try runSingleAmdKernel(&dev, k_sdpa, .{ 16, S, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&sd1));
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
 
         const o_unsplit = buf_y.sliceAs(u16).?;
         const o_split: [*]const u16 = @ptrCast(@alignCast(buf_y.host_ptr.? + 1048576));
@@ -1390,7 +1391,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         lb16[123456] = f32ToBf16(12.5);
         lb16[77] = f32ToBf16(11.5);
         lb16[248319] = f32ToBf16(11.0);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         var am = kabi.Qwen4ArgmaxFastArgs{
             .logits_bf16 = buf_w.gpu_va,
@@ -1417,7 +1418,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             .delta = 2.0,
         };
         const us_cc = try runSingleAmdKernel(&dev, k_cc, .{ 64, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&cc));
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
 
         const out_tok: *const u32 = @ptrCast(@alignCast(buf_y.host_ptr.?));
         const out_val: *const f32 = @ptrCast(@alignCast(buf_y.host_ptr.? + 256));
@@ -1451,7 +1452,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
                 sb16[bi_off + m * gpr + g] = f32ToBf16(-0.2);
             }
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
 
         var g = amd_replay.AmdReplayGraph.init(gpa);
         errdefer {
@@ -1507,7 +1508,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             const us = @as(f64, @floatFromInt(nowNs() - t0)) / 1e3;
             if (us < best_us) best_us = us;
         }
-        asm volatile ("lfence" ::: .{ .memory = true });
+        capabilities.cpuLoadFence();
 
         // Verify argmax winner matches actual max in buf_y!
         const y16 = buf_y.sliceAs(u16).?;
@@ -1721,7 +1722,7 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
         var saved_dw: [4096]u8 = undefined;
         @memcpy(&saved_dw, rb_hp[dw_off .. dw_off + saved_dw.len]);
         @memset(rb_hp[dw_off .. dw_off + saved_dw.len], 0);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         try model.resetCache();
         var perturbed_diff = false;
         for (test_toks, 0..) |tok, idx| {
@@ -1731,7 +1732,7 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
             }
         }
         @memcpy(rb_hp[dw_off .. dw_off + saved_dw.len], &saved_dw);
-        asm volatile ("sfence" ::: .{ .memory = true });
+        capabilities.cpuStoreFence();
         if (!perturbed_diff) return error.AmdTierSwitchNotFalsifiable;
         std.debug.print("  [OK] tier falsifiability proof: perturbing relocated BO changed outputs as expected\n", .{});
     }

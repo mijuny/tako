@@ -217,10 +217,20 @@ pub const SafetensorsFile = struct {
         if (len < 65536) return;
         const off = @as(u64, self.data_base) + meta.data_start;
         if (comptime use_linux) {
+            // Drop process PTEs on strictly interior OS pages (16 KiB on aarch64, 4 KiB on x86_64)
+            // before fadvise so Linux immediately reclaims clean file pages during 50+ GiB UMA loads.
+            const pg: usize = std.heap.pageSize();
+            const base_addr = @intFromPtr(self.mapped.ptr);
+            const s_addr = std.mem.alignForward(usize, base_addr + @as(usize, @intCast(off)), pg);
+            const e_addr = std.mem.alignBackward(usize, base_addr + @as(usize, @intCast(off + len)), pg);
+            if (e_addr > s_addr) {
+                _ = linux.madvise(@ptrFromInt(s_addr), e_addr - s_addr, linux.MADV.DONTNEED);
+            }
             const POSIX_FADV_DONTNEED: usize = 4;
             _ = linux.fadvise(self.fd, @intCast(off), @intCast(len), POSIX_FADV_DONTNEED);
         } else {
-            _ = c.posix_fadvise(self.fd, @intCast(off), @intCast(len), c.POSIX_FADV_DONTNEED);
+            const POSIX_FADV_DONTNEED: c_int = 4;
+            _ = c.posix_fadvise(self.fd, @intCast(off), @intCast(len), POSIX_FADV_DONTNEED);
         }
     }
 
