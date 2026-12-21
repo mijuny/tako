@@ -16,6 +16,7 @@ const kabi = @import("../kernels/abi.zig");
 const safetensors = @import("../safetensors.zig");
 const weights_mod = @import("../weights.zig");
 const tako_cache = @import("../pack/tako_cache.zig");
+const tier_common = @import("expert_tier_common.zig");
 
 pub const NUM_EXPERTS: usize = tako_cache.NUM_EXPERTS; // 256
 pub const EXP_W_BYTES: u64 = tako_cache.EXP_W_BYTES;
@@ -24,32 +25,9 @@ pub const EXP_TOTAL_BYTES: u64 = tako_cache.EXP_TOTAL_BYTES; // 1,769,472 B (1.6
 pub const MAX_LAYERS: usize = 41; // 40 decoder layers + 1 MTP layer
 pub const MTP_SLOT_IDX: usize = 40;
 
-pub const SlotState = enum(u8) {
-    cold = 0,
-    loading = 1,
-    resident = 2,
-    retiring = 3,
-};
-
-pub const CacheSlot = struct {
-    slab_idx: u16 = 0,
-    slab_off: u64 = 0,
-    gpu_va: u64 = 0,
-    state: SlotState = .cold,
-    owner_layer: u16 = 0xFFFF,
-    owner_expert: u16 = 0xFFFF,
-};
-
-pub const TierStats = struct {
-    total_experts: u32 = 0,
-    vram_slots: u32 = 0,
-    vram_bytes: u64 = 0,
-    host_bytes: u64 = 0,
-    vram_hits: u64 = 0,
-    ram_hits: u64 = 0,
-    dma_promotions: u64 = 0,
-    cpu_experts: u64 = 0,
-};
+pub const SlotState = tier_common.SlotState;
+pub const CacheSlot = tier_common.CacheSlot;
+pub const TierStats = tier_common.TierStats;
 
 pub const NvExpertTierManager = struct {
     allocator: std.mem.Allocator,
@@ -127,38 +105,17 @@ pub const NvExpertTierManager = struct {
         const max_total_experts: u32 = @intCast(num_layers * NUM_EXPERTS);
         const affordable_slots: u32 = @intCast(@min(@as(u64, max_total_experts), vram_budget_bytes / EXP_TOTAL_BYTES));
         if (affordable_slots > 0) {
-            self.slots = try allocator.alloc(CacheSlot, affordable_slots);
-            @memset(self.slots, CacheSlot{});
+            self.slots = try tier_common.allocVramSlots(
+                allocator,
+                dev,
+                &self.vram_slabs,
+                &self.stats,
+                EXP_TOTAL_BYTES,
+                SLAB_EXPERTS,
+                affordable_slots,
+            );
 
-            var rem = affordable_slots;
-            var s_idx: usize = 0;
-            while (rem > 0) {
-                const take: u32 = @min(rem, SLAB_EXPERTS);
-                const slab_bytes = @as(u64, take) * EXP_TOTAL_BYTES;
-                try self.vram_slabs.ensureUnusedCapacity(allocator, 1);
-                // Hot VRAM slots are GPU-only (populated via DMA_COPY) — no CPU BAR mapping needed!
-                const slab = dev.allocBuffer(slab_bytes, .vram_local, .bulk, false) catch break;
-                const slab_id: u16 = @intCast(self.vram_slabs.items.len);
-                self.vram_slabs.appendAssumeCapacity(slab);
-                self.stats.vram_bytes += slab_bytes;
-                for (0..take) |k| {
-                    const off = @as(u64, k) * EXP_TOTAL_BYTES;
-                    self.slots[s_idx] = .{
-                        .slab_idx = slab_id,
-                        .slab_off = off,
-                        .gpu_va = slab.gpu_va + off,
-                        .state = .cold,
-                    };
-                    s_idx += 1;
-                }
-                rem -= take;
-            }
-            if (s_idx < affordable_slots) {
-                self.slots = try allocator.realloc(self.slots, s_idx);
-            }
-            self.stats.vram_slots = @intCast(self.slots.len);
-
-            // Partition VRAM cache slots across layers (prioritizing MTP if loaded, then evenly across 40 layers)
+            // Partition VRAM cache slots across layers evenly
             var cursor: u32 = 0;
             const total_slots: u32 = @intCast(self.slots.len);
             const base_per_layer: u32 = total_slots / @as(u32, @intCast(num_layers));
@@ -172,28 +129,21 @@ pub const NvExpertTierManager = struct {
 
             // Populate initial VRAM hot slots via hardware DMA_COPY (`Cold -> Loading -> Resident`)!
             for (0..num_layers) |l| {
-                const start = self.layer_slot_start[l];
-                const cnt = self.layer_slot_count[l];
-                const tbl = self.tableHostSlice(l);
-                for (0..cnt) |k| {
-                    const eid: u32 = @intCast(k);
-                    const slot_idx = start + @as(u32, @intCast(k));
-                    const sl = &self.slots[slot_idx];
-                    sl.state = .loading;
-                    try dev.copySync(
-                        &self.vram_slabs.items[sl.slab_idx],
-                        sl.slab_off,
-                        &self.host_slabs.items[l],
-                        @as(u64, eid) * EXP_TOTAL_BYTES,
-                        EXP_TOTAL_BYTES,
-                        COPY_TIMEOUT_NS,
-                    );
-                    sl.owner_layer = @intCast(l);
-                    sl.owner_expert = @intCast(eid);
-                    sl.state = .resident;
-                    self.expert_slot[l][eid] = @intCast(slot_idx);
-                    tbl[eid] = makeEntry(sl.gpu_va, true);
-                }
+                try tier_common.populateLayerSlots(
+                    kabi.NvExpertTierEntry,
+                    makeEntry,
+                    dev,
+                    self.vram_slabs.items,
+                    &self.host_slabs.items[l],
+                    self.slots,
+                    l,
+                    self.layer_slot_start[l],
+                    self.layer_slot_count[l],
+                    &self.expert_slot[l],
+                    self.tableHostSlice(l),
+                    EXP_TOTAL_BYTES,
+                    COPY_TIMEOUT_NS,
+                );
             }
             hal.nv_memory.cpuStoreFence();
         }
@@ -338,28 +288,8 @@ pub const NvExpertTierManager = struct {
     }
 
     pub fn deinitChecked(self: *NvExpertTierManager) !void {
-        var had_err = false;
-        var v_keep: usize = 0;
-        for (self.vram_slabs.items) |*s| {
-            self.dev.freeBufferChecked(s) catch {
-                self.vram_slabs.items[v_keep] = s.*;
-                v_keep += 1;
-                had_err = true;
-            };
-        }
-        self.vram_slabs.items.len = v_keep;
-        if (v_keep == 0) self.vram_slabs.clearAndFree(self.allocator);
-
-        var h_keep: usize = 0;
-        for (self.host_slabs.items) |*s| {
-            self.dev.freeBufferChecked(s) catch {
-                self.host_slabs.items[h_keep] = s.*;
-                h_keep += 1;
-                had_err = true;
-            };
-        }
-        self.host_slabs.items.len = h_keep;
-        if (h_keep == 0) self.host_slabs.clearAndFree(self.allocator);
+        var had_err = tier_common.freeSlabsChecked(self.allocator, self.dev, &self.vram_slabs);
+        if (tier_common.freeSlabsChecked(self.allocator, self.dev, &self.host_slabs)) had_err = true;
 
         if (self.table_buf.requested_size > 0) {
             self.dev.freeBufferChecked(&self.table_buf) catch {
@@ -453,25 +383,18 @@ pub const NvExpertTierManager = struct {
         if (cnt == 0) return;
 
         // Pick LFU+LRU victim among this layer's eligible VRAM slots ONLY (never touch quarantined `.loading`/`.retiring` slots!)
-        var victim_slot_opt: ?u32 = null;
-        var victim_score: u64 = std.math.maxInt(u64);
-        for (start .. start + cnt) |si| {
-            const sl = &self.slots[si];
-            if (sl.state == .cold) {
-                victim_slot_opt = @intCast(si);
-                victim_score = 0;
-                break;
-            }
-            if (sl.state != .resident) continue;
-            if (sl.owner_layer != layer_idx or sl.owner_expert >= NUM_EXPERTS) continue;
-            const ve: usize = sl.owner_expert;
-            const score: u64 = (@as(u64, self.hits[layer_idx][ve]) << 32) | @as(u64, self.last_step[layer_idx][ve]);
-            if (score < victim_score) {
-                victim_score = score;
-                victim_slot_opt = @intCast(si);
-            }
-        }
-        const victim_slot = victim_slot_opt orelse return;
+        const victim = tier_common.pickVictimSlot(
+            self.slots,
+            start,
+            cnt,
+            layer_idx,
+            NUM_EXPERTS,
+            &self.hits[layer_idx],
+            &self.last_step[layer_idx],
+            null,
+        ) orelse return;
+        const victim_slot = victim.slot;
+        const victim_score: u64 = if (victim.is_cold) 0 else (@as(u64, victim.hits) << 32) | @as(u64, victim.last_step);
 
         const sl = &self.slots[victim_slot];
         const target_score: u64 = (@as(u64, self.hits[layer_idx][target_eid]) << 32) | @as(u64, self.last_step[layer_idx][target_eid]);

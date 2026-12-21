@@ -24,31 +24,30 @@ const ane = @import("../hal/apple/ane_device.zig");
 const tmpl = @import("../hal/apple/ane_templates.zig");
 const capabilities = @import("../hal/capabilities.zig");
 const weights_mod = @import("../weights.zig");
+const ane_pack = @import("agx/qwen4_ane_pack.zig");
 
 pub const NUM_LAYERS: usize = 40;
 pub const NUM_GDN: usize = 30;
 pub const NUM_ATTN: usize = 10;
-pub const S_CHUNK: usize = 512;
 pub const M256: usize = 256;
 pub const M128: usize = 128;
 pub const DIM: usize = 2048;
-pub const INTER: usize = 512;
+pub const INTER: usize = ane_pack.INTER;
 pub const GDN_VAL: usize = 4096;
 pub const GDN_CONV: usize = 8192;
 pub const ATTN_QG: usize = 8192;
 pub const ATTN_Q: usize = 4096;
 
-const SAT_LIMIT: f32 = 32768.0; // Half of FP16 max (65504); disable ANE & fall back to GPU on approach!
 const HOT_SPIN_ITERS: u32 = 2_000_000; // ~6-8 ms hot spin covers 4.2 ms GPU MoE gap (0 futex sleeps mid-chunk, 0.00% idle CPU after!)
 
-pub const Affine8HostDesc = struct {
-    w_ptr: [*]const u8,
-    s_ptr: [*]const u16,
-    b_ptr: [*]const u16,
-    M: usize,
-    K: usize,
-    group_size: usize,
-};
+pub const Affine8HostDesc = ane_pack.Affine8HostDesc;
+pub const H13WeightLayout = ane_pack.H13WeightLayout;
+pub const ScanStats = ane_pack.ScanStats;
+pub const packAffine8H13 = ane_pack.packAffine8H13;
+pub const siluMulGuToDownChecked = ane_pack.siluMulGuToDownChecked;
+const validateAffine8Desc = ane_pack.validateAffine8Desc;
+const bf16ToF16Checked = ane_pack.bf16ToF16Checked;
+const f16ToBf16Checked = ane_pack.f16ToBf16Checked;
 
 pub const LayerAneHostWeights = struct {
     sh_gate: Affine8HostDesc,
@@ -66,355 +65,30 @@ pub const LayerAneHostWeights = struct {
     o_proj: Affine8HostDesc = undefined,
 };
 
-/// Exact Apple H13 ANE weight-interleave geometries, verified 0-mismatch element-for-element
-/// against `mil-hwxc` H13 compiler output on all 5 Qwen4 templates.
-pub const H13WeightLayout = enum {
-    /// M=256, K=2048 (`sub_planes=1`): `dst[pl * 2048 * 16 + k * 16 + lane]`.
-    m256_k2048,
-    /// M=256, K=512 (`sub_planes=4`, `tile_planes=64`):
-    /// `loc = pl % 64`, `dst_pl = (pl / 64)*64 + (loc % 16)*4 + (loc / 16)`.
-    m256_k512,
-    /// M=128, K=2048 (`tds=2`, 256-row stride):
-    /// `n_grp = total_n / 256`, `dst_pl = ((pl>>3)&1)*(8*n_grp) + (pl&7)*n_grp + (pl>>4)`.
-    m128_k2048,
-    /// M=128, K=4096 (`tds=2`, 256-row stride + 2 consecutive K=2048 halves per plane):
-    /// `dst_pl = ((pl>>3)&1)*(8*n_grp) + (pl&7)*n_grp + (pl>>4)`,
-    /// `idx = (dst_pl*2 + kh)*2048*16 + kk*16 + lane`.
-    m128_k4096,
-};
-
-fn validateAffine8Desc(desc: Affine8HostDesc, exp_m: usize, exp_k: usize) !void {
-    if (desc.M != exp_m or desc.K != exp_k) return error.InvalidWeightShape;
-    if (desc.group_size != 64 and desc.group_size != 128) return error.UnsupportedGroupSize;
-    if ((desc.K % desc.group_size) != 0) return error.InvalidWeightShape;
-}
-
-/// Canonical affine-8 dequantization + exact H13 physical weight interleaving.
-/// Matches `q4_qmm_affine8_gemm` FP16 scale/bias FMA semantics (`f16(fma(q, f16(sc), f16(bi)))`)
-/// and rejects any non-finite or saturated (`>= SAT_LIMIT`) weight at init time.
-pub fn packAffine8H13(
-    layout: H13WeightLayout,
-    desc: Affine8HostDesc,
-    total_n: usize,
-    row_offset: usize,
-    dst: []u16,
-) !void {
-    if ((desc.M & 15) != 0 or (row_offset & 15) != 0 or (total_n & 15) != 0) return error.InvalidWeightShape;
-    if (row_offset + desc.M > total_n) return error.InvalidWeightShape;
-    if (dst.len != total_n * desc.K) return error.InvalidWeightShape;
-    if (desc.group_size != 64 and desc.group_size != 128) return error.UnsupportedGroupSize;
-    if ((desc.K % desc.group_size) != 0) return error.InvalidWeightShape;
-
-    switch (layout) {
-        .m256_k2048 => if (desc.K != 2048) return error.InvalidWeightShape,
-        .m256_k512 => if (desc.K != 512 or (total_n % 1024) != 0) return error.InvalidWeightShape,
-        .m128_k2048 => if (desc.K != 2048 or (total_n % 256) != 0) return error.InvalidWeightShape,
-        .m128_k4096 => if (desc.K != 4096 or (total_n % 256) != 0) return error.InvalidWeightShape,
-    }
-
-    const gs = desc.group_size;
-    const gpr = desc.K / gs;
-    const n_planes = desc.M / 16;
-    const pl_off = row_offset / 16;
-    const n_grp = total_n / 256;
-
-    for (0..n_planes) |lpl| {
-        const pl = pl_off + lpl;
-        const r0 = lpl * 16;
-        const dst_pl: usize = switch (layout) {
-            .m256_k2048 => pl,
-            .m256_k512 => blk: {
-                const loc = pl % 64;
-                break :blk (pl / 64) * 64 + (loc % 16) * 4 + (loc / 16);
-            },
-            .m128_k2048, .m128_k4096 => blk: {
-                const half = (pl >> 3) & 1;
-                const sub = pl & 7;
-                const grp = pl >> 4;
-                break :blk half * (8 * n_grp) + sub * n_grp + grp;
-            },
-        };
-
-        const k_halves: usize = if (layout == .m128_k4096) 2 else 1;
-        const k_tile: usize = desc.K / k_halves;
-        const gpr_half = k_tile / gs;
-
-        for (0..k_halves) |kh| {
-            const dst_base = if (layout == .m128_k4096)
-                (dst_pl * 2 + kh) * (2048 * 16)
-            else
-                dst_pl * (k_tile * 16);
-
-            for (0..gpr_half) |gh| {
-                const g = kh * gpr_half + gh;
-                var sc_v: [16]f32 = undefined;
-                var bi_v: [16]f32 = undefined;
-                for (0..16) |lane| {
-                    const row = r0 + lane;
-                    // Cast scale & bias through f16 to match AGX q4_qmm_affine8_gemm f16 FMA!
-                    const sc_h: f16 = @floatCast(weights_mod.bf16ToF32(desc.s_ptr[row * gpr + g]));
-                    const bi_h: f16 = @floatCast(weights_mod.bf16ToF32(desc.b_ptr[row * gpr + g]));
-                    const sc_f: f32 = @floatCast(sc_h);
-                    const bi_f: f32 = @floatCast(bi_h);
-                    if (!std.math.isFinite(sc_f) or !std.math.isFinite(bi_f)) return error.NonFiniteWeight;
-                    sc_v[lane] = sc_f;
-                    bi_v[lane] = bi_f;
-                }
-
-                const k_src_base = g * gs;
-                const k_dst_base = gh * gs;
-                for (0..gs) |kk| {
-                    const k_src = k_src_base + kk;
-                    const dst_idx = dst_base + (k_dst_base + kk) * 16;
-                    var out16: [16]u16 = undefined;
-                    for (0..16) |lane| {
-                        const q: f32 = @floatFromInt(desc.w_ptr[(r0 + lane) * desc.K + k_src]);
-                        const vf = @mulAdd(f32, q, sc_v[lane], bi_v[lane]);
-                        if (!std.math.isFinite(vf) or @abs(vf) >= SAT_LIMIT) return error.WeightSaturated;
-                        const vh: f16 = @floatCast(vf);
-                        out16[lane] = @bitCast(vh);
-                    }
-                    dst[dst_idx..][0..16].* = out16;
-                }
-            }
-        }
-    }
-}
-
-inline fn fastExp8(x_in: @Vector(8, f32)) @Vector(8, f32) {
-    const lo: @Vector(8, f32) = @splat(-88.0);
-    const hi: @Vector(8, f32) = @splat(88.0);
-    const x = @min(@max(x_in, lo), hi);
-    const inv_ln2: @Vector(8, f32) = @splat(1.4426950408889634);
-    const ln2_hi: @Vector(8, f32) = @splat(0.693359375);
-    const ln2_lo: @Vector(8, f32) = @splat(-2.12194440e-4);
-    const n = @round(x * inv_ln2);
-    const r = (x - n * ln2_hi) - n * ln2_lo;
-    const c5: @Vector(8, f32) = @splat(1.0 / 120.0);
-    const c4: @Vector(8, f32) = @splat(1.0 / 24.0);
-    const c3: @Vector(8, f32) = @splat(1.0 / 6.0);
-    const c2: @Vector(8, f32) = @splat(0.5);
-    const one: @Vector(8, f32) = @splat(1.0);
-    const p = @mulAdd(@Vector(8, f32), @mulAdd(@Vector(8, f32), @mulAdd(@Vector(8, f32), @mulAdd(@Vector(8, f32), c5, r, c4), r, c3), r, c2), r, one);
-    const poly = @mulAdd(@Vector(8, f32), p, r, one);
-    const ni: @Vector(8, i32) = @intFromFloat(n);
-    const exp_bits: @Vector(8, u32) = @bitCast((ni + @as(@Vector(8, i32), @splat(127))) << @splat(23));
-    const pow2: @Vector(8, f32) = @bitCast(exp_bits);
-    return poly * pow2;
-}
-
-inline fn roundBf16F32Vec8(x: @Vector(8, f32)) @Vector(8, f32) {
-    const bits: @Vector(8, u32) = @bitCast(x);
-    const lsb: @Vector(8, u32) = (bits >> @splat(16)) & @as(@Vector(8, u32), @splat(1));
-    return @bitCast((bits +% (@as(@Vector(8, u32), @splat(0x7FFF)) +% lsb)) & @as(@Vector(8, u32), @splat(0xFFFF0000)));
-}
-
-pub const ScanStats = struct {
-    max_abs: f32 = 0.0,
-    non_finite: u32 = 0,
-};
-
-fn bf16ToF16Checked(src: [*]const u16, dst: [*]f16, count: usize) ScanStats {
-    // IEEE-754 BF16: abs_bits = b & 0x7FFF; >= 0x4700 catches ALL |x| >= 32768.0, Inf (0x7F80), and NaN (> 0x7F80)!
-    // Zero branches and zero horizontal reductions inside the loop -> 4-wide NEON saturation!
-    const abs_mask: @Vector(8, u16) = @splat(0x7FFF);
-    var max_a: @Vector(8, u16) = @splat(0);
-    var max_b: @Vector(8, u16) = @splat(0);
-    var i: usize = 0;
-    while (i + 16 <= count) : (i += 16) {
-        const b0: @Vector(8, u16) = src[i..][0..8].*;
-        const b1: @Vector(8, u16) = src[i + 8 ..][0..8].*;
-        max_a = @max(max_a, b0 & abs_mask);
-        max_b = @max(max_b, b1 & abs_mask);
-        const f0: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), b0) << @splat(16));
-        const f1: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), b1) << @splat(16));
-        dst[i..][0..8].* = @as(@Vector(8, f16), @floatCast(f0));
-        dst[i + 8 ..][0..8].* = @as(@Vector(8, f16), @floatCast(f1));
-    }
-    while (i + 8 <= count) : (i += 8) {
-        const b0: @Vector(8, u16) = src[i..][0..8].*;
-        max_a = @max(max_a, b0 & abs_mask);
-        const f0: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), b0) << @splat(16));
-        dst[i..][0..8].* = @as(@Vector(8, f16), @floatCast(f0));
-    }
-    var peak: u16 = @reduce(.Max, @max(max_a, max_b));
-    while (i < count) : (i += 1) {
-        const b = src[i];
-        const ab = b & 0x7FFF;
-        if (ab > peak) peak = ab;
-        const f: f32 = @bitCast(@as(u32, b) << 16);
-        dst[i] = @floatCast(f);
-    }
-    const max_f: f32 = if (peak >= 0x7F80) std.math.inf(f32) else @bitCast(@as(u32, peak) << 16);
-    return .{ .max_abs = max_f, .non_finite = if (peak >= 0x4700) 1 else 0 };
-}
-
-fn f16ToBf16Checked(src: [*]const f16, dst: [*]u16, count: usize) ScanStats {
-    // IEEE-754 FP16: abs_bits = h_u16 & 0x7FFF; >= 0x7800 catches ALL |x| >= 32768.0, Inf (0x7C00), and NaN (> 0x7C00)!
-    // Zero branches and zero horizontal reductions inside the loop -> 4-wide NEON saturation!
-    const abs_mask: @Vector(8, u16) = @splat(0x7FFF);
-    const rne_bias: @Vector(8, u32) = @splat(0x7FFF);
-    const one_u32: @Vector(8, u32) = @splat(1);
-    var max_a: @Vector(8, u16) = @splat(0);
-    var max_b: @Vector(8, u16) = @splat(0);
-    var i: usize = 0;
-    while (i + 16 <= count) : (i += 16) {
-        const h0: @Vector(8, f16) = src[i..][0..8].*;
-        const h1: @Vector(8, f16) = src[i + 8 ..][0..8].*;
-        max_a = @max(max_a, @as(@Vector(8, u16), @bitCast(h0)) & abs_mask);
-        max_b = @max(max_b, @as(@Vector(8, u16), @bitCast(h1)) & abs_mask);
-        const bits0: @Vector(8, u32) = @bitCast(@as(@Vector(8, f32), @floatCast(h0)));
-        const bits1: @Vector(8, u32) = @bitCast(@as(@Vector(8, f32), @floatCast(h1)));
-        const lsb0 = (bits0 >> @splat(16)) & one_u32;
-        const lsb1 = (bits1 >> @splat(16)) & one_u32;
-        dst[i..][0..8].* = @as(@Vector(8, u16), @truncate((bits0 +% (rne_bias +% lsb0)) >> @splat(16)));
-        dst[i + 8 ..][0..8].* = @as(@Vector(8, u16), @truncate((bits1 +% (rne_bias +% lsb1)) >> @splat(16)));
-    }
-    while (i + 8 <= count) : (i += 8) {
-        const h0: @Vector(8, f16) = src[i..][0..8].*;
-        max_a = @max(max_a, @as(@Vector(8, u16), @bitCast(h0)) & abs_mask);
-        const bits0: @Vector(8, u32) = @bitCast(@as(@Vector(8, f32), @floatCast(h0)));
-        const lsb0 = (bits0 >> @splat(16)) & one_u32;
-        dst[i..][0..8].* = @as(@Vector(8, u16), @truncate((bits0 +% (rne_bias +% lsb0)) >> @splat(16)));
-    }
-    var peak: u16 = @reduce(.Max, @max(max_a, max_b));
-    while (i < count) : (i += 1) {
-        const h = src[i];
-        const ab = @as(u16, @bitCast(h)) & 0x7FFF;
-        if (ab > peak) peak = ab;
-        dst[i] = weights_mod.f32ToBf16(@floatCast(h));
-    }
-    const max_f: f32 = if (peak >= 0x7C00) std.math.inf(f32) else @floatCast(@as(f16, @bitCast(peak)));
-    return .{ .max_abs = max_f, .non_finite = if (peak >= 0x7800) 1 else 0 };
-}
-
-/// Validates raw gate AND raw up BEFORE SiLU (catching saturated negative gate that would
-/// otherwise cancel to ~0!), applies BF16-rounded SiLU(gate)*up matching `q4_sh_gate_up`,
-/// and validates the output.
-pub fn siluMulGuToDownChecked(gu_f16: [*]const f16, dn_f16: [*]f16, rows: usize) ScanStats {
-    const one: @Vector(8, f32) = @splat(1.0);
-    const abs_mask: @Vector(8, u16) = @splat(0x7FFF);
-    var max_h: @Vector(8, u16) = @splat(0);
-    for (0..rows) |r| {
-        const g_row = gu_f16 + r * (2 * INTER);
-        const u_row = g_row + INTER;
-        const d_row = dn_f16 + r * INTER;
-        var c: usize = 0;
-        while (c < INTER) : (c += 8) {
-            const gv_h: @Vector(8, f16) = g_row[c..][0..8].*;
-            const uv_h: @Vector(8, f16) = u_row[c..][0..8].*;
-            max_h = @max(max_h, @max(@as(@Vector(8, u16), @bitCast(gv_h)) & abs_mask, @as(@Vector(8, u16), @bitCast(uv_h)) & abs_mask));
-            const gv = roundBf16F32Vec8(@floatCast(gv_h));
-            const uv = roundBf16F32Vec8(@floatCast(uv_h));
-            const y = (gv / (one + fastExp8(-gv))) * uv;
-            const yh: @Vector(8, f16) = @floatCast(y);
-            max_h = @max(max_h, @as(@Vector(8, u16), @bitCast(yh)) & abs_mask);
-            d_row[c..][0..8].* = yh;
-        }
-    }
-    const peak: u16 = @reduce(.Max, max_h);
-    const max_f: f32 = if (peak >= 0x7C00) std.math.inf(f32) else @floatCast(@as(f16, @bitCast(peak)));
-    return .{ .max_abs = max_f, .non_finite = if (peak >= 0x7800) 1 else 0 };
-}
-
-/// Phase 1 (pure read-only validation — NEVER mutates `hyper_bf16`!):
-/// Scans `src_f16`, `inj_f32`, AND the projected `fma(xbf, inj, hv)` result so any bad lane
-/// aborts cleanly before ANY row of live `hyper_bf16` is touched!
-pub fn validateHyperInject(src_f16: [*]const f16, inj_f32: [*]const f32, hyper_bf16: [*]const u16, rows: usize) ScanStats {
-    const sat: @Vector(8, f32) = @splat(SAT_LIMIT);
-    var max_v: @Vector(8, f32) = @splat(0.0);
-    var nf: u32 = 0;
-    for (0..rows) |r| {
-        const s_row = src_f16 + r * DIM;
-        const inj0 = inj_f32[r * 4 + 0];
-        const inj1 = inj_f32[r * 4 + 1];
-        const inj2 = inj_f32[r * 4 + 2];
-        const inj3 = inj_f32[r * 4 + 3];
-        if (!std.math.isFinite(inj0) or !std.math.isFinite(inj1) or !std.math.isFinite(inj2) or !std.math.isFinite(inj3)) {
-            nf += 1;
-        }
-        const iv0: @Vector(8, f32) = @splat(inj0);
-        const iv1: @Vector(8, f32) = @splat(inj1);
-        const iv2: @Vector(8, f32) = @splat(inj2);
-        const iv3: @Vector(8, f32) = @splat(inj3);
-        const h0 = hyper_bf16 + r * (4 * DIM);
-        const h1 = h0 + DIM;
-        const h2 = h1 + DIM;
-        const h3 = h2 + DIM;
-        var c: usize = 0;
-        while (c < DIM) : (c += 8) {
-            const xh: @Vector(8, f16) = s_row[c..][0..8].*;
-            const xf: @Vector(8, f32) = @floatCast(xh);
-            const ax = @abs(xf);
-            if (@reduce(.Or, ax != ax) or @reduce(.Or, ax >= sat)) {
-                nf += 1;
-            }
-            max_v = @max(max_v, ax);
-            const xbf = roundBf16F32Vec8(xf);
-            inline for (.{ .{ h0, iv0 }, .{ h1, iv1 }, .{ h2, iv2 }, .{ h3, iv3 } }) |pair| {
-                const hb: @Vector(8, u16) = pair[0][c..][0..8].*;
-                const hv: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), hb) << @splat(16));
-                const nv = @mulAdd(@Vector(8, f32), xbf, pair[1], hv);
-                const anv = @abs(nv);
-                if (@reduce(.Or, anv != anv) or @reduce(.Or, anv >= sat)) {
-                    nf += 1;
-                }
-            }
-        }
-    }
-    return .{ .max_abs = @reduce(.Max, max_v), .non_finite = nf };
-}
-
-/// Phase 2 (atomic commit — called ONLY after BOTH dies pass `validateHyperInject` with `nf == 0`!):
-pub fn commitHyperInject(src_f16: [*]const f16, inj_f32: [*]const f32, hyper_bf16: [*]u16, rows: usize) void {
-    for (0..rows) |r| {
-        const s_row = src_f16 + r * DIM;
-        const iv0: @Vector(8, f32) = @splat(inj_f32[r * 4 + 0]);
-        const iv1: @Vector(8, f32) = @splat(inj_f32[r * 4 + 1]);
-        const iv2: @Vector(8, f32) = @splat(inj_f32[r * 4 + 2]);
-        const iv3: @Vector(8, f32) = @splat(inj_f32[r * 4 + 3]);
-        const h0 = hyper_bf16 + r * (4 * DIM);
-        const h1 = h0 + DIM;
-        const h2 = h1 + DIM;
-        const h3 = h2 + DIM;
-        var c: usize = 0;
-        while (c < DIM) : (c += 8) {
-            const xh: @Vector(8, f16) = s_row[c..][0..8].*;
-            const xf: @Vector(8, f32) = @floatCast(xh);
-            const xbf = roundBf16F32Vec8(xf);
-            inline for (.{ .{ h0, iv0 }, .{ h1, iv1 }, .{ h2, iv2 }, .{ h3, iv3 } }) |pair| {
-                const hp = pair[0];
-                const hb: @Vector(8, u16) = hp[c..][0..8].*;
-                const hv: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), hb) << @splat(16));
-                const nv = @mulAdd(@Vector(8, f32), xbf, pair[1], hv);
-                const nb: @Vector(8, u32) = @bitCast(nv);
-                const nlsb: @Vector(8, u32) = (nb >> @splat(16)) & @as(@Vector(8, u32), @splat(1));
-                const out8: @Vector(8, u16) = @truncate((nb +% (@as(@Vector(8, u32), @splat(0x7FFF)) +% nlsb)) >> @splat(16));
-                hp[c..][0..8].* = out8;
-            }
-        }
-    }
-}
-
-const FUTEX_WAIT_PRIVATE: usize = 0 | 128;
-const FUTEX_WAKE_PRIVATE: usize = 1 | 128;
-
-fn futexWait(addr: *const u32, expected: u32) void {
-    _ = linux.syscall4(.futex, @intFromPtr(addr), FUTEX_WAIT_PRIVATE, expected, 0);
-}
-
-fn futexWakeOne(addr: *const u32) void {
-    _ = linux.syscall3(.futex, @intFromPtr(addr), FUTEX_WAKE_PRIVATE, 1);
-}
-
-const WorkerOp = enum(u32) {
-    se_512 = 0,
-    linear_256 = 1,
-    linear_128 = 2,
-};
+const futexWait = ane.futexWait;
+const futexWakeOne = ane.futexWakeOne;
 
 const ResidentBo = ane.AneTemplate.ResidentCmdBo;
 const EMPTY_RBO_PAIR = [2]ResidentBo{ .{}, .{} };
+
+const WorkerJob = union(enum) {
+    none,
+    se_512: struct {
+        gu: *const ResidentBo,
+        dn: *const ResidentBo,
+        x: [*]const u16,
+        y: [*]u16,
+    },
+    linear: struct {
+        rows: usize,
+        tmpl: *const ane.AneTemplate,
+        rbo: *const ResidentBo,
+        x: [*]const u16,
+        y: [*]u16,
+        k: usize,
+        n: usize,
+    },
+};
 
 pub const Qwen4AnePrefillRig = struct {
     devs: [2]ane.AneDevice,
@@ -446,14 +120,7 @@ pub const Qwen4AnePrefillRig = struct {
     worker_nf: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     worker_max_bits: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
-    cur_op: WorkerOp = .se_512,
-    cur_tmpl: *const ane.AneTemplate = undefined,
-    cur_rbo: *const ResidentBo = undefined,
-    cur_rbo2: *const ResidentBo = undefined,
-    cur_k: usize = 0,
-    cur_n: usize = 0,
-    cur_x: [*]const u16 = undefined,
-    cur_y: [*]u16 = undefined,
+    cur_job: WorkerJob = .none,
 
     /// Set when numerical check rejects ANE output (`deinit` STILL frees all BOs cleanly!).
     num_disabled: bool = false,
@@ -770,10 +437,22 @@ pub const Qwen4AnePrefillRig = struct {
             for (0..NUM_ATTN) |ai| {
                 ane.AneTemplate.freeResidentCmdBo(&self.devs[d], &self.attn_qg_bo[ai][d]);
             }
-            if (self.t_128_8k[d]) |*t| { t.deinit(&self.devs[d]); self.t_128_8k[d] = null; }
-            if (self.t_256_4k[d]) |*t| { t.deinit(&self.devs[d]); self.t_256_4k[d] = null; }
-            if (self.t_se_dn[d]) |*t| { t.deinit(&self.devs[d]); self.t_se_dn[d] = null; }
-            if (self.t_se_gu[d]) |*t| { t.deinit(&self.devs[d]); self.t_se_gu[d] = null; }
+            if (self.t_128_8k[d]) |*t| {
+                t.deinit(&self.devs[d]);
+                self.t_128_8k[d] = null;
+            }
+            if (self.t_256_4k[d]) |*t| {
+                t.deinit(&self.devs[d]);
+                self.t_256_4k[d] = null;
+            }
+            if (self.t_se_dn[d]) |*t| {
+                t.deinit(&self.devs[d]);
+                self.t_se_dn[d] = null;
+            }
+            if (self.t_se_gu[d]) |*t| {
+                t.deinit(&self.devs[d]);
+                self.t_se_gu[d] = null;
+            }
         }
     }
 
@@ -841,6 +520,65 @@ pub const Qwen4AnePrefillRig = struct {
         return self.devs[0].active_bos + self.devs[1].active_bos;
     }
 
+    const DieResult = struct { err: u32 = 0, st: ScanStats = .{} };
+
+    fn execDieOp(self: *Qwen4AnePrefillRig, die: u1, job: WorkerJob) DieResult {
+        var res = DieResult{};
+        const dev = &self.devs[die];
+        const cv = &self.cv_helpers[die];
+        switch (job) {
+            .none => return res,
+            .se_512 => |j| {
+                const t_gu = &self.t_se_gu[die].?;
+                const t_dn = &self.t_se_dn[die].?;
+                const s1 = bf16ToF16Checked(j.x, t_gu.inputF16().ptr, M256 * DIM);
+                res.st.non_finite += s1.non_finite;
+                res.st.max_abs = @max(res.st.max_abs, s1.max_abs);
+                if (s1.non_finite != 0) {
+                    res.err = 2;
+                    return res;
+                }
+                t_gu.submitWithResidentCmdBo(dev, j.gu) catch {
+                    res.err = 1;
+                    return res;
+                };
+                const s2 = siluMulGuToDownChecked(t_gu.outputF16().ptr, t_dn.inputF16().ptr, M256);
+                res.st.non_finite += s2.non_finite;
+                res.st.max_abs = @max(res.st.max_abs, s2.max_abs);
+                if (s2.non_finite != 0) {
+                    res.err = 4;
+                    return res;
+                }
+                t_dn.submitWithResidentCmdBo(dev, j.dn) catch {
+                    res.err = 3;
+                    return res;
+                };
+                const s3 = cv.runParallel(t_dn.outputF16().ptr, j.y, M256 * DIM);
+                res.st.non_finite += s3.non_finite;
+                res.st.max_abs = @max(res.st.max_abs, s3.max_abs);
+                if (s3.non_finite != 0) res.err = 5;
+            },
+            .linear => |j| {
+                const s1 = bf16ToF16Checked(j.x, j.tmpl.inputF16().ptr, j.rows * j.k);
+                res.st.non_finite += s1.non_finite;
+                res.st.max_abs = @max(res.st.max_abs, s1.max_abs);
+                if (s1.non_finite != 0) {
+                    res.err = 2;
+                    return res;
+                }
+                j.tmpl.submitWithResidentCmdBo(dev, j.rbo) catch {
+                    res.err = 1;
+                    return res;
+                };
+                const s2 = cv.runParallel(j.tmpl.outputF16().ptr, j.y, j.rows * j.n);
+                res.st.non_finite += s2.non_finite;
+                res.st.max_abs = @max(res.st.max_abs, s2.max_abs);
+                if (s2.non_finite != 0) res.err = 3;
+            },
+        }
+        return res;
+    }
+
     fn workerLoop(self: *Qwen4AnePrefillRig) void {
         var last_seq: u32 = 0;
         while (true) {
@@ -865,59 +603,10 @@ pub const Qwen4AnePrefillRig = struct {
             if (self.stop.load(.acquire) != 0) return;
             last_seq = cur;
 
-            var st = ScanStats{};
-            var err_code: u32 = 0;
-            switch (self.cur_op) {
-                .se_512 => {
-                    const t_gu = &self.t_se_gu[1].?;
-                    const t_dn = &self.t_se_dn[1].?;
-                    const s1 = bf16ToF16Checked(self.cur_x, t_gu.inputF16().ptr, M256 * DIM);
-                    st.non_finite += s1.non_finite;
-                    st.max_abs = @max(st.max_abs, s1.max_abs);
-                    if (s1.non_finite == 0) {
-                        t_gu.submitWithResidentCmdBo(&self.devs[1], self.cur_rbo) catch {
-                            err_code = 1;
-                        };
-                    } else err_code = 2;
-                    if (err_code == 0) {
-                        const s2 = siluMulGuToDownChecked(t_gu.outputF16().ptr, t_dn.inputF16().ptr, M256);
-                        st.non_finite += s2.non_finite;
-                        st.max_abs = @max(st.max_abs, s2.max_abs);
-                        if (s2.non_finite == 0) {
-                            t_dn.submitWithResidentCmdBo(&self.devs[1], self.cur_rbo2) catch {
-                                err_code = 3;
-                            };
-                        } else err_code = 4;
-                    }
-                    if (err_code == 0) {
-                        const s3 = self.cv_helpers[1].runParallel(t_dn.outputF16().ptr, self.cur_y, M256 * DIM);
-                        st.non_finite += s3.non_finite;
-                        st.max_abs = @max(st.max_abs, s3.max_abs);
-                        if (s3.non_finite != 0) err_code = 5;
-                    }
-                },
-                .linear_256, .linear_128 => {
-                    const rows: usize = if (self.cur_op == .linear_256) M256 else M128;
-                    const t = self.cur_tmpl;
-                    const s1 = bf16ToF16Checked(self.cur_x, t.inputF16().ptr, rows * self.cur_k);
-                    st.non_finite += s1.non_finite;
-                    st.max_abs = @max(st.max_abs, s1.max_abs);
-                    if (s1.non_finite == 0) {
-                        t.submitWithResidentCmdBo(&self.devs[1], self.cur_rbo) catch {
-                            err_code = 1;
-                        };
-                    } else err_code = 2;
-                    if (err_code == 0) {
-                        const s2 = self.cv_helpers[1].runParallel(t.outputF16().ptr, self.cur_y, rows * self.cur_n);
-                        st.non_finite += s2.non_finite;
-                        st.max_abs = @max(st.max_abs, s2.max_abs);
-                        if (s2.non_finite != 0) err_code = 3;
-                    }
-                },
-            }
-            self.worker_err.store(err_code, .release);
-            self.worker_nf.store(st.non_finite, .release);
-            self.worker_max_bits.store(@bitCast(st.max_abs), .release);
+            const r = self.execDieOp(1, self.cur_job);
+            self.worker_err.store(r.err, .release);
+            self.worker_nf.store(r.st.non_finite, .release);
+            self.worker_max_bits.store(@bitCast(r.st.max_abs), .release);
             self.done_seq.store(cur, .release);
         }
     }
@@ -971,42 +660,20 @@ pub const Qwen4AnePrefillRig = struct {
         try self.beginSingleFlight();
         capabilities.cpuLoadFence();
 
-        self.cur_op = .se_512;
-        self.cur_rbo = &self.se_gu_bo[layer][1];
-        self.cur_rbo2 = &self.se_dn_bo[layer][1];
-        self.cur_x = mixed_bf16 + M256 * DIM;
-        self.cur_y = sh_out_bf16 + M256 * DIM;
+        self.cur_job = .{ .se_512 = .{
+            .gu = &self.se_gu_bo[layer][1],
+            .dn = &self.se_dn_bo[layer][1],
+            .x = mixed_bf16 + M256 * DIM,
+            .y = sh_out_bf16 + M256 * DIM,
+        } };
         const seq = self.launchDie1();
-
-        const t_gu0 = &self.t_se_gu[0].?;
-        const t_dn0 = &self.t_se_dn[0].?;
-        var st = ScanStats{};
-        var err0: u32 = 0;
-        const s1 = bf16ToF16Checked(mixed_bf16, t_gu0.inputF16().ptr, M256 * DIM);
-        st.non_finite += s1.non_finite;
-        st.max_abs = @max(st.max_abs, s1.max_abs);
-        if (s1.non_finite == 0) {
-            t_gu0.submitWithResidentCmdBo(&self.devs[0], &self.se_gu_bo[layer][0]) catch {
-                err0 = 1;
-            };
-        } else err0 = 2;
-        if (err0 == 0) {
-            const s2 = siluMulGuToDownChecked(t_gu0.outputF16().ptr, t_dn0.inputF16().ptr, M256);
-            st.non_finite += s2.non_finite;
-            st.max_abs = @max(st.max_abs, s2.max_abs);
-            if (s2.non_finite == 0) {
-                t_dn0.submitWithResidentCmdBo(&self.devs[0], &self.se_dn_bo[layer][0]) catch {
-                    err0 = 3;
-                };
-            } else err0 = 4;
-        }
-        if (err0 == 0) {
-            const s3 = self.cv_helpers[0].runParallel(t_dn0.outputF16().ptr, sh_out_bf16, M256 * DIM);
-            st.non_finite += s3.non_finite;
-            st.max_abs = @max(st.max_abs, s3.max_abs);
-            if (s3.non_finite != 0) err0 = 5;
-        }
-        try self.finishDual(seq, err0, st);
+        const r0 = self.execDieOp(0, .{ .se_512 = .{
+            .gu = &self.se_gu_bo[layer][0],
+            .dn = &self.se_dn_bo[layer][0],
+            .x = mixed_bf16,
+            .y = sh_out_bf16,
+        } });
+        try self.finishDual(seq, r0.err, r0.st);
     }
 
     /// Run GDN `in_proj_z` for ALL 512 tokens across BOTH ANE dies (`M=256/die`).
@@ -1015,33 +682,26 @@ pub const Qwen4AnePrefillRig = struct {
         try self.beginSingleFlight();
         capabilities.cpuLoadFence();
 
-        self.cur_op = .linear_256;
-        self.cur_tmpl = &self.t_256_4k[1].?;
-        self.cur_rbo = &self.gdn_z_bo[gdn_slot][1];
-        self.cur_k = DIM;
-        self.cur_n = GDN_VAL;
-        self.cur_x = mixed_bf16 + M256 * DIM;
-        self.cur_y = gdn_z_bf16 + M256 * GDN_VAL;
+        self.cur_job = .{ .linear = .{
+            .rows = M256,
+            .tmpl = &self.t_256_4k[1].?,
+            .rbo = &self.gdn_z_bo[gdn_slot][1],
+            .x = mixed_bf16 + M256 * DIM,
+            .y = gdn_z_bf16 + M256 * GDN_VAL,
+            .k = DIM,
+            .n = GDN_VAL,
+        } };
         const seq = self.launchDie1();
-
-        const t0 = &self.t_256_4k[0].?;
-        var st = ScanStats{};
-        var err0: u32 = 0;
-        const s1 = bf16ToF16Checked(mixed_bf16, t0.inputF16().ptr, M256 * DIM);
-        st.non_finite += s1.non_finite;
-        st.max_abs = @max(st.max_abs, s1.max_abs);
-        if (s1.non_finite == 0) {
-            t0.submitWithResidentCmdBo(&self.devs[0], &self.gdn_z_bo[gdn_slot][0]) catch {
-                err0 = 1;
-            };
-        } else err0 = 2;
-        if (err0 == 0) {
-            const s2 = self.cv_helpers[0].runParallel(t0.outputF16().ptr, gdn_z_bf16, M256 * GDN_VAL);
-            st.non_finite += s2.non_finite;
-            st.max_abs = @max(st.max_abs, s2.max_abs);
-            if (s2.non_finite != 0) err0 = 3;
-        }
-        try self.finishDual(seq, err0, st);
+        const r0 = self.execDieOp(0, .{ .linear = .{
+            .rows = M256,
+            .tmpl = &self.t_256_4k[0].?,
+            .rbo = &self.gdn_z_bo[gdn_slot][0],
+            .x = mixed_bf16,
+            .y = gdn_z_bf16,
+            .k = DIM,
+            .n = GDN_VAL,
+        } });
+        try self.finishDual(seq, r0.err, r0.st);
     }
 
     /// Run `256` tokens (`[256..511]`, `M=128/die`) of `[2048 -> 8192]` (`gdn_qkv` or `attn_qg`).
@@ -1052,35 +712,26 @@ pub const Qwen4AnePrefillRig = struct {
         capabilities.cpuLoadFence();
 
         const bos = if (is_attn) &self.attn_qg_bo[slot] else &self.gdn_qkv_bo[slot];
-        self.cur_op = .linear_128;
-        self.cur_tmpl = &self.t_128_8k[1].?;
-        self.cur_rbo = &bos[1];
-        self.cur_k = DIM;
-        self.cur_n = GDN_CONV;
-        self.cur_x = mixed_bf16 + (M256 + M128) * DIM;
-        self.cur_y = out_bf16 + (M256 + M128) * GDN_CONV;
+        self.cur_job = .{ .linear = .{
+            .rows = M128,
+            .tmpl = &self.t_128_8k[1].?,
+            .rbo = &bos[1],
+            .x = mixed_bf16 + (M256 + M128) * DIM,
+            .y = out_bf16 + (M256 + M128) * GDN_CONV,
+            .k = DIM,
+            .n = GDN_CONV,
+        } };
         const seq = self.launchDie1();
-
-        const t0 = &self.t_128_8k[0].?;
-        var st = ScanStats{};
-        var err0: u32 = 0;
-        const x0 = mixed_bf16 + M256 * DIM;
-        const y0 = out_bf16 + M256 * GDN_CONV;
-        const s1 = bf16ToF16Checked(x0, t0.inputF16().ptr, M128 * DIM);
-        st.non_finite += s1.non_finite;
-        st.max_abs = @max(st.max_abs, s1.max_abs);
-        if (s1.non_finite == 0) {
-            t0.submitWithResidentCmdBo(&self.devs[0], &bos[0]) catch {
-                err0 = 1;
-            };
-        } else err0 = 2;
-        if (err0 == 0) {
-            const s2 = self.cv_helpers[0].runParallel(t0.outputF16().ptr, y0, M128 * GDN_CONV);
-            st.non_finite += s2.non_finite;
-            st.max_abs = @max(st.max_abs, s2.max_abs);
-            if (s2.non_finite != 0) err0 = 3;
-        }
-        try self.finishDual(seq, err0, st);
+        const r0 = self.execDieOp(0, .{ .linear = .{
+            .rows = M128,
+            .tmpl = &self.t_128_8k[0].?,
+            .rbo = &bos[0],
+            .x = mixed_bf16 + M256 * DIM,
+            .y = out_bf16 + M256 * GDN_CONV,
+            .k = DIM,
+            .n = GDN_CONV,
+        } });
+        try self.finishDual(seq, r0.err, r0.st);
     }
 
     pub fn profileSingleDieSubTimings(self: *Qwen4AnePrefillRig, mixed_bf16: [*]const u16, out_bf16: [*]u16) void {
@@ -1138,8 +789,14 @@ pub const Qwen4AnePrefillRig = struct {
         const denom: f64 = @floatFromInt(completed);
         std.debug.print("  ANE Die0 sub ({d}x cold-layer avg): GDN_Z(in={d:.2} hw={d:.2} out={d:.2} sum={d:.2}ms) | LIN_128x8K(in={d:.2} hw={d:.2} out={d:.2} sum={d:.2}ms)\n", .{
             completed,
-            z_in / denom, z_hw / denom, z_out / denom, (z_in + z_hw + z_out) / denom,
-            q_in / denom, q_hw / denom, q_out / denom, (q_in + q_hw + q_out) / denom,
+            z_in / denom,
+            z_hw / denom,
+            z_out / denom,
+            (z_in + z_hw + z_out) / denom,
+            q_in / denom,
+            q_hw / denom,
+            q_out / denom,
+            (q_in + q_hw + q_out) / denom,
         });
     }
 };
@@ -1148,132 +805,8 @@ pub const Qwen4AnePrefillRig = struct {
 // Offline unit tests (no ANE hardware required)
 // ---------------------------------------------------------------------------
 
-test "packAffine8H13 matches verified H13 physical layouts for all 4 geometries" {
-    const alloc = std.testing.allocator;
-
-    // 1. M256 K=512 N=2048 (sub_planes=4): verify plane 16 lands at dst_pl=1, plane 1 lands at dst_pl=4!
-    {
-        const N: usize = 2048;
-        const K: usize = 512;
-        const w = try alloc.alloc(u8, N * K);
-        defer alloc.free(w);
-        const s = try alloc.alloc(u16, N * (K / 128));
-        defer alloc.free(s);
-        const b = try alloc.alloc(u16, N * (K / 128));
-        defer alloc.free(b);
-        const dst = try alloc.alloc(u16, N * K);
-        defer alloc.free(dst);
-        @memset(s, weights_mod.f32ToBf16(1.0));
-        @memset(b, 0);
-        for (0..N) |r| {
-            for (0..K) |k| {
-                w[r * K + k] = @intCast((r / 16 + k) & 0x7F);
-            }
-        }
-        try packAffine8H13(.m256_k512, .{ .w_ptr = w.ptr, .s_ptr = s.ptr, .b_ptr = b.ptr, .M = N, .K = K, .group_size = 128 }, N, 0, dst);
-        // pl=16 -> loc=16 -> dst_pl = (16%16)*4 + (16/16) = 1 -> rows [256..271]
-        const v_pl16: f16 = @bitCast(dst[1 * 512 * 16 + 3 * 16 + 5]);
-        try std.testing.expectEqual(@as(f32, @floatFromInt((16 + 3) & 0x7F)), @as(f32, @floatCast(v_pl16)));
-        // pl=1 -> loc=1 -> dst_pl = 4 -> rows [16..31]
-        const v_pl1: f16 = @bitCast(dst[4 * 512 * 16 + 7 * 16 + 2]);
-        try std.testing.expectEqual(@as(f32, @floatFromInt((1 + 7) & 0x7F)), @as(f32, @floatCast(v_pl1)));
-    }
-
-    // 2. M128 K=4096 N=2048 (256-row stride + 2 K-halves): verify plane 16 (row 256) at dst_pl=1, kh=1 at k=2048!
-    {
-        const N: usize = 2048;
-        const K: usize = 4096;
-        const w = try alloc.alloc(u8, N * K);
-        defer alloc.free(w);
-        const s = try alloc.alloc(u16, N * (K / 64));
-        defer alloc.free(s);
-        const b = try alloc.alloc(u16, N * (K / 64));
-        defer alloc.free(b);
-        const dst = try alloc.alloc(u16, N * K);
-        defer alloc.free(dst);
-        @memset(s, weights_mod.f32ToBf16(1.0));
-        @memset(b, 0);
-        // Tag: row 259 (pl=16, lane=3) at k=5 -> 42; at k=2053 (kh=1, kk=5) -> 99
-        @memset(w, 0);
-        w[259 * K + 5] = 42;
-        w[259 * K + 2053] = 99;
-        // Tag: row 128 (pl=8 -> half=1, sub=0, grp=0 -> dst_pl=64) at k=0 -> 77
-        w[128 * K + 0] = 77;
-        try packAffine8H13(.m128_k4096, .{ .w_ptr = w.ptr, .s_ptr = s.ptr, .b_ptr = b.ptr, .M = N, .K = K, .group_size = 64 }, N, 0, dst);
-        // pl=16 -> half=0, sub=0, grp=1 -> dst_pl=1 -> kh=0 at block 2, kh=1 at block 3
-        try std.testing.expectEqual(@as(f32, 42.0), @as(f32, @floatCast(@as(f16, @bitCast(dst[(1 * 2 + 0) * 2048 * 16 + 5 * 16 + 3])))));
-        try std.testing.expectEqual(@as(f32, 99.0), @as(f32, @floatCast(@as(f16, @bitCast(dst[(1 * 2 + 1) * 2048 * 16 + 5 * 16 + 3])))));
-        try std.testing.expectEqual(@as(f32, 77.0), @as(f32, @floatCast(@as(f16, @bitCast(dst[(64 * 2 + 0) * 2048 * 16 + 0])))));
-    }
-}
-
-test "siluMulGuToDownChecked catches saturated negative gate and validateHyperInject is read-only" {
-    const alloc = std.testing.allocator;
-    const gu = try alloc.alloc(f16, 2 * INTER);
-    defer alloc.free(gu);
-    const dn = try alloc.alloc(f16, INTER);
-    defer alloc.free(dn);
-    @memset(gu, @as(f16, 1.0));
-    // Negative saturated gate (-40000) would yield ~0 after SiLU — must still flag non_finite!
-    gu[7] = @as(f16, -40000.0);
-    const st = siluMulGuToDownChecked(gu.ptr, dn.ptr, 1);
-    try std.testing.expect(st.non_finite > 0);
-
-    // validateHyperInject flags saturated projection WITHOUT mutating hyper!
-    const src = try alloc.alloc(f16, DIM);
-    defer alloc.free(src);
-    const hyp = try alloc.alloc(u16, 4 * DIM);
-    defer alloc.free(hyp);
-    const inj = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
-    @memset(src, @as(f16, 1.0));
-    @memset(hyp, weights_mod.f32ToBf16(2.0));
-    src[13] = @as(f16, 40000.0);
-    const vst = validateHyperInject(src.ptr, &inj, hyp.ptr, 1);
-    try std.testing.expect(vst.non_finite > 0);
-    // Every single hyper lane remains untouched (2.0)!
-    for (hyp) |v| try std.testing.expectEqual(weights_mod.f32ToBf16(2.0), v);
-}
-
-test "branchless umax.8h bf16ToF16Checked and f16ToBf16Checked exact saturation/NaN boundaries and tails" {
-    const alloc = std.testing.allocator;
-    // Test tail lengths exercising 16-wide, 8-wide, and scalar tail loops
-    for ([_]usize{ 1, 7, 8, 9, 15, 16, 17, 33 }) |cnt| {
-        const bf_src = try alloc.alloc(u16, cnt);
-        defer alloc.free(bf_src);
-        const f16_buf = try alloc.alloc(f16, cnt);
-        defer alloc.free(f16_buf);
-        const bf_dst = try alloc.alloc(u16, cnt);
-        defer alloc.free(bf_dst);
-
-        // Max safe BF16 below SAT_LIMIT (32768.0): 0x46FF = 32640.0 (and -32640.0 = 0xC6FF)
-        for (0..cnt) |i| bf_src[i] = if ((i & 1) == 0) 0x46FF else 0xC6FF;
-        const st_ok = bf16ToF16Checked(bf_src.ptr, f16_buf.ptr, cnt);
-        try std.testing.expectEqual(@as(u32, 0), st_ok.non_finite);
-        try std.testing.expectEqual(@as(f32, 32640.0), st_ok.max_abs);
-
-        // Catch >= 32768.0 (0x4700, 0xC700), +Inf (0x7F80), -Inf (0xFF80), NaN (0x7FC0) at last lane!
-        for ([_]u16{ 0x4700, 0xC700, 0x7F80, 0xFF80, 0x7FC0 }) |bad| {
-            bf_src[cnt - 1] = bad;
-            const st_bad = bf16ToF16Checked(bf_src.ptr, f16_buf.ptr, cnt);
-            try std.testing.expect(st_bad.non_finite > 0);
-        }
-
-        // Max safe FP16 below SAT_LIMIT (32768.0): 0x77FF = 32752.0 (and -32752.0 = 0xF7FF)
-        for (0..cnt) |i| f16_buf[i] = @bitCast(@as(u16, if ((i & 1) == 0) 0x77FF else 0xF7FF));
-        const st_fok = f16ToBf16Checked(f16_buf.ptr, bf_dst.ptr, cnt);
-        try std.testing.expectEqual(@as(u32, 0), st_fok.non_finite);
-        try std.testing.expectEqual(@as(f32, 32752.0), st_fok.max_abs);
-        for (0..cnt) |i| {
-            try std.testing.expectEqual(weights_mod.f32ToBf16(@floatCast(f16_buf[i])), bf_dst[i]);
-        }
-
-        // Catch FP16 >= 32768.0 (0x7800, 0xF800), +Inf (0x7C00), -Inf (0xFC00), NaN (0x7E00) at last lane!
-        for ([_]u16{ 0x7800, 0xF800, 0x7C00, 0xFC00, 0x7E00 }) |bad_h| {
-            f16_buf[cnt - 1] = @bitCast(bad_h);
-            const st_fbad = f16ToBf16Checked(f16_buf.ptr, bf_dst.ptr, cnt);
-            try std.testing.expect(st_fbad.non_finite > 0);
-        }
-    }
+test {
+    _ = ane_pack;
 }
 
 test "OutConvHelper parallel f16ToBf16Checked matches scalar and catches upper-half saturation" {

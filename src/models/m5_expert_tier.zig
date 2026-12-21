@@ -17,6 +17,7 @@ const hal = @import("../hal/device.zig");
 const kabi = @import("../kernels/abi.zig");
 const safetensors = @import("../safetensors.zig");
 const weights_mod = @import("../weights.zig");
+const tier_common = @import("expert_tier_common.zig");
 
 pub const NUM_EXPERTS: usize = 512;
 pub const MAX_MOE_LAYERS: usize = 29; // 28 trunk MoE layers + 1 optional MTP layer
@@ -26,32 +27,9 @@ pub const EXP_W1S_BYTES: u64 = 98_304;
 pub const EXP_W2_BYTES: u64 = 1_572_864;
 pub const EXP_W2S_BYTES: u64 = 98_304;
 
-pub const SlotState = enum(u8) {
-    cold = 0,
-    loading = 1,
-    resident = 2,
-    retiring = 3,
-};
-
-pub const CacheSlot = struct {
-    slab_idx: u16 = 0,
-    slab_off: u64 = 0,
-    gpu_va: u64 = 0,
-    state: SlotState = .cold,
-    owner_layer: u16 = 0xFFFF,
-    owner_expert: u16 = 0xFFFF,
-};
-
-pub const TierStats = struct {
-    total_experts: u32 = 0,
-    vram_slots: u32 = 0,
-    vram_bytes: u64 = 0,
-    host_bytes: u64 = 0,
-    vram_hits: u64 = 0,
-    ram_hits: u64 = 0,
-    dma_promotions: u64 = 0,
-    cpu_experts: u64 = 0,
-};
+pub const SlotState = tier_common.SlotState;
+pub const CacheSlot = tier_common.CacheSlot;
+pub const TierStats = tier_common.TierStats;
 
 pub const M5ExpertTierManager = struct {
     allocator: std.mem.Allocator,
@@ -121,35 +99,15 @@ pub const M5ExpertTierManager = struct {
         const max_total_experts: u32 = @intCast(num_layers * NUM_EXPERTS);
         const affordable_slots: u32 = @intCast(@min(@as(u64, max_total_experts), vram_budget_bytes / EXP_TOTAL_BYTES));
         if (affordable_slots > 0) {
-            self.slots = try allocator.alloc(CacheSlot, affordable_slots);
-            @memset(self.slots, CacheSlot{});
-
-            var rem = affordable_slots;
-            var s_idx: usize = 0;
-            while (rem > 0) {
-                const take: u32 = @min(rem, SLAB_EXPERTS);
-                const slab_bytes = @as(u64, take) * EXP_TOTAL_BYTES;
-                try self.vram_slabs.ensureUnusedCapacity(allocator, 1);
-                const slab = dev.allocBuffer(slab_bytes, .vram_local, .bulk, false) catch break;
-                const slab_id: u16 = @intCast(self.vram_slabs.items.len);
-                self.vram_slabs.appendAssumeCapacity(slab);
-                self.stats.vram_bytes += slab_bytes;
-                for (0..take) |k| {
-                    const off = @as(u64, k) * EXP_TOTAL_BYTES;
-                    self.slots[s_idx] = .{
-                        .slab_idx = slab_id,
-                        .slab_off = off,
-                        .gpu_va = slab.gpu_va + off,
-                        .state = .cold,
-                    };
-                    s_idx += 1;
-                }
-                rem -= take;
-            }
-            if (s_idx < affordable_slots) {
-                self.slots = try allocator.realloc(self.slots, s_idx);
-            }
-            self.stats.vram_slots = @intCast(self.slots.len);
+            self.slots = try tier_common.allocVramSlots(
+                allocator,
+                dev,
+                &self.vram_slabs,
+                &self.stats,
+                EXP_TOTAL_BYTES,
+                SLAB_EXPERTS,
+                affordable_slots,
+            );
 
             // Partition hot VRAM slots: when MTP is loaded, cap layer 28 (MTP) at 128 hot slots
             // so the 28 trunk MoE layers retain maximum VRAM residency!
@@ -174,28 +132,21 @@ pub const M5ExpertTierManager = struct {
 
             // Bulk-populate initial VRAM hot slots via hardware DMA_COPY (batching per layer!)
             for (0..num_layers) |l| {
-                const start = self.layer_slot_start[l];
-                const cnt = self.layer_slot_count[l];
-                const tbl = self.tableHostSlice(l);
-                for (0..cnt) |k| {
-                    const eid: u32 = @intCast(k);
-                    const slot_idx = start + @as(u32, @intCast(k));
-                    const sl = &self.slots[slot_idx];
-                    sl.state = .loading;
-                    try dev.copySync(
-                        &self.vram_slabs.items[sl.slab_idx],
-                        sl.slab_off,
-                        &self.host_slabs.items[l],
-                        @as(u64, eid) * EXP_TOTAL_BYTES,
-                        EXP_TOTAL_BYTES,
-                        COPY_TIMEOUT_NS,
-                    );
-                    sl.owner_layer = @intCast(l);
-                    sl.owner_expert = @intCast(eid);
-                    sl.state = .resident;
-                    self.expert_slot[l][eid] = @intCast(slot_idx);
-                    tbl[eid] = makeEntry(sl.gpu_va, true);
-                }
+                try tier_common.populateLayerSlots(
+                    kabi.M5ExpertTierEntry,
+                    makeEntry,
+                    dev,
+                    self.vram_slabs.items,
+                    &self.host_slabs.items[l],
+                    self.slots,
+                    l,
+                    self.layer_slot_start[l],
+                    self.layer_slot_count[l],
+                    &self.expert_slot[l],
+                    self.tableHostSlice(l),
+                    EXP_TOTAL_BYTES,
+                    COPY_TIMEOUT_NS,
+                );
             }
             hal.nv_memory.cpuStoreFence();
         }
@@ -205,23 +156,12 @@ pub const M5ExpertTierManager = struct {
     }
 
     pub fn deinitChecked(self: *M5ExpertTierManager) !void {
-        var had_err = false;
+        var had_err = tier_common.freeSlabsChecked(self.allocator, self.dev, &self.vram_slabs);
+        if (tier_common.freeSlabsChecked(self.allocator, self.dev, &self.host_slabs)) had_err = true;
         if (self.slots.len > 0) {
             self.allocator.free(self.slots);
             self.slots = &.{};
         }
-        for (self.vram_slabs.items) |*s| {
-            self.dev.freeBufferChecked(s) catch {
-                had_err = true;
-            };
-        }
-        self.vram_slabs.clearAndFree(self.allocator);
-        for (self.host_slabs.items) |*s| {
-            self.dev.freeBufferChecked(s) catch {
-                had_err = true;
-            };
-        }
-        self.host_slabs.clearAndFree(self.allocator);
         if (self.table_buf.size > 0) {
             self.dev.freeBufferChecked(&self.table_buf) catch {
                 had_err = true;
@@ -402,35 +342,23 @@ pub const M5ExpertTierManager = struct {
             }
             const cand_eid = top_eid orelse continue;
 
-            var victim_idx: ?u32 = null;
-            var best_hits: u32 = std.math.maxInt(u32);
-            var best_last: u64 = std.math.maxInt(u64);
-            for (slot_start .. slot_start + slot_count) |si| {
-                const sl = &self.slots[si];
-                if (sl.state == .cold) {
-                    victim_idx = @intCast(si);
-                    best_hits = 0;
-                    break;
-                }
-                if (sl.state != .resident) continue;
-                const oe = sl.owner_expert;
-                // Critical safety invariant: NEVER evict an expert used in this token!
-                if (oe < NUM_EXPERTS and self.last_step[mi][oe] == now) continue;
-                const oh = if (oe < NUM_EXPERTS) self.hits[mi][oe] else 0;
-                const ol = if (oe < NUM_EXPERTS) self.last_step[mi][oe] else 0;
-                if (oh < best_hits or (oh == best_hits and ol < best_last)) {
-                    best_hits = oh;
-                    best_last = ol;
-                    victim_idx = @intCast(si);
-                }
-            }
-            const vsi = victim_idx orelse continue;
-            if (self.slots[vsi].state == .resident and top_hits <= best_hits) continue;
+            const victim = tier_common.pickVictimSlot(
+                self.slots,
+                slot_start,
+                slot_count,
+                mi,
+                NUM_EXPERTS,
+                &self.hits[mi],
+                &self.last_step[mi],
+                now,
+            ) orelse continue;
+            const vsi = victim.slot;
+            if (!victim.is_cold and top_hits <= victim.hits) continue;
 
-            const margin: u32 = if (self.slots[vsi].state == .cold)
+            const margin: u32 = if (victim.is_cold)
                 top_hits + 1024
             else
-                top_hits - best_hits;
+                top_hits - victim.hits;
 
             const c = Cand{
                 .moe_layer = @intCast(mi),
@@ -583,30 +511,20 @@ pub const M5ExpertTierManager = struct {
             if (cap == 0 or slot_count == 0) continue;
             const cand_eid = top_eid orelse continue;
 
-            var victim_idx: ?u32 = null;
-            var best_hits: u32 = std.math.maxInt(u32);
-            var best_last: u64 = std.math.maxInt(u64);
-            for (slot_start .. slot_start + slot_count) |si| {
-                const sl = &self.slots[si];
-                if (sl.state == .cold) {
-                    victim_idx = @intCast(si);
-                    best_hits = 0;
-                    break;
-                }
-                if (sl.state != .resident) continue;
-                const oe = sl.owner_expert;
-                const oh = if (oe < NUM_EXPERTS) self.hits[mi][oe] else 0;
-                const ol = if (oe < NUM_EXPERTS) self.last_step[mi][oe] else 0;
-                if (oh < best_hits or (oh == best_hits and ol < best_last)) {
-                    best_hits = oh;
-                    best_last = ol;
-                    victim_idx = @intCast(si);
-                }
-            }
-            const vsi = victim_idx orelse continue;
-            if (self.slots[vsi].state == .resident and top_hits <= best_hits) continue;
+            const victim = tier_common.pickVictimSlot(
+                self.slots,
+                slot_start,
+                slot_count,
+                mi,
+                NUM_EXPERTS,
+                &self.hits[mi],
+                &self.last_step[mi],
+                null,
+            ) orelse continue;
+            const vsi = victim.slot;
+            if (!victim.is_cold and top_hits <= victim.hits) continue;
 
-            const margin: u32 = if (self.slots[vsi].state == .cold) top_hits + 1024 else top_hits - best_hits;
+            const margin: u32 = if (victim.is_cold) top_hits + 1024 else top_hits - victim.hits;
             const item = Cand{ .moe_layer = @intCast(mi), .eid = @intCast(cand_eid), .victim_slot = vsi, .margin = margin };
             if (best_cnt < cap) {
                 best[best_cnt] = item;

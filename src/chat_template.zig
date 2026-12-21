@@ -140,7 +140,7 @@ fn extractTextContent(allocator: std.mem.Allocator, content_opt: ?std.json.Value
     return out.toOwnedSlice(allocator);
 }
 
-fn getObjString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+pub fn getObjString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
     return if (v == .string) v.string else null;
 }

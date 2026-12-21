@@ -1,11 +1,16 @@
 //! CLI runner for bare-metal Mistral 5 Nano (`NemoChonk-Nano-95B-A7B`) on NVIDIA RTX GPUs.
 
 const std = @import("std");
-const hal = @import("hal/device.zig");
 const mistral5 = @import("models/mistral5_nv.zig");
 const tok_mod = @import("tokenizer.zig");
 const m5_tpl = @import("mistral_chat_template.zig");
 const sampler = @import("sampler.zig");
+const cli_args = @import("cli_args.zig");
+
+fn emitPiece(tk: *const tok_mod.Tokenizer, tok: u32) void {
+    const piece = tk.tokenBytes(tok);
+    if (piece.len > 0) std.debug.print("{s}", .{piece});
+}
 
 pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var gpu_sel: ?[]const u8 = null;
@@ -24,49 +29,38 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
     var use_mtp: bool = false;
     var prompt_repeat: usize = 1;
 
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.eql(u8, a, "--gpu") and i + 1 < args.len) {
-            i += 1;
-            gpu_sel = args[i];
-        } else if (std.mem.eql(u8, a, "--model") and i + 1 < args.len) {
-            i += 1;
-            model_dir = args[i];
-        } else if (std.mem.eql(u8, a, "--prompt") and i + 1 < args.len) {
-            i += 1;
-            prompt = args[i];
-        } else if (std.mem.eql(u8, a, "--max-tokens") and i + 1 < args.len) {
-            i += 1;
-            max_tokens = try std.fmt.parseInt(usize, args[i], 10);
-        } else if (std.mem.eql(u8, a, "--max-ctx") and i + 1 < args.len) {
-            i += 1;
-            max_ctx = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, a, "--vram-mb") and i + 1 < args.len) {
-            i += 1;
-            vram_mb = try std.fmt.parseInt(u64, args[i], 10);
+    var ac = cli_args.ArgCursor{ .args = args };
+    while (ac.next()) |a| {
+        if (std.mem.eql(u8, a, "--gpu")) {
+            gpu_sel = try ac.requireStr();
+        } else if (std.mem.eql(u8, a, "--model")) {
+            model_dir = try ac.requireStr();
+        } else if (std.mem.eql(u8, a, "--prompt")) {
+            prompt = try ac.requireStr();
+        } else if (std.mem.eql(u8, a, "--max-tokens")) {
+            max_tokens = try ac.requireInt(usize);
+        } else if (std.mem.eql(u8, a, "--max-ctx")) {
+            max_ctx = try ac.requireInt(u32);
+        } else if (std.mem.eql(u8, a, "--vram-mb")) {
+            vram_mb = try ac.requireInt(u64);
         } else if (std.mem.eql(u8, a, "--no-hybrid")) {
             hybrid_moe = false;
         } else if (std.mem.eql(u8, a, "--no-fp8-dense")) {
             fp8_dense = false;
-        } else if (std.mem.eql(u8, a, "--cpu-threads") and i + 1 < args.len) {
-            i += 1;
-            cpu_threads = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--cpu-threads")) {
+            cpu_threads = try ac.requireInt(usize);
         } else if (std.mem.eql(u8, a, "--raw")) {
             raw_mode = true;
-        } else if (std.mem.eql(u8, a, "--effort") and i + 1 < args.len) {
-            i += 1;
-            effort = try m5_tpl.MistralEffort.parse(args[i]);
-        } else if (std.mem.eql(u8, a, "--temp") and i + 1 < args.len) {
-            i += 1;
-            temperature = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, a, "--effort")) {
+            effort = try m5_tpl.MistralEffort.parse(try ac.requireStr());
+        } else if (std.mem.eql(u8, a, "--temp")) {
+            temperature = try ac.requireFloat(f32);
         } else if (std.mem.eql(u8, a, "--profile")) {
             profile_mode = true;
         } else if (std.mem.eql(u8, a, "--mtp")) {
             use_mtp = true;
-        } else if (std.mem.eql(u8, a, "--prompt-repeat") and i + 1 < args.len) {
-            i += 1;
-            prompt_repeat = @max(1, try std.fmt.parseInt(usize, args[i], 10));
+        } else if (std.mem.eql(u8, a, "--prompt-repeat")) {
+            prompt_repeat = @max(1, try ac.requireInt(usize));
         } else {
             std.debug.print("unknown flag: {s}\n", .{a});
             return error.InvalidArgument;
@@ -112,21 +106,18 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
     if (prompt_ids.len > 24) std.debug.print("...", .{});
     std.debug.print("\n", .{});
 
-    var dev: hal.Device = .{};
-    try dev.initNvidiaInPlace(gpu_sel);
-    errdefer dev.deinit();
-    try dev.initComputeEngine(512);
-    const boosted = dev.enablePerfBoost();
-    const free_before = try dev.queryFreeVram();
+    var sess: cli_args.NvCliSession = .{};
+    try sess.initInPlace(gpu_sel, 512);
+    errdefer sess.deinit();
     std.debug.print("GPU ready: {s} (isa={s}, perf_boost={}, free_vram={d} MiB)\n", .{
-        dev.caps.name(),
-        @tagName(dev.caps.isa),
-        boosted,
-        free_before / (1024 * 1024),
+        sess.dev.caps.name(),
+        @tagName(sess.dev.caps.isa),
+        sess.boosted,
+        sess.free_before / (1024 * 1024),
     });
 
     {
-        var model = try mistral5.Mistral5Nv.init(allocator, &dev, model_dir, .{
+        var model = try mistral5.Mistral5Nv.init(allocator, &sess.dev, model_dir, .{
             .max_ctx = max_ctx,
             .vram_budget_mb = vram_mb,
             .hybrid_moe = hybrid_moe,
@@ -167,8 +158,7 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         var mtp_accepts: usize = 0;
 
         if (use_mtp and model.canMtpDraft() and max_tokens > 1 and cur != mistral5.EOS_TOKEN_ID) {
-            const piece0 = tokenizer.tokenBytes(cur);
-            if (piece0.len > 0) std.debug.print("{s}", .{piece0});
+            emitPiece(&tokenizer, cur);
             gen_count += 1;
 
             var draft = try model.mtpDraftInitial(cur);
@@ -179,8 +169,7 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
                     decode_ns += st.elapsed_ns;
                     cur = st.token_id;
                     if (cur == mistral5.EOS_TOKEN_ID) break;
-                    const p = tokenizer.tokenBytes(cur);
-                    if (p.len > 0) std.debug.print("{s}", .{p});
+                    emitPiece(&tokenizer, cur);
                     gen_count += 1;
                     continue;
                 }
@@ -193,20 +182,17 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
                     mtp_accepts += 1;
                     dec_steps += 2;
                     if (res.tok0 == mistral5.EOS_TOKEN_ID) break;
-                    const p0 = tokenizer.tokenBytes(res.tok0);
-                    if (p0.len > 0) std.debug.print("{s}", .{p0});
+                    emitPiece(&tokenizer, res.tok0);
                     gen_count += 1;
                     if (gen_count >= max_tokens or res.tok1 == mistral5.EOS_TOKEN_ID) break;
-                    const p1 = tokenizer.tokenBytes(res.tok1);
-                    if (p1.len > 0) std.debug.print("{s}", .{p1});
+                    emitPiece(&tokenizer, res.tok1);
                     gen_count += 1;
                     cur = res.tok1;
                     draft = res.next_draft;
                 } else {
                     dec_steps += 1;
                     if (res.tok0 == mistral5.EOS_TOKEN_ID) break;
-                    const p0 = tokenizer.tokenBytes(res.tok0);
-                    if (p0.len > 0) std.debug.print("{s}", .{p0});
+                    emitPiece(&tokenizer, res.tok0);
                     gen_count += 1;
                     cur = res.tok0;
                     draft = res.next_draft;
@@ -215,10 +201,7 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         } else {
             while (gen_count < max_tokens) {
                 if (cur == mistral5.EOS_TOKEN_ID) break;
-                const piece = tokenizer.tokenBytes(cur);
-                if (piece.len > 0) {
-                    std.debug.print("{s}", .{piece});
-                }
+                emitPiece(&tokenizer, cur);
                 gen_count += 1;
                 if (gen_count >= max_tokens) break;
 
@@ -273,15 +256,5 @@ pub fn cmdMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         }
     }
 
-    const free_after = try dev.queryFreeVram();
-    const leak_mb: i64 = @divTrunc(@as(i64, @intCast(free_before)) - @as(i64, @intCast(free_after)), 1024 * 1024);
-    try dev.deinitChecked();
-    const active = dev.nv.mem.active_allocations;
-    std.debug.print("VRAM check: before={d} MiB after={d} MiB delta={d} MiB active_allocs={d}\n", .{
-        free_before / (1024 * 1024),
-        free_after / (1024 * 1024),
-        leak_mb,
-        active,
-    });
-    if (active != 0 or leak_mb > 4) return error.VramLeakDetected;
+    try sess.finishChecked(4);
 }

@@ -1,6 +1,7 @@
 //! Embedded compiled NVIDIA cubin registry (sm_86 Ampere + sm_120 Blackwell).
 //! Zero runtime NVRTC / libcuda dependency: binaries are compiled ahead-of-time via ptxas/nvcc.
 
+const std = @import("std");
 const capabilities = @import("../../hal/capabilities.zig");
 
 pub const KernelId = enum {
@@ -138,90 +139,48 @@ pub fn getKernel(isa: capabilities.ComputeIsa, id: KernelId) RegistryError!Kerne
         .membw => .{ .entry = "nano_membw", .cubin = if (isa == .nv_sm86) membw_sm_86 else membw_sm_120 },
         .rmsnorm => .{ .entry = "nano_rmsnorm", .cubin = if (isa == .nv_sm86) rmsnorm_sm_86 else rmsnorm_sm_120 },
         .affine8 => .{ .entry = "nano_affine8", .cubin = if (isa == .nv_sm86) affine8_sm_86 else affine8_sm_120 },
-        .qwen4_embed_affine8 => .{ .entry = "qwen4_embed_affine8", .cubin = q4 },
-        .qwen4_qmm_affine8 => .{ .entry = "qwen4_qmm_affine8", .cubin = q4 },
-        .qwen4_ple_gate => .{ .entry = "qwen4_ple_gate", .cubin = q4 },
-        .qwen4_ple_conv => .{ .entry = "qwen4_ple_conv", .cubin = q4 },
-        .qwen4_hc_norm_down => .{ .entry = "qwen4_hc_norm_down", .cubin = q4 },
-        .qwen4_hc_norm_down_d => .{ .entry = "qwen4_hc_norm_down_d", .cubin = q4 },
-        .qwen4_hc_fuse => .{ .entry = "qwen4_hc_fuse", .cubin = q4 },
-        .qwen4_gdn_conv => .{ .entry = "qwen4_gdn_conv", .cubin = q4 },
-        .qwen4_gdn_delta => .{ .entry = "qwen4_gdn_delta", .cubin = q4 },
-        .qwen4_rmsnorm_gated => .{ .entry = "qwen4_rmsnorm_gated", .cubin = q4 },
-        .qwen4_attn_qk_rope => .{ .entry = "qwen4_attn_qk_rope", .cubin = q4 },
-        .qwen4_attn_sdpa => .{ .entry = "qwen4_attn_sdpa", .cubin = q4 },
-        .qwen4_moe_router => .{ .entry = "qwen4_moe_router", .cubin = q4 },
-        .qwen4_sh_gate_up => .{ .entry = "qwen4_sh_gate_up", .cubin = q4 },
-        .qwen4_moe_gate_up => .{ .entry = "qwen4_moe_gate_up", .cubin = q4 },
-        .qwen4_moe_down_fused => .{ .entry = "qwen4_moe_down_fused", .cubin = q4 },
-        .qwen4_qmm_affine6 => .{ .entry = "qwen4_qmm_affine6", .cubin = q4 },
-        .qwen4_qmm_affine6_s1 => .{ .entry = "qwen4_qmm_affine6_s1", .cubin = q4 },
-        .qwen4_argmax_fast => .{ .entry = "qwen4_argmax_fast", .cubin = q4 },
-        .qwen4_mtp_prep => .{ .entry = "qwen4_mtp_prep", .cubin = q4 },
-        .qwen4_attn_qk_rope_q8 => .{ .entry = "qwen4_attn_qk_rope_q8", .cubin = q4 },
-        .qwen4_attn_sdpa_q8 => .{ .entry = "qwen4_attn_sdpa_q8", .cubin = q4 },
-        .qwen4_qmm_affine8_s2 => .{ .entry = "qwen4_qmm_affine8_s2", .cubin = q4 },
-        .qwen4_hc_norm_down_s2_d => .{ .entry = "qwen4_hc_norm_down_s2_d", .cubin = q4 },
-        .qwen4_hc_up_s2 => .{ .entry = "qwen4_hc_up_s2", .cubin = q4 },
-        .qwen4_sh_gate_up_s2 => .{ .entry = "qwen4_sh_gate_up_s2", .cubin = q4 },
-        .qwen4_moe_gate_up_s2 => .{ .entry = "qwen4_moe_gate_up_s2", .cubin = q4 },
-        .qwen4_moe_down_fused_s2 => .{ .entry = "qwen4_moe_down_fused_s2", .cubin = q4 },
-        .qwen4_qmm_affine6_s2 => .{ .entry = "qwen4_qmm_affine6_s2", .cubin = q4 },
-        .qwen4_cand_compact => .{ .entry = "qwen4_cand_compact", .cubin = q4 },
-        .qwen4_qmm_affine8_gemm => .{ .entry = "qwen4_qmm_affine8_gemm", .cubin = q4 },
-        .qwen4_sh_gate_up_gemm => .{ .entry = "qwen4_sh_gate_up_gemm", .cubin = q4 },
-        .qwen4_moe_router_gemm => .{ .entry = "qwen4_moe_router_gemm", .cubin = q4 },
-        .qwen4_moe_group => .{ .entry = "qwen4_moe_group", .cubin = q4 },
-        .qwen4_moe_gate_up_gemm => .{ .entry = "qwen4_moe_gate_up_gemm", .cubin = q4 },
-        .qwen4_moe_down_gemm => .{ .entry = "qwen4_moe_down_gemm", .cubin = q4 },
-        .qwen4_moe_combine_s => .{ .entry = "qwen4_moe_combine_s", .cubin = q4 },
-        .qwen4_moe_gate_up_tier => .{ .entry = "qwen4_moe_gate_up_tier", .cubin = q4 },
-        .qwen4_moe_down_fused_tier => .{ .entry = "qwen4_moe_down_fused_tier", .cubin = q4 },
-        .qwen4_attn_prefill_q8 => .{ .entry = "qwen4_attn_prefill_q8", .cubin = q4 },
-        .qwen4_attn_prefill_bf16 => .{ .entry = "qwen4_attn_prefill_bf16", .cubin = q4 },
-        .m5_embed_wide => .{ .entry = "m5_embed_wide", .cubin = m5 },
-        .m5_wide_read_norm => .{ .entry = "m5_wide_read_norm", .cubin = m5 },
-        .m5_wide_write => .{ .entry = "m5_wide_write", .cubin = m5 },
-        .m5_bf16_gemv => .{ .entry = "m5_bf16_gemv", .cubin = m5 },
-        .m5_bf16_gemm => .{ .entry = "m5_bf16_gemm", .cubin = m5 },
-        .m5_gdp_conv => .{ .entry = "m5_gdp_conv", .cubin = m5 },
-        .m5_gdp_delta_h3 => .{ .entry = "m5_gdp_delta_h3", .cubin = m5 },
-        .m5_layernorm => .{ .entry = "m5_layernorm", .cubin = m5 },
-        .m5_kv_store => .{ .entry = "m5_kv_store", .cubin = m5 },
-        .m5_dsa_score => .{ .entry = "m5_dsa_score", .cubin = m5 },
-        .m5_dsa_topk => .{ .entry = "m5_dsa_topk", .cubin = m5 },
-        .m5_sparse_mqa_sdpa => .{ .entry = "m5_sparse_mqa_sdpa", .cubin = m5 },
-        .m5_moe_router => .{ .entry = "m5_moe_router", .cubin = m5 },
-        .m5_mxfp4_moe_w1_tier => .{ .entry = "m5_mxfp4_moe_w1_tier", .cubin = m5 },
-        .m5_mxfp4_moe_w2_tier => .{ .entry = "m5_mxfp4_moe_w2_tier", .cubin = m5 },
-        .m5_argmax_f32 => .{ .entry = "m5_argmax_f32", .cubin = m5 },
-        .m5_cand_compact_f32 => .{ .entry = "m5_cand_compact_f32", .cubin = m5 },
-        .m5_mtp_concat_norm => .{ .entry = "m5_mtp_concat_norm", .cubin = m5 },
-        .m5_fp8_gemv => .{ .entry = "m5_fp8_gemv", .cubin = m5 },
-        .m5_fp8_gemm => .{ .entry = "m5_fp8_gemm", .cubin = m5 },
-        .m5_moe_group => .{ .entry = "m5_moe_group", .cubin = m5 },
-        .m5_mxfp4_moe_w1_grouped => .{ .entry = "m5_mxfp4_moe_w1_grouped", .cubin = m5 },
-        .m5_mxfp4_moe_w2_grouped => .{ .entry = "m5_mxfp4_moe_w2_grouped", .cubin = m5 },
-        .m5_moe_combine_s => .{ .entry = "m5_moe_combine_s", .cubin = m5 },
-        .m5_wide_write_read_norm => .{ .entry = "m5_wide_write_read_norm", .cubin = m5 },
-        .m5_moe_combine_norm => .{ .entry = "m5_moe_combine_norm", .cubin = m5 },
-        .m5_moe_group_t32 => .{ .entry = "m5_moe_group_t32", .cubin = m5 },
-        .m5_mxfp4_moe_w1_grouped_t32 => .{ .entry = "m5_mxfp4_moe_w1_grouped_t32", .cubin = m5 },
-        .m5_mxfp4_moe_w2_grouped_t32 => .{ .entry = "m5_mxfp4_moe_w2_grouped_t32", .cubin = m5 },
-        .m5_lm_cs_filter => .{ .entry = "m5_lm_cs_filter", .cubin = m5 },
-        .m5_lm_bf16_rescore => .{ .entry = "m5_lm_bf16_rescore", .cubin = m5 },
-        .m5_gdp_conv_delta_h3_s1 => .{ .entry = "m5_gdp_conv_delta_h3_s1", .cubin = m5 },
-        .m5_gdp_delta_h3_split => .{ .entry = "m5_gdp_delta_h3_split", .cubin = m5 },
-        .m5_gdp_onorm => .{ .entry = "m5_gdp_onorm", .cubin = m5 },
-        .m5_fp8_gemv_s2 => .{ .entry = "m5_fp8_gemv_s2", .cubin = m5 },
-        .m5_bf16_gemv_s2 => .{ .entry = "m5_bf16_gemv_s2", .cubin = m5 },
-        .m5_mtp_mix => .{ .entry = "m5_mtp_mix", .cubin = m5 },
-        .m5_gdp_conv_delta_h3_s2 => .{ .entry = "m5_gdp_conv_delta_h3_s2", .cubin = m5 },
+        else => blk: {
+            const name = @tagName(id);
+            if (std.mem.startsWith(u8, name, "qwen4_")) break :blk .{ .entry = name, .cubin = q4 };
+            if (std.mem.startsWith(u8, name, "m5_")) break :blk .{ .entry = name, .cubin = m5 };
+            unreachable;
+        },
     };
 }
 
+/// Comptime binder: loads every `LoadedKernel` field in `T` by looking up `<prefix><field_name>`
+/// in `KernelId`, rolling back cleanly via `unloadStruct` on partial failure.
+pub fn loadKernelStruct(comptime T: type, comptime prefix: []const u8, dev: anytype) !T {
+    var k: T = .{};
+    errdefer unloadKernelStruct(&k, dev);
+    const isa = dev.caps.isa;
+    inline for (std.meta.fields(T)) |f| {
+        const kid: KernelId = @field(KernelId, prefix ++ f.name);
+        const art = try getKernel(isa, kid);
+        @field(k, f.name) = try dev.loadKernel(art.cubin, art.entry);
+    }
+    return k;
+}
+
+pub fn unloadKernelStructChecked(k: anytype, dev: anytype) !void {
+    const T = @typeInfo(@TypeOf(k)).pointer.child;
+    var had_err = false;
+    inline for (std.meta.fields(T)) |f| {
+        const kp = &@field(k, f.name);
+        if (kp.loaded) {
+            dev.unloadKernelChecked(kp) catch {
+                had_err = true;
+            };
+        }
+    }
+    if (had_err) return error.KernelUnloadFailed;
+}
+
+pub fn unloadKernelStruct(k: anytype, dev: anytype) void {
+    unloadKernelStructChecked(k, dev) catch {};
+}
+
 test "all registered NVIDIA cubins parse cleanly with zero spills and no unsupported constant banks" {
-    const std = @import("std");
     const cubin = @import("../../hal/nv/cubin.zig");
     const isas = [_]capabilities.ComputeIsa{ .nv_sm86, .nv_sm120 };
     for (isas) |isa| {

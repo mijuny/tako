@@ -28,10 +28,10 @@
    - Every kernel dispatched through `NvComputeEngine` MUST have `0 bytes stack frame` (`local_mem_high_bytes = 0`). Kernels using >32 KiB SMEM automatically receive the 100 KiB SMEM carveout target in `src/hal/nv/qmd.zig`.
 
 ## Key Source Layout
-- `src/main.zig`: CLI entrypoint (`serve`, `pack`, `probe`, `amd-probe`, `qwen4-gen`, `qwen4-mtp`, `amd-qwen4-layer-test`, `cpu-moe-bench`, kernel/HAL tests).
-- `src/server.zig`: Zero-libc HTTP/1.1 + SSE server (OpenAI + Ollama APIs, lineage-aware KV+GDN archive, fast client-abort, tail-only tokenization cache, dead-zone-safe overflow protection).
-- `src/hal/nv/`, `src/hal/amd/`, & `src/hal/apple/`: Direct Linux RM/UVM, KFD/AQL, `drm_asahi` AGX, and `omarchy-ane` Dual-ANE (`ane_device.zig`, `ane_templates.zig`) bare-metal HALs.
-- `src/models/qwen4_nv.zig`, `src/models/qwen4_amd.zig`, `src/models/qwen4_agx.zig`, `src/models/qwen4_ane_prefill.zig`, `src/models/mistral5_nv.zig`, `src/models/mistral5_agx.zig`, `src/models/m5_ane_prefill.zig`, `src/models/kv_archive.zig`, `src/models/nv_expert_tier.zig`, `src/models/m5_expert_tier.zig`: Bare-metal Qwen4 & Mistral 5 engines, Dual-ANE prefill rigs, multi-slot KV+GDN archive, and tiered VRAM+RAM expert managers.
-- `src/kernels/cpu/moe_q4_simd.zig` & `src/kernels/cpu/moe_mxfp4_simd.zig`: Zero-libc persistent futex thread pool + AVX2/FMA Q4 & MXFP4 MoE kernels.
+- `src/main.zig`: CLI entrypoint (`serve`, `pack`, `probe`, `amd-probe`, `agx-probe`, `qwen4-gen`, `qwen4-mtp`, `amd-qwen4-layer-test`, `cpu-moe-bench`, kernel/HAL tests) with shared helpers in `src/cli_args.zig` and Apple AGX CLI/test modules in `src/agx/`.
+- `src/server.zig` & `src/server/`: Modular zero-libc HTTP/1.1 + SSE server (`http.zig`, `cache.zig`, `engine.zig`, `response.zig`, `inference.zig`; OpenAI + Ollama APIs, lineage-aware KV+GDN archive, fast client-abort, tail-only tokenization cache, dead-zone-safe overflow protection).
+- `src/hal/nv/`, `src/hal/amd/`, & `src/hal/apple/`: Direct Linux RM/UVM, KFD/AQL, `drm_asahi` AGX, and `omarchy-ane` Dual-ANE (`ane_device.zig`, `ane_templates.zig`, `ane_neon.zig`) bare-metal HALs.
+- `src/models/`: Bare-metal Qwen4 & Mistral 5 engines (`qwen4_nv.zig`, `qwen4_amd.zig`, `qwen4_agx.zig`, `qwen4_ane_prefill.zig`, `mistral5_nv.zig`, `mistral5_agx.zig`, `m5_ane_prefill.zig`), shared AGX/ANE graph, weight & snapshot modules (`src/models/agx/`), `qwen4_common.zig`, `kv_archive.zig`, and tiered VRAM+RAM expert managers (`expert_tier_common.zig`, `nv_expert_tier.zig`, `m5_expert_tier.zig`).
+- `src/kernels/cpu/`: Shared zero-libc persistent `TwoPhasePool` (`futex_pool.zig`) + AVX2/FMA Q4 (`moe_q4_simd.zig`) & MXFP4 (`moe_mxfp4_simd.zig`) MoE kernels.
 - `src/pack/tako_cache.zig`: `.tako` v1 binary weight cache (`TAKO0001`, `FastCrc32`, `TAKO_FP_V2`).
 - `integrations/pi/tako-provider.ts`: Pi 1.10+ provider extension for `tako serve`.

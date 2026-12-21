@@ -417,91 +417,52 @@ pub const MtpMixArgs = extern struct {
     flags: u32 = 0,
 };
 
+const TK = replay.TypedKernel;
+
 pub const M5AgxKernels = struct {
-    embed_wide: replay.LoadedKernel,
-    wide_read_norm: replay.LoadedKernel,
-    wide_write: replay.LoadedKernel,
-    bf16_gemv: replay.LoadedKernel,
-    bf16_gemm: replay.LoadedKernel,
-    fp8_gemv: replay.LoadedKernel,
-    fp8_gemm: replay.LoadedKernel,
-    gdp_conv: replay.LoadedKernel,
-    gdp_delta_h3: replay.LoadedKernel,
-    layernorm: replay.LoadedKernel,
-    kv_store: replay.LoadedKernel,
-    dsa_score: replay.LoadedKernel,
-    dsa_topk: replay.LoadedKernel,
-    sparse_mqa_sdpa: replay.LoadedKernel,
-    moe_router: replay.LoadedKernel,
-    mxfp4_moe_w1: replay.LoadedKernel,
-    mxfp4_moe_w2: replay.LoadedKernel,
-    moe_group: replay.LoadedKernel,
-    mxfp4_moe_w1_grouped: replay.LoadedKernel,
-    mxfp4_moe_w2_grouped: replay.LoadedKernel,
-    moe_combine_s: replay.LoadedKernel,
-    argmax_f32: replay.LoadedKernel,
-    cand_compact_f32: replay.LoadedKernel,
-    fp8_gemv_s2: replay.LoadedKernel,
-    fp8_gemv_s4: replay.LoadedKernel,
-    bf16_gemv_s4: replay.LoadedKernel,
-    mtp_mix: replay.LoadedKernel,
-    fp8_gemm_64: replay.LoadedKernel,
-    lm_cs_filter: replay.LoadedKernel,
-    lm_bf16_rescore: replay.LoadedKernel,
-    gdp_delta_h3_split: replay.LoadedKernel,
-    gdp_norm_out: replay.LoadedKernel,
-    wide_write_read_norm: replay.LoadedKernel,
-    dsa_score_cm: replay.LoadedKernel,
-    moe_combine_norm: replay.LoadedKernel,
-    gdp_conv_delta_h3: replay.LoadedKernel,
-    sparse_mqa_sdpa_cm: replay.LoadedKernel,
-    fp8_gemm_64x128: replay.LoadedKernel,
-    mxfp4_moe_w1_grouped_t32: replay.LoadedKernel,
-    mxfp4_moe_w2_grouped_t32: replay.LoadedKernel,
+    embed_wide: TK(EmbedWideArgs),
+    wide_read_norm: TK(WideReadNormArgs),
+    wide_write: TK(WideWriteArgs),
+    bf16_gemv: TK(Bf16MatmulArgs),
+    bf16_gemm: TK(Bf16MatmulArgs),
+    fp8_gemv: TK(Fp8MatmulArgs),
+    fp8_gemm: TK(Fp8MatmulArgs),
+    gdp_conv: TK(GdpConvArgs),
+    gdp_delta_h3: TK(GdpDeltaH3Args),
+    layernorm: TK(LayerNormArgs),
+    kv_store: TK(KvStoreArgs),
+    dsa_score: TK(DsaScoreArgs),
+    dsa_topk: TK(DsaTopkArgs),
+    sparse_mqa_sdpa: TK(SparseMqaSdpaArgs),
+    moe_router: TK(MoeRouterArgs),
+    mxfp4_moe_w1: TK(MoeW1Args),
+    mxfp4_moe_w2: TK(MoeW2Args),
+    moe_group: TK(MoeGroupArgs),
+    mxfp4_moe_w1_grouped: TK(MoeW1GroupedArgs),
+    mxfp4_moe_w2_grouped: TK(MoeW2GroupedArgs),
+    moe_combine_s: TK(MoeCombineArgs),
+    argmax_f32: TK(ArgmaxF32Args),
+    cand_compact_f32: TK(CandCompactF32Args),
+    fp8_gemv_s2: TK(Fp8MatmulArgs),
+    fp8_gemv_s4: TK(Fp8MatmulArgs),
+    bf16_gemv_s4: TK(Bf16MatmulArgs),
+    mtp_mix: TK(MtpMixArgs),
+    fp8_gemm_64: TK(Fp8MatmulArgs),
+    lm_cs_filter: TK(LmCsFilterArgs),
+    lm_bf16_rescore: TK(LmBf16RescoreArgs),
+    gdp_delta_h3_split: TK(GdpDeltaH3Args),
+    gdp_norm_out: TK(GdpNormOutArgs),
+    wide_write_read_norm: TK(WideWriteReadNormArgs),
+    dsa_score_cm: TK(DsaScoreArgs),
+    moe_combine_norm: TK(MoeCombineNormArgs),
+    gdp_conv_delta_h3: TK(GdpConvDeltaH3Args),
+    sparse_mqa_sdpa_cm: TK(SparseMqaSdpaArgs),
+    fp8_gemm_64x128: TK(Fp8MatmulArgs),
+    mxfp4_moe_w1_grouped_t32: TK(MoeW1GroupedArgs),
+    mxfp4_moe_w2_grouped_t32: TK(MoeW2GroupedArgs),
 
     pub fn bind(mod: *const replay.AgxKernelModule) !M5AgxKernels {
-        return .{
-            .embed_wide = try mod.findKernel("m5_embed_wide"),
-            .wide_read_norm = try mod.findKernel("m5_wide_read_norm"),
-            .wide_write = try mod.findKernel("m5_wide_write"),
-            .bf16_gemv = try mod.findKernel("m5_bf16_gemv"),
-            .bf16_gemm = try mod.findKernel("m5_bf16_gemm"),
-            .fp8_gemv = try mod.findKernel("m5_fp8_gemv"),
-            .fp8_gemm = try mod.findKernel("m5_fp8_gemm"),
-            .gdp_conv = try mod.findKernel("m5_gdp_conv"),
-            .gdp_delta_h3 = try mod.findKernel("m5_gdp_delta_h3"),
-            .layernorm = try mod.findKernel("m5_layernorm"),
-            .kv_store = try mod.findKernel("m5_kv_store"),
-            .dsa_score = try mod.findKernel("m5_dsa_score"),
-            .dsa_topk = try mod.findKernel("m5_dsa_topk"),
-            .sparse_mqa_sdpa = try mod.findKernel("m5_sparse_mqa_sdpa"),
-            .moe_router = try mod.findKernel("m5_moe_router"),
-            .mxfp4_moe_w1 = try mod.findKernel("m5_mxfp4_moe_w1"),
-            .mxfp4_moe_w2 = try mod.findKernel("m5_mxfp4_moe_w2"),
-            .moe_group = try mod.findKernel("m5_moe_group"),
-            .mxfp4_moe_w1_grouped = try mod.findKernel("m5_mxfp4_moe_w1_grouped"),
-            .mxfp4_moe_w2_grouped = try mod.findKernel("m5_mxfp4_moe_w2_grouped"),
-            .moe_combine_s = try mod.findKernel("m5_moe_combine_s"),
-            .argmax_f32 = try mod.findKernel("m5_argmax_f32"),
-            .cand_compact_f32 = try mod.findKernel("m5_cand_compact_f32"),
-            .fp8_gemv_s2 = try mod.findKernel("m5_fp8_gemv_s2"),
-            .fp8_gemv_s4 = try mod.findKernel("m5_fp8_gemv_s4"),
-            .bf16_gemv_s4 = try mod.findKernel("m5_bf16_gemv_s4"),
-            .mtp_mix = try mod.findKernel("m5_mtp_mix"),
-            .fp8_gemm_64 = try mod.findKernel("m5_fp8_gemm_64"),
-            .lm_cs_filter = try mod.findKernel("m5_lm_cs_filter"),
-            .lm_bf16_rescore = try mod.findKernel("m5_lm_bf16_rescore"),
-            .gdp_delta_h3_split = try mod.findKernel("m5_gdp_delta_h3_split"),
-            .gdp_norm_out = try mod.findKernel("m5_gdp_norm_out"),
-            .wide_write_read_norm = try mod.findKernel("m5_wide_write_read_norm"),
-            .dsa_score_cm = try mod.findKernel("m5_dsa_score_cm"),
-            .moe_combine_norm = try mod.findKernel("m5_moe_combine_norm"),
-            .gdp_conv_delta_h3 = try mod.findKernel("m5_gdp_conv_delta_h3"),
-            .sparse_mqa_sdpa_cm = try mod.findKernel("m5_sparse_mqa_sdpa_cm"),
-            .fp8_gemm_64x128 = try mod.findKernel("m5_fp8_gemm_64x128"),
-            .mxfp4_moe_w1_grouped_t32 = try mod.findKernel("m5_mxfp4_moe_w1_grouped_t32"),
-            .mxfp4_moe_w2_grouped_t32 = try mod.findKernel("m5_mxfp4_moe_w2_grouped_t32"),
-        };
+        return mod.bindPrefixed(M5AgxKernels, "m5_");
     }
 };
 
@@ -510,86 +471,29 @@ test "Embedded mistral5_g13x.agxbin validates offline with 40 zero-spill kernels
         .chip = .g13x,
         .has_soft_faults = true,
     });
-    try std.testing.expectEqual(@as(usize, 40), bundle.kernelCount());
+    const fields = @typeInfo(M5AgxKernels).@"struct".fields;
+    try std.testing.expectEqual(@as(usize, fields.len), bundle.kernelCount());
 
-    const checks = .{
-        .{ "m5_embed_wide", @sizeOf(EmbedWideArgs) },
-        .{ "m5_wide_read_norm", @sizeOf(WideReadNormArgs) },
-        .{ "m5_wide_write", @sizeOf(WideWriteArgs) },
-        .{ "m5_bf16_gemv", @sizeOf(Bf16MatmulArgs) },
-        .{ "m5_bf16_gemm", @sizeOf(Bf16MatmulArgs) },
-        .{ "m5_fp8_gemv", @sizeOf(Fp8MatmulArgs) },
-        .{ "m5_fp8_gemm", @sizeOf(Fp8MatmulArgs) },
-        .{ "m5_gdp_conv", @sizeOf(GdpConvArgs) },
-        .{ "m5_gdp_delta_h3", @sizeOf(GdpDeltaH3Args) },
-        .{ "m5_layernorm", @sizeOf(LayerNormArgs) },
-        .{ "m5_kv_store", @sizeOf(KvStoreArgs) },
-        .{ "m5_dsa_score", @sizeOf(DsaScoreArgs) },
-        .{ "m5_dsa_topk", @sizeOf(DsaTopkArgs) },
-        .{ "m5_sparse_mqa_sdpa", @sizeOf(SparseMqaSdpaArgs) },
-        .{ "m5_moe_router", @sizeOf(MoeRouterArgs) },
-        .{ "m5_mxfp4_moe_w1", @sizeOf(MoeW1Args) },
-        .{ "m5_mxfp4_moe_w2", @sizeOf(MoeW2Args) },
-        .{ "m5_moe_group", @sizeOf(MoeGroupArgs) },
-        .{ "m5_mxfp4_moe_w1_grouped", @sizeOf(MoeW1GroupedArgs) },
-        .{ "m5_mxfp4_moe_w2_grouped", @sizeOf(MoeW2GroupedArgs) },
-        .{ "m5_moe_combine_s", @sizeOf(MoeCombineArgs) },
-        .{ "m5_argmax_f32", @sizeOf(ArgmaxF32Args) },
-        .{ "m5_cand_compact_f32", @sizeOf(CandCompactF32Args) },
-        .{ "m5_fp8_gemv_s2", @sizeOf(Fp8MatmulArgs) },
-        .{ "m5_fp8_gemv_s4", @sizeOf(Fp8MatmulArgs) },
-        .{ "m5_bf16_gemv_s4", @sizeOf(Bf16MatmulArgs) },
-        .{ "m5_mtp_mix", @sizeOf(MtpMixArgs) },
-        .{ "m5_fp8_gemm_64", @sizeOf(Fp8MatmulArgs) },
-        .{ "m5_lm_cs_filter", @sizeOf(LmCsFilterArgs) },
-        .{ "m5_lm_bf16_rescore", @sizeOf(LmBf16RescoreArgs) },
-        .{ "m5_gdp_delta_h3_split", @sizeOf(GdpDeltaH3Args) },
-        .{ "m5_gdp_norm_out", @sizeOf(GdpNormOutArgs) },
-        .{ "m5_wide_write_read_norm", @sizeOf(WideWriteReadNormArgs) },
-        .{ "m5_dsa_score_cm", @sizeOf(DsaScoreArgs) },
-        .{ "m5_moe_combine_norm", @sizeOf(MoeCombineNormArgs) },
-        .{ "m5_gdp_conv_delta_h3", @sizeOf(GdpConvDeltaH3Args) },
-        .{ "m5_sparse_mqa_sdpa_cm", @sizeOf(SparseMqaSdpaArgs) },
-        .{ "m5_fp8_gemm_64x128", @sizeOf(Fp8MatmulArgs) },
-        .{ "m5_mxfp4_moe_w1_grouped_t32", @sizeOf(MoeW1GroupedArgs) },
-        .{ "m5_mxfp4_moe_w2_grouped_t32", @sizeOf(MoeW2GroupedArgs) },
-    };
-    inline for (checks) |c| {
-        const k = try bundle.findKernel(c[0]);
+    inline for (fields) |f| {
+        const k = try bundle.findKernel("m5_" ++ f.name);
         const entry = k.entry;
         try std.testing.expectEqual(@as(u32, 0), entry.spills);
         try std.testing.expectEqual(@as(u32, 0), entry.scratch_size);
         try std.testing.expectEqual(@as(u32, 0), entry.preamble_scratch_size);
-        try std.testing.expect(@as(usize, entry.arg_halfs) * 2 <= c[1]);
+        try std.testing.expect(@as(usize, entry.arg_halfs) * 2 <= @sizeOf(f.type.ArgsType));
     }
-    const g64 = try bundle.findKernel("m5_fp8_gemm_64");
-    try std.testing.expect(g64.entry.nr_gprs <= 96);
-    const w1g = try bundle.findKernel("m5_mxfp4_moe_w1_grouped");
-    try std.testing.expect(w1g.entry.nr_gprs <= 96);
-    const w2g = try bundle.findKernel("m5_mxfp4_moe_w2_grouped");
-    try std.testing.expect(w2g.entry.nr_gprs <= 96);
-    const sdpa = try bundle.findKernel("m5_sparse_mqa_sdpa");
-    try std.testing.expect(sdpa.entry.nr_gprs <= 96);
-    const gdp_sp = try bundle.findKernel("m5_gdp_delta_h3_split");
-    try std.testing.expect(gdp_sp.entry.nr_gprs <= 96);
-    const wwrn = try bundle.findKernel("m5_wide_write_read_norm");
-    try std.testing.expect(wwrn.entry.nr_gprs <= 80);
-    const dsa_cm = try bundle.findKernel("m5_dsa_score_cm");
-    try std.testing.expect(dsa_cm.entry.nr_gprs <= 96);
-    const mcn = try bundle.findKernel("m5_moe_combine_norm");
-    try std.testing.expect(mcn.entry.nr_gprs <= 64);
-    const gcd = try bundle.findKernel("m5_gdp_conv_delta_h3");
-    try std.testing.expect(gcd.entry.nr_gprs <= 96);
-    const sdpa_cm = try bundle.findKernel("m5_sparse_mqa_sdpa_cm");
-    try std.testing.expect(sdpa_cm.entry.nr_gprs <= 96);
+    const gpr_caps = .{
+        .{ "m5_fp8_gemm_64", 96 },               .{ "m5_fp8_gemm_64x128", 96 },
+        .{ "m5_mxfp4_moe_w1_grouped", 80 },      .{ "m5_mxfp4_moe_w2_grouped", 80 },
+        .{ "m5_mxfp4_moe_w1_grouped_t32", 104 }, .{ "m5_mxfp4_moe_w2_grouped_t32", 104 },
+        .{ "m5_sparse_mqa_sdpa", 96 },           .{ "m5_sparse_mqa_sdpa_cm", 96 },
+        .{ "m5_gdp_delta_h3_split", 80 },        .{ "m5_wide_write_read_norm", 80 },
+        .{ "m5_dsa_score_cm", 96 },              .{ "m5_moe_combine_norm", 64 },
+        .{ "m5_gdp_conv_delta_h3", 96 },
+    };
+    inline for (gpr_caps) |c| {
+        const k = try bundle.findKernel(c[0]);
+        try std.testing.expect(k.entry.nr_gprs <= c[1]);
+    }
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(MoeGroupArgs));
-    const g128 = try bundle.findKernel("m5_fp8_gemm_64x128");
-    try std.testing.expect(g128.entry.nr_gprs <= 96);
-    try std.testing.expect(w1g.entry.nr_gprs <= 80);
-    try std.testing.expect(w2g.entry.nr_gprs <= 80);
-    const w1g32 = try bundle.findKernel("m5_mxfp4_moe_w1_grouped_t32");
-    try std.testing.expect(w1g32.entry.nr_gprs <= 104);
-    const w2g32 = try bundle.findKernel("m5_mxfp4_moe_w2_grouped_t32");
-    try std.testing.expect(w2g32.entry.nr_gprs <= 104);
-    try std.testing.expect(gdp_sp.entry.nr_gprs <= 80);
 }

@@ -7,9 +7,8 @@
 //! concurrently, exchanging only 1.5 KiB BF16 latent inputs and 3 KiB FP32 latent outputs!
 
 const std = @import("std");
-const builtin = @import("builtin");
-const linux = std.os.linux;
 const kabi = @import("../abi.zig");
+const pool_mod = @import("futex_pool.zig");
 
 pub const LATENT_DIM: usize = 768;
 pub const MOE_INTER: usize = 4096;
@@ -19,41 +18,20 @@ pub const BLOCKS_INTER: usize = MOE_INTER / BLOCK_SIZE; // 128
 pub const MAX_ACTIVE_EXPERTS: usize = 10;
 pub const MAX_S2_JOBS: usize = 20;
 
-const Vec8f = @Vector(8, f32);
-const Vec8u = @Vector(8, u32);
-const SHIFTS: @Vector(8, u5) = .{ 0, 4, 8, 12, 16, 20, 24, 28 };
-const NIBBLE_MASK: Vec8u = @splat(0xF);
+const Vec8f = pool_mod.Vec8f;
+const Vec8u = pool_mod.Vec8u;
+const SHIFTS = pool_mod.SHIFTS;
+const NIBBLE_MASK = pool_mod.NIBBLE_MASK;
 const MAG_MASK: Vec8u = @splat(7);
 const SIGN_MASK: Vec8u = @splat(8);
 const SIGN_SHIFT: @Vector(8, u5) = @splat(28);
 const EXP_SHIFT: @Vector(8, u5) = @splat(22);
 const E2M1_MAG_LUT: Vec8f = .{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
 
-const HAS_HW_FMA: bool = switch (builtin.cpu.arch) {
-    .x86_64, .x86 => std.Target.x86.featureSetHas(builtin.cpu.features, .fma),
-    .aarch64 => std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon),
-    else => false,
-};
-
-const HAS_AVX2: bool = switch (builtin.cpu.arch) {
-    .x86_64 => std.Target.x86.featureSetHas(builtin.cpu.features, .avx2),
-    else => false,
-};
-
-inline fn fmaVec(a: Vec8f, b: Vec8f, c: Vec8f) Vec8f {
-    return if (HAS_HW_FMA) @mulAdd(Vec8f, a, b, c) else a * b + c;
-}
-
-pub inline fn bf16ToF32(b: u16) f32 {
-    return @bitCast(@as(u32, b) << 16);
-}
-
-pub inline fn f32ToBf16(v: f32) u16 {
-    const bits: u32 = @bitCast(v);
-    const lsb = (bits >> 16) & 1;
-    const rounded = bits +% (0x7FFF +% lsb);
-    return @truncate(rounded >> 16);
-}
+const HAS_AVX2 = pool_mod.HAS_AVX2;
+const fmaVec = pool_mod.fmaVec;
+pub const bf16ToF32 = pool_mod.bf16ToF32;
+pub const f32ToBf16 = pool_mod.f32ToBf16;
 
 /// Bit-exact OCP UE8M0 scale byte -> IEEE-754 float32 power-of-two (`2^(s - 127)`).
 pub inline fn ue8m0ToF32(s: u8) f32 {
@@ -283,57 +261,6 @@ pub const M5ExpertJobS2 = struct {
     mask: u8 = 0, // 1=tok0, 2=tok1, 3=both (1 DDR5 read for 2 tokens!)
 };
 
-const PcoreMask = struct {
-    cpus: [64]u16 = .{0} ** 64,
-    count: usize = 0,
-};
-
-/// Zero-libc Linux sysfs reader for hybrid Intel P-cores (`/sys/devices/cpu_core/cpus`).
-/// Returns empty mask on homogeneous CPUs or non-Linux platforms (safe no-op).
-fn detectPcores() PcoreMask {
-    var mask: PcoreMask = .{};
-    if (builtin.os.tag != .linux) return mask;
-    const fd_rc = linux.open("/sys/devices/cpu_core/cpus", .{ .ACCMODE = .RDONLY }, 0);
-    if (linux.errno(fd_rc) != .SUCCESS) return mask;
-    const fd: i32 = @intCast(fd_rc);
-    defer _ = linux.close(fd);
-
-    var buf: [256]u8 = undefined;
-    const n_rc = linux.read(fd, &buf, buf.len);
-    if (linux.errno(n_rc) != .SUCCESS or n_rc == 0) return mask;
-    const text = std.mem.trim(u8, buf[0..n_rc], " \t\r\n");
-
-    var it = std.mem.splitScalar(u8, text, ',');
-    while (it.next()) |part| {
-        const p = std.mem.trim(u8, part, " \t");
-        if (p.len == 0) continue;
-        if (std.mem.indexOfScalar(u8, p, '-')) |dash| {
-            const lo = std.fmt.parseInt(u16, p[0..dash], 10) catch continue;
-            const hi = std.fmt.parseInt(u16, p[dash + 1 ..], 10) catch continue;
-            var c: u16 = lo;
-            while (c <= hi and mask.count < mask.cpus.len) : (c += 1) {
-                mask.cpus[mask.count] = c;
-                mask.count += 1;
-            }
-        } else {
-            const c = std.fmt.parseInt(u16, p, 10) catch continue;
-            if (mask.count < mask.cpus.len) {
-                mask.cpus[mask.count] = c;
-                mask.count += 1;
-            }
-        }
-    }
-    return mask;
-}
-
-/// Pin calling thread to a specific CPU ID via raw `sched_setaffinity` syscall (zero libc!).
-fn pinCurrentThreadToCpu(cpu_id: u16) void {
-    if (builtin.os.tag != .linux or cpu_id >= 1024) return;
-    var cpu_set: [16]u64 = .{0} ** 16; // 1024-bit cpu_set_t
-    cpu_set[cpu_id / 64] = @as(u64, 1) << @intCast(cpu_id % 64);
-    _ = linux.syscall3(.sched_setaffinity, 0, @sizeOf(@TypeOf(cpu_set)), @intFromPtr(&cpu_set));
-}
-
 const JobState = struct {
     s2_mode: bool = false,
     n_experts: usize = 0,
@@ -349,21 +276,22 @@ const JobState = struct {
     exp1_out: [MAX_S2_JOBS][LATENT_DIM]f32 align(64) = undefined,
 
     p1_cursor: std.atomic.Value(u32) align(64) = .init(0),
-    p1_done: std.atomic.Value(u32) align(64) = .init(0),
-    p1_waiter_sleeping: std.atomic.Value(u32) = .init(0),
-
     p2_cursor: std.atomic.Value(u32) align(64) = .init(0),
-    p2_done: std.atomic.Value(u32) align(64) = .init(0),
-    p2_waiter_sleeping: std.atomic.Value(u32) = .init(0),
 
-    epoch: std.atomic.Value(u32) align(64) = .init(0),
-    epoch_sleeping: std.atomic.Value(u32) = .init(0),
-
-    phase2_epoch: std.atomic.Value(u32) align(64) = .init(0),
-    p2_epoch_sleeping: std.atomic.Value(u32) = .init(0),
-
-    shutdown: std.atomic.Value(u32) align(64) = .init(0),
-    num_workers: u32 = 0,
+    pub fn scrubSensitiveState(st: *JobState) void {
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.x_f32));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.x1_f32));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.mid_f32));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.mid1_f32));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.mid_nz));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.mid1_nz));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.exp_out));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.exp1_out));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.jobs));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.jobs_s2));
+        st.n_experts = 0;
+        st.s2_mode = false;
+    }
 };
 
 fn runPhase1Work(st: *JobState) void {
@@ -530,222 +458,27 @@ fn runPhase2Work(st: *JobState) void {
     }
 }
 
-const FUTEX_WAIT_PRIVATE: usize = 128;
-const FUTEX_WAKE_PRIVATE: usize = 129;
-
-inline fn futexWait(addr: *const std.atomic.Value(u32), expected: u32) void {
-    _ = linux.syscall4(.futex, @intFromPtr(&addr.raw), FUTEX_WAIT_PRIVATE, expected, 0);
-}
-
-inline fn futexWake(addr: *const std.atomic.Value(u32), count: u32) void {
-    _ = linux.syscall3(.futex, @intFromPtr(&addr.raw), FUTEX_WAKE_PRIVATE, count);
-}
-
-const WorkerArg = struct {
-    st: *JobState,
-    pin_cpu: ?u16,
-};
-
-// Adaptive spin counts:
-// - Between layers (~150-300 us gap during active decode): spin ~1.2 ms (~60k pause hints)
-//   so ALL 28 layers/token execute with ZERO kernel futex sleep/wake overhead!
-// - Idle server (>1.2 ms after last layer): cleanly sleeps in futexWait -> 0% idle CPU!
-const INTER_LAYER_SPINS: u32 = 60_000;
-const BARRIER_SPINS: u32 = 30_000;
-
-fn workerMain(arg: WorkerArg) void {
-    if (arg.pin_cpu) |cpu| pinCurrentThreadToCpu(cpu);
-    const st = arg.st;
-    var last_epoch: u32 = 0;
-
-    while (true) {
-        // Wait for next epoch with adaptive hot spin before sleeping in futexWait
-        var spins: u32 = 0;
-        while (true) {
-            const cur = st.epoch.load(.acquire);
-            if (cur != last_epoch) {
-                last_epoch = cur;
-                break;
-            }
-            if (st.shutdown.load(.acquire) != 0) return;
-            if (spins < INTER_LAYER_SPINS) {
-                spins += 1;
-                std.atomic.spinLoopHint();
-            } else {
-                _ = st.epoch_sleeping.fetchAdd(1, .seq_cst);
-                const cur2 = st.epoch.load(.seq_cst);
-                if (cur2 == last_epoch and st.shutdown.load(.acquire) == 0) {
-                    futexWait(&st.epoch, cur2);
-                }
-                _ = st.epoch_sleeping.fetchSub(1, .seq_cst);
-                spins = 0;
-            }
-        }
-        if (st.shutdown.load(.acquire) != 0) return;
-
-        runPhase1Work(st);
-        const d1 = st.p1_done.fetchAdd(1, .seq_cst) + 1;
-        if (d1 == st.num_workers and st.p1_waiter_sleeping.load(.seq_cst) != 0) {
-            futexWake(&st.p1_done, 1);
-        }
-
-        // Wait for Phase 2 release
-        var p2_spins: u32 = 0;
-        while (st.phase2_epoch.load(.acquire) != last_epoch) {
-            if (st.shutdown.load(.acquire) != 0) return;
-            if (p2_spins < BARRIER_SPINS) {
-                p2_spins += 1;
-                std.atomic.spinLoopHint();
-            } else {
-                _ = st.p2_epoch_sleeping.fetchAdd(1, .seq_cst);
-                const cur_p2 = st.phase2_epoch.load(.seq_cst);
-                if (cur_p2 != last_epoch and st.shutdown.load(.acquire) == 0) {
-                    futexWait(&st.phase2_epoch, cur_p2);
-                }
-                _ = st.p2_epoch_sleeping.fetchSub(1, .seq_cst);
-                p2_spins = 0;
-            }
-        }
-
-        runPhase2Work(st);
-        const d2 = st.p2_done.fetchAdd(1, .seq_cst) + 1;
-        if (d2 == st.num_workers and st.p2_waiter_sleeping.load(.seq_cst) != 0) {
-            futexWake(&st.p2_done, 1);
-        }
-    }
-}
+const InnerPool = pool_mod.TwoPhasePool(JobState, runPhase1Work, null, runPhase2Work, .{
+    .inter_layer_spins = 60_000,
+    .barrier_spins = 30_000,
+    .pin_p_cores = true,
+});
 
 pub const CpuMxfp4MoePool = struct {
-    allocator: std.mem.Allocator,
-    state: *JobState,
-    threads: []std.Thread,
+    inner: InnerPool,
     num_threads: usize,
 
     pub fn init(allocator: std.mem.Allocator, requested_threads: usize) !CpuMxfp4MoePool {
-        const cpu_cnt = std.Thread.getCpuCount() catch 4;
-        const pcores = detectPcores();
-        // On hybrid P+E desktop CPUs (e.g. 16 P-threads + 16 E-cores), auto-select P-core threads
-        // and pin workers strictly to P-cores so E-core stragglers never stall per-layer barriers!
-        const auto_threads = if (pcores.count >= 4)
-            @min(pcores.count, 16)
-        else
-            @min(@max(cpu_cnt / 2, 4), 16);
-        const n_total: usize = @max(1, @min(32, if (requested_threads == 0) auto_threads else requested_threads));
-        const n_workers: usize = n_total - 1;
-
-        const st = try allocator.create(JobState);
-        errdefer allocator.destroy(st);
-        st.* = .{ .num_workers = @intCast(n_workers) };
-
-        const threads = try allocator.alloc(std.Thread, n_workers);
-        errdefer allocator.free(threads);
-
-        var spawned: usize = 0;
-        errdefer {
-            st.shutdown.store(1, .release);
-            _ = st.epoch.fetchAdd(1, .acq_rel);
-            futexWake(&st.epoch, @intCast(std.math.maxInt(i32)));
-            _ = st.phase2_epoch.fetchAdd(1, .acq_rel);
-            futexWake(&st.phase2_epoch, @intCast(std.math.maxInt(i32)));
-            for (0..spawned) |i| threads[i].join();
-        }
-        for (0..n_workers) |i| {
-            // Pin workers to P-cores 1..pcores.count-1 (leaving P-core 0 for the main thread) when hybrid detected
-            const pin_cpu: ?u16 = if (pcores.count > 1 and n_total <= pcores.count)
-                pcores.cpus[(i + 1) % pcores.count]
-            else
-                null;
-            threads[i] = try std.Thread.spawn(.{}, workerMain, .{WorkerArg{ .st = st, .pin_cpu = pin_cpu }});
-            spawned += 1;
-        }
-
-        return .{
-            .allocator = allocator,
-            .state = st,
-            .threads = threads,
-            .num_threads = n_total,
-        };
+        const inner = try InnerPool.init(allocator, requested_threads, 32, 16);
+        return .{ .inner = inner, .num_threads = inner.num_threads };
     }
 
     pub fn deinit(self: *CpuMxfp4MoePool) void {
-        self.state.shutdown.store(1, .release);
-        _ = self.state.epoch.fetchAdd(1, .acq_rel);
-        futexWake(&self.state.epoch, @intCast(std.math.maxInt(i32)));
-        _ = self.state.phase2_epoch.fetchAdd(1, .acq_rel);
-        futexWake(&self.state.phase2_epoch, @intCast(std.math.maxInt(i32)));
-        for (self.threads) |t| t.join();
-        self.scrubSensitiveState();
-        self.allocator.free(self.threads);
-        self.allocator.destroy(self.state);
+        self.inner.deinit();
     }
 
     pub fn scrubSensitiveState(self: *CpuMxfp4MoePool) void {
-        const st = self.state;
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.x_f32));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.x1_f32));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.mid_f32));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.mid1_f32));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.mid_nz));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.mid1_nz));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.exp_out));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.exp1_out));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.jobs));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.jobs_s2));
-        st.n_experts = 0;
-        st.s2_mode = false;
-    }
-
-    fn dispatchPhases(st: *JobState) void {
-        st.p1_cursor.store(0, .monotonic);
-        st.p1_done.store(0, .monotonic);
-        st.p2_cursor.store(0, .monotonic);
-        st.p2_done.store(0, .monotonic);
-
-        const next_epoch = st.epoch.load(.monotonic) +% 1;
-        if (st.num_workers > 0) {
-            st.epoch.store(next_epoch, .seq_cst);
-            if (st.epoch_sleeping.load(.seq_cst) != 0) {
-                futexWake(&st.epoch, st.num_workers);
-            }
-        }
-
-        runPhase1Work(st);
-        if (st.num_workers > 0) {
-            var spins: u32 = 0;
-            while (st.p1_done.load(.acquire) < st.num_workers) {
-                if (spins < BARRIER_SPINS) {
-                    spins += 1;
-                    std.atomic.spinLoopHint();
-                } else {
-                    st.p1_waiter_sleeping.store(1, .seq_cst);
-                    const cur = st.p1_done.load(.seq_cst);
-                    if (cur < st.num_workers) futexWait(&st.p1_done, cur);
-                    st.p1_waiter_sleeping.store(0, .seq_cst);
-                    spins = 0;
-                }
-            }
-            st.phase2_epoch.store(next_epoch, .seq_cst);
-            if (st.p2_epoch_sleeping.load(.seq_cst) != 0) {
-                futexWake(&st.phase2_epoch, st.num_workers);
-            }
-        }
-
-        runPhase2Work(st);
-        if (st.num_workers > 0) {
-            var spins: u32 = 0;
-            while (st.p2_done.load(.acquire) < st.num_workers) {
-                if (spins < BARRIER_SPINS) {
-                    spins += 1;
-                    std.atomic.spinLoopHint();
-                } else {
-                    st.p2_waiter_sleeping.store(1, .seq_cst);
-                    const cur = st.p2_done.load(.seq_cst);
-                    if (cur < st.num_workers) futexWait(&st.p2_done, cur);
-                    st.p2_waiter_sleeping.store(0, .seq_cst);
-                    spins = 0;
-                }
-            }
-        }
+        self.inner.ctx().scrubSensitiveState();
     }
 
     /// Execute `jobs[0..jobs.len]` (1..10 cold experts) for one token's BF16 latent input `x_bf16[768]`,
@@ -760,14 +493,16 @@ pub const CpuMxfp4MoePool = struct {
             @memset(out_f32, 0.0);
             return;
         }
-        const st = self.state;
+        const st = self.inner.ctx();
         const n = @min(jobs.len, MAX_ACTIVE_EXPERTS);
         st.s2_mode = false;
         st.n_experts = n;
         for (0..n) |i| st.jobs[i] = jobs[i];
         for (0..LATENT_DIM) |i| st.x_f32[i] = bf16ToF32(x_bf16[i]);
+        st.p1_cursor.store(0, .monotonic);
+        st.p2_cursor.store(0, .monotonic);
 
-        dispatchPhases(st);
+        self.inner.dispatch();
 
         const w0: Vec8f = @splat(st.jobs[0].weight);
         var m: usize = 0;
@@ -796,7 +531,7 @@ pub const CpuMxfp4MoePool = struct {
             @memset(out1_f32, 0.0);
             return;
         }
-        const st = self.state;
+        const st = self.inner.ctx();
         const n = @min(jobs.len, MAX_S2_JOBS);
         st.s2_mode = true;
         st.n_experts = n;
@@ -805,8 +540,10 @@ pub const CpuMxfp4MoePool = struct {
             st.x_f32[i] = bf16ToF32(x0_bf16[i]);
             st.x1_f32[i] = bf16ToF32(x1_bf16[i]);
         }
+        st.p1_cursor.store(0, .monotonic);
+        st.p2_cursor.store(0, .monotonic);
 
-        dispatchPhases(st);
+        self.inner.dispatch();
 
         var m: usize = 0;
         while (m < LATENT_DIM) : (m += 8) {
@@ -829,7 +566,7 @@ pub const CpuMxfp4MoePool = struct {
 
 test "OCP FP4 E2M1 + UE8M0 + SquaredReLU(clamp=16) bit-exactness" {
     const expected = [16]f32{
-        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+        0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
         -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
     };
     const w_lo: u32 = 0x76543210;

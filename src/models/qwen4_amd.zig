@@ -22,48 +22,49 @@ const tako_cache = @import("../pack/tako_cache.zig");
 const sampler = @import("../sampler.zig");
 const kv_archive = @import("kv_archive.zig");
 const qwen4_nv = @import("qwen4_nv.zig");
+const q4c = @import("qwen4_common.zig");
 
 const QWEN4_GFX1200_HSACO = @embedFile("../kernels/amd/hsaco/qwen4_gfx1200.hsaco");
 
-pub const DIM: u32 = 2048;
-pub const HC_COUNT: u32 = 4;
-pub const HC_DIM: u32 = DIM * HC_COUNT; // 8192
-pub const HC_LOWRANK: u32 = 256;
-pub const NUM_LAYERS: usize = 40;
+pub const DIM: u32 = q4c.DIM;
+pub const HC_COUNT: u32 = q4c.HC_COUNT;
+pub const HC_DIM: u32 = q4c.HC_DIM;
+pub const HC_LOWRANK: u32 = q4c.HC_LOWRANK;
+pub const NUM_LAYERS: usize = q4c.NUM_LAYERS;
 
-pub const GDN_NK: u32 = 16;
-pub const GDN_NV: u32 = 32;
-pub const GDN_DK: u32 = 128;
-pub const GDN_DV: u32 = 128;
-pub const GDN_KEY_DIM: u32 = GDN_NK * GDN_DK; // 2048
-pub const GDN_VAL_DIM: u32 = GDN_NV * GDN_DV; // 4096
-pub const GDN_CONV_DIM: u32 = GDN_KEY_DIM * 2 + GDN_VAL_DIM; // 8192
+pub const GDN_NK: u32 = q4c.GDN_NK;
+pub const GDN_NV: u32 = q4c.GDN_NV;
+pub const GDN_DK: u32 = q4c.GDN_DK;
+pub const GDN_DV: u32 = q4c.GDN_DV;
+pub const GDN_KEY_DIM: u32 = q4c.GDN_KEY_DIM;
+pub const GDN_VAL_DIM: u32 = q4c.GDN_VAL_DIM;
+pub const GDN_CONV_DIM: u32 = q4c.GDN_CONV_DIM;
 
-pub const ATTN_NH: u32 = 16;
-pub const ATTN_NKV: u32 = 2;
-pub const ATTN_HD: u32 = 256;
-pub const ATTN_Q_DIM: u32 = ATTN_NH * ATTN_HD; // 4096
-pub const ATTN_QG_DIM: u32 = ATTN_Q_DIM * 2; // 8192
-pub const ATTN_KV_DIM: u32 = ATTN_NKV * ATTN_HD; // 512
+pub const ATTN_NH: u32 = q4c.ATTN_NH;
+pub const ATTN_NKV: u32 = q4c.ATTN_NKV;
+pub const ATTN_HD: u32 = q4c.ATTN_HD;
+pub const ATTN_Q_DIM: u32 = q4c.ATTN_Q_DIM;
+pub const ATTN_QG_DIM: u32 = q4c.ATTN_QG_DIM;
+pub const ATTN_KV_DIM: u32 = q4c.ATTN_KV_DIM;
 
-pub const NUM_EXPERTS: u32 = 256;
-pub const TOP_K: u32 = 8;
-pub const MOE_INTER: u32 = 512;
-pub const SHARED_INTER: u32 = 512;
-pub const VOCAB: u32 = 248320;
-pub const EOS_TOKEN_ID: u32 = 248044;
-pub const RMS_EPS: f32 = 1e-6;
-pub const ROPE_THETA: f32 = 10_000_000.0;
+pub const NUM_EXPERTS: u32 = q4c.NUM_EXPERTS;
+pub const TOP_K: u32 = q4c.TOP_K;
+pub const MOE_INTER: u32 = q4c.MOE_INTER;
+pub const SHARED_INTER: u32 = q4c.SHARED_INTER;
+pub const VOCAB: u32 = q4c.VOCAB;
+pub const EOS_TOKEN_ID: u32 = q4c.EOS_TOKEN_ID;
+pub const RMS_EPS: f32 = q4c.RMS_EPS;
+pub const ROPE_THETA: f32 = q4c.ROPE_THETA;
 pub const MAX_SPLIT_SLOTS: u32 = 128;
-pub const MAX_BATCH: u32 = 512;
+pub const MAX_BATCH: u32 = q4c.MAX_BATCH;
 pub const MAX_MOE_TILES: u32 = NUM_EXPERTS + (MAX_BATCH * TOP_K) / 32; // 384 (mathematical upper bound for TILE_T=32)
-pub const MAX_CANDS: u32 = 512;
+pub const MAX_CANDS: u32 = q4c.MAX_CANDS;
 pub const MAX_SUPPORTED_CTX: u32 = 131_072;
 
-pub const PLE_SHARDS: usize = 128;
-pub const PLE_ROWS_PER_SHARD: u64 = 1250028;
-pub const PLE_HEADS: usize = 16;
-pub const PLE_HEAD_DIM: usize = 128;
+pub const PLE_SHARDS: usize = q4c.PLE_SHARDS;
+pub const PLE_ROWS_PER_SHARD: u64 = q4c.PLE_ROWS_PER_SHARD;
+pub const PLE_HEADS: usize = q4c.PLE_HEADS;
+pub const PLE_HEAD_DIM: usize = q4c.PLE_HEAD_DIM;
 
 // Per-expert byte sizes for 4-bit g=64 Qwen4 MoE weights:
 // gate/up: [512, 2048] -> W=512 KiB, S=32 KiB, B=32 KiB
@@ -91,27 +92,10 @@ pub const InitOptions = struct {
     kv_archive_slots: usize = kv_archive.DEFAULT_SLOTS,
 };
 
-pub const QuantLinear = struct {
-    w: u64 = 0,
-    s: u64 = 0,
-    b: u64 = 0,
-};
-
-const HcWeights = struct {
-    hc_norm: u64 = 0,
-    down: QuantLinear = .{},
-    up: QuantLinear = .{},
-    inject: QuantLinear = .{},
-};
-
-const PleWeights = struct {
-    key_proj: QuantLinear = .{},
-    value_proj: QuantLinear = .{},
-    norm_key: u64 = 0,
-    norm_query: u64 = 0,
-    norm_conv: u64 = 0,
-    conv1d_w: u64 = 0,
-};
+pub const QuantLinear = q4c.QuantLinear;
+const HcWeights = q4c.HcWeights;
+const PleWeights = q4c.PleWeights;
+const PleMmapTable = q4c.PleMmapTable;
 
 const LayerWeights = struct {
     orig_idx: usize = 0,
@@ -159,14 +143,7 @@ const MtpWeights = struct {
     final_mixer: HcWeights,
 };
 
-pub const VerifyDraftResult = struct {
-    tok0: u32,
-    tok1: u32,
-    logit0: f32,
-    logit1: f32,
-    spec_next_draft: u32,
-    dispatches: u32,
-};
+pub const VerifyDraftResult = q4c.VerifyDraftResult;
 
 const AmdTensorInfo = struct {
     addr: u64,
@@ -180,16 +157,7 @@ const AmdTensorInfo = struct {
     folded_one: bool = false,
 };
 
-fn shouldFoldOne(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".hc_norm.weight") or
-        std.mem.endsWith(u8, name, ".ple.norm_key.weight") or
-        std.mem.endsWith(u8, name, ".ple.norm_query.weight") or
-        std.mem.endsWith(u8, name, ".ple.norm_conv.weight") or
-        std.mem.endsWith(u8, name, ".self_attn.q_norm.weight") or
-        std.mem.endsWith(u8, name, ".self_attn.k_norm.weight") or
-        std.mem.endsWith(u8, name, "pre_fc_norm_embedding.weight") or
-        std.mem.endsWith(u8, name, "pre_fc_norm_hidden.weight");
-}
+const shouldFoldOne = q4c.shouldFoldOne;
 
 fn shouldKeepHostOnly(name: []const u8) bool {
     // PLE metadata stays in host GTT; embed_tokens only reads 1 row (2 KiB) per token so keeping
@@ -979,177 +947,6 @@ pub const AmdWeightStore = struct {
     }
 };
 
-const PleShardMmap = struct {
-    w_ptr: [*]align(1) const u32,
-    s_ptr: [*]align(1) const u16,
-    b_ptr: [*]align(1) const u16,
-};
-
-const PleMmapTable = struct {
-    allocator: std.mem.Allocator,
-    mapped_files: std.ArrayListUnmanaged(safetensors.SafetensorsFile) = .empty,
-    shards: [PLE_SHARDS]PleShardMmap = undefined,
-    mults: [3]i64 = undefined,
-    sizes: [PLE_HEADS]i64 = undefined,
-    offsets: [PLE_HEADS]i64 = undefined,
-    weight_scale: f32 = 1.0,
-    skip_madvise: bool = false,
-
-    const EXPECTED_W_BYTES: usize = PLE_ROWS_PER_SHARD * 16 * 4;
-    const EXPECTED_SB_BYTES: usize = PLE_ROWS_PER_SHARD * 4 * 2;
-
-    fn init(allocator: std.mem.Allocator, model_dir: []const u8, store: *const AmdWeightStore, skip_madvise: bool) !PleMmapTable {
-        const idx_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{model_dir});
-        defer allocator.free(idx_path);
-        const idx_bytes = try weights_mod.readAllFileLinux(allocator, idx_path);
-        defer allocator.free(idx_bytes);
-
-        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, idx_bytes, .{});
-        defer parsed.deinit();
-        const root_obj = switch (parsed.value) {
-            .object => |o| o,
-            else => return error.InvalidModelIndex,
-        };
-        const wmap = switch (root_obj.get("weight_map") orelse return error.InvalidModelIndex) {
-            .object => |o| o,
-            else => return error.InvalidModelIndex,
-        };
-
-        var ple_files_set = std.StringHashMap(void).init(allocator);
-        defer ple_files_set.deinit();
-        var it = wmap.iterator();
-        while (it.next()) |e| {
-            if (std.mem.indexOf(u8, e.key_ptr.*, ".ngram_embedding.shards.") != null) {
-                const sname = switch (e.value_ptr.*) {
-                    .string => |s| s,
-                    else => continue,
-                };
-                try ple_files_set.put(sname, {});
-            }
-        }
-
-        var self: PleMmapTable = .{ .allocator = allocator, .skip_madvise = skip_madvise };
-        errdefer self.deinit();
-
-        var seen_w = [_]bool{false} ** PLE_SHARDS;
-        var seen_s = [_]bool{false} ** PLE_SHARDS;
-        var seen_b = [_]bool{false} ** PLE_SHARDS;
-
-        var fit = ple_files_set.keyIterator();
-        while (fit.next()) |fname_ptr| {
-            const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, fname_ptr.* });
-            defer allocator.free(full_path);
-            var sf = try safetensors.SafetensorsFile.open(allocator, full_path);
-            errdefer sf.deinit();
-
-            for (sf.tensors) |meta| {
-                const k = meta.name;
-                const mapped_val = wmap.get(k) orelse continue;
-                const mapped_fname = switch (mapped_val) {
-                    .string => |s| s,
-                    else => continue,
-                };
-                if (!std.mem.eql(u8, mapped_fname, fname_ptr.*)) continue;
-                const marker = ".ngram_embedding.shards.";
-                const p = std.mem.indexOf(u8, k, marker) orelse continue;
-                const rest = k[p + marker.len ..];
-                const dot = std.mem.indexOfScalar(u8, rest, '.') orelse continue;
-                const sid = std.fmt.parseInt(usize, rest[0..dot], 10) catch continue;
-                if (sid >= PLE_SHARDS) continue;
-                const suffix = rest[dot + 1 ..];
-                const raw = sf.tensorBytes(meta);
-                if (std.mem.eql(u8, suffix, "weight")) {
-                    if (seen_w[sid]) return error.DuplicatePleShard;
-                    if (raw.len != EXPECTED_W_BYTES) return error.InvalidPleShardSize;
-                    self.shards[sid].w_ptr = @ptrCast(raw.ptr);
-                    seen_w[sid] = true;
-                } else if (std.mem.eql(u8, suffix, "scales")) {
-                    if (seen_s[sid]) return error.DuplicatePleShard;
-                    if (raw.len != EXPECTED_SB_BYTES) return error.InvalidPleShardSize;
-                    self.shards[sid].s_ptr = @ptrCast(raw.ptr);
-                    seen_s[sid] = true;
-                } else if (std.mem.eql(u8, suffix, "biases")) {
-                    if (seen_b[sid]) return error.DuplicatePleShard;
-                    if (raw.len != EXPECTED_SB_BYTES) return error.InvalidPleShardSize;
-                    self.shards[sid].b_ptr = @ptrCast(raw.ptr);
-                    seen_b[sid] = true;
-                }
-            }
-            try self.mapped_files.append(allocator, sf);
-        }
-
-        for (0..PLE_SHARDS) |i| {
-            if (!seen_w[i] or !seen_s[i] or !seen_b[i]) return error.MissingPleShard;
-        }
-
-        const mult_b = try store.hostSlice(try store.require("language_model.model.layers.1.ple.ple_embedding.layer_multipliers"));
-        const size_b = try store.hostSlice(try store.require("language_model.model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes"));
-        const off_b = try store.hostSlice(try store.require("language_model.model.layers.1.ple.ple_embedding.ngram_heads_offsets"));
-        const ws_b = try store.hostSlice(try store.require("language_model.model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale"));
-        if (mult_b.len < 3 * 8 or size_b.len < PLE_HEADS * 8 or off_b.len < PLE_HEADS * 8 or ws_b.len < 2) {
-            return error.InvalidPleMetadata;
-        }
-
-        const total_rows: u64 = @as(u64, PLE_SHARDS) * PLE_ROWS_PER_SHARD;
-        for (0..3) |i| self.mults[i] = std.mem.readInt(i64, mult_b[i * 8 ..][0..8], .little);
-        for (0..PLE_HEADS) |i| {
-            self.sizes[i] = std.mem.readInt(i64, size_b[i * 8 ..][0..8], .little);
-            self.offsets[i] = std.mem.readInt(i64, off_b[i * 8 ..][0..8], .little);
-            if (self.sizes[i] <= 0 or self.offsets[i] < 0) return error.InvalidPleMetadata;
-            const end_row = std.math.add(u64, @intCast(self.offsets[i]), @intCast(self.sizes[i])) catch return error.InvalidPleMetadata;
-            if (end_row > total_rows) return error.InvalidPleMetadata;
-        }
-        self.weight_scale = weights_mod.bf16ToF32(std.mem.readInt(u16, ws_b[0..2], .little));
-        if (!std.math.isFinite(self.weight_scale)) return error.InvalidPleMetadata;
-        return self;
-    }
-
-    fn deinit(self: *PleMmapTable) void {
-        for (self.mapped_files.items) |*f| f.deinit();
-        self.mapped_files.clearAndFree(self.allocator);
-    }
-
-    fn lookupSingle(self: *const PleMmapTable, tok: u32, prev: [2]u32, dst_bf16: [*]u16) [2]u32 {
-        const eos = EOS_TOKEN_ID;
-        const ws = self.weight_scale;
-        const t0: i64 = @intCast(tok);
-        const t1: i64 = @intCast(prev[1]);
-        const t2: i64 = @intCast(if (prev[1] == eos) eos else prev[0]);
-
-        const m0 = t0 *% self.mults[0];
-        const m1 = t1 *% self.mults[1];
-        const h2: u64 = @bitCast(m0 ^ m1);
-        const h3: u64 = @bitCast((m0 ^ m1) ^ (t2 *% self.mults[2]));
-
-        for (0..PLE_HEADS) |h| {
-            const hval = if (h < 8) h2 else h3;
-            const local_row = hval % @as(u64, @intCast(self.sizes[h]));
-            const global_row = @as(u64, @intCast(self.offsets[h])) + local_row;
-            const sid: usize = @intCast(global_row / PLE_ROWS_PER_SHARD);
-            const r_in: usize = @intCast(global_row % PLE_ROWS_PER_SHARD);
-            const sh = self.shards[sid];
-
-            const w_base = r_in * 16;
-            const sb_base = r_in * 4;
-            const out_base = h * PLE_HEAD_DIM;
-
-            for (0..4) |g| {
-                const sc = weights_mod.bf16ToF32(sh.s_ptr[sb_base + g]);
-                const bi = weights_mod.bf16ToF32(sh.b_ptr[sb_base + g]);
-                for (0..4) |wi| {
-                    const word = sh.w_ptr[w_base + g * 4 + wi];
-                    inline for (0..8) |ni| {
-                        const q: f32 = @floatFromInt((word >> @intCast(ni * 4)) & 0xF);
-                        const v = (q * sc + bi) * ws;
-                        dst_bf16[out_base + g * 32 + wi * 8 + ni] = weights_mod.f32ToBf16(v);
-                    }
-                }
-            }
-        }
-        return .{ prev[1], tok };
-    }
-};
-
 const AmdQwen4Kernels = struct {
     embed_affine8: kfd.AmdKernel,
     qmm_affine8: kfd.AmdKernel,
@@ -1181,36 +978,11 @@ const AmdQwen4Kernels = struct {
     mtp_prep: kfd.AmdKernel,
 
     fn loadFromCodeObject(dev: *const kfd.KfdDevice, co: *const kfd.LoadedHsaco) !AmdQwen4Kernels {
-        return .{
-            .embed_affine8 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_embed_affine8"),
-            .qmm_affine8 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_qmm_affine8"),
-            .qmm_affine8_s2 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_qmm_affine8_s2"),
-            .qmm_affine8_wmma = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_qmm_affine8_wmma"),
-            .qmm_affine6 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_qmm_affine6"),
-            .qmm_affine6_s2 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_qmm_affine6_s2"),
-            .ple_gate = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_ple_gate"),
-            .ple_conv = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_ple_conv"),
-            .hc_fuse = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_hc_fuse"),
-            .gdn_conv = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_gdn_conv"),
-            .gdn_delta = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_gdn_delta"),
-            .rmsnorm_gated = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_rmsnorm_gated"),
-            .attn_qk_rope_q8 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_attn_qk_rope_q8"),
-            .attn_sdpa_q8 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_attn_sdpa_q8"),
-            .moe_router = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_router"),
-            .moe_router_wmma = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_router_wmma"),
-            .sh_gate_up = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_sh_gate_up"),
-            .sh_gate_up_s2 = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_sh_gate_up_s2"),
-            .sh_gate_up_wmma = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_sh_gate_up_wmma"),
-            .moe_gate_up_tier = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_gate_up_tier"),
-            .moe_down_fused_tier = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_down_fused_tier"),
-            .moe_group = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_group"),
-            .moe_gate_up_wmma_tier = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_gate_up_wmma_tier"),
-            .moe_down_wmma_tier = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_down_wmma_tier"),
-            .moe_combine_s = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_moe_combine_s"),
-            .argmax_fast = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_argmax_fast"),
-            .cand_compact = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_cand_compact"),
-            .mtp_prep = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_mtp_prep"),
-        };
+        var k: AmdQwen4Kernels = undefined;
+        inline for (std.meta.fields(AmdQwen4Kernels)) |f| {
+            @field(k, f.name) = try dev.getKernel(co, QWEN4_GFX1200_HSACO, "amd_" ++ f.name);
+        }
+        return k;
     }
 };
 
@@ -1393,11 +1165,7 @@ const AttnCacheEntry = struct {
     v_scale_addr: u64,
 };
 
-pub const StepResult = struct {
-    next_tok: u32,
-    max_logit: f32,
-    dispatches: u32,
-};
+pub const StepResult = q4c.StepResult;
 
 pub const Qwen4Amd = struct {
     allocator: std.mem.Allocator,
@@ -1473,44 +1241,10 @@ pub const Qwen4Amd = struct {
 
     const STEP_TIMEOUT_NS: u64 = 30_000_000_000;
 
-    fn loadQuantChecked(store: *const AmdWeightStore, comptime fmt: []const u8, args: anytype, M: u64, K: u64, bits: u64, group_size: u64) !QuantLinear {
-        var b1: [256]u8 = undefined;
-        var b2: [256]u8 = undefined;
-        const p = try std.fmt.bufPrint(&b1, fmt, args);
-        const wt = try store.require(try std.fmt.bufPrint(&b2, "{s}.weight", .{p}));
-        const st = try store.require(try std.fmt.bufPrint(&b2, "{s}.scales", .{p}));
-        const bt = try store.require(try std.fmt.bufPrint(&b2, "{s}.biases", .{p}));
-        const exp_w = M * (K * bits / 8);
-        const exp_sb = M * (K / group_size) * 2;
-        if (wt.bytes != exp_w or st.bytes != exp_sb or bt.bytes != exp_sb) {
-            return error.TensorShapeMismatch;
-        }
-        return .{ .w = wt.addr, .s = st.addr, .b = bt.addr };
-    }
-
-    fn loadFoldedNormChecked(store: *const AmdWeightStore, comptime fmt: []const u8, args: anytype, elems: u64) !u64 {
-        const t = try store.requireFmt(fmt, args);
-        if (!t.folded_one) return error.ExpectedFoldedNorm;
-        if (!std.mem.eql(u8, t.dtype, "BF16") or t.bytes != elems * 2) return error.TensorShapeMismatch;
-        return t.addr;
-    }
-
-    fn requireBf16Checked(store: *const AmdWeightStore, comptime fmt: []const u8, args: anytype, expected_elems: u64) !u64 {
-        const t = try store.requireFmt(fmt, args);
-        if (!std.mem.eql(u8, t.dtype, "BF16") or t.bytes != expected_elems * 2) return error.TensorShapeMismatch;
-        return t.addr;
-    }
-
-    fn loadHc(store: *const AmdWeightStore, comptime fmt: []const u8, args: anytype, has_inject: bool) !HcWeights {
-        var b1: [256]u8 = undefined;
-        const p = try std.fmt.bufPrint(&b1, fmt, args);
-        return .{
-            .hc_norm = try loadFoldedNormChecked(store, "{s}.hc_norm.weight", .{p}, HC_DIM),
-            .down = try loadQuantChecked(store, "{s}.input_mix_weight_down", .{p}, HC_LOWRANK, HC_DIM, 8, 64),
-            .up = try loadQuantChecked(store, "{s}.input_mix_weight_up", .{p}, HC_DIM, HC_LOWRANK, 8, 64),
-            .inject = if (has_inject) try loadQuantChecked(store, "{s}.block_inject_weight", .{p}, HC_COUNT, HC_DIM, 8, 64) else .{},
-        };
-    }
+    const loadQuantChecked = q4c.loadQuantChecked;
+    const loadFoldedNormChecked = q4c.loadFoldedNormChecked;
+    const requireBf16Checked = q4c.requireBf16ElemsChecked;
+    const loadHc = q4c.loadHc;
 
     pub fn init(allocator: std.mem.Allocator, dev: *kfd.KfdDevice, model_dir: []const u8, opts: InitOptions) !Qwen4Amd {
         if (dev.node.isa != .amd_gfx1200) return kfd.KfdError.UnsupportedAmdIsa;
@@ -1674,7 +1408,7 @@ pub const Qwen4Amd = struct {
         var ple_table: ?PleMmapTable = null;
         errdefer if (ple_table) |*pt| pt.deinit();
         if (need_ple) {
-            ple_table = try PleMmapTable.init(allocator, model_dir, &store, opts.skip_ple_madvise);
+            ple_table = try PleMmapTable.initFromStore(allocator, model_dir, &store, opts.skip_ple_madvise);
         }
 
         const embed_tokens = try loadQuantChecked(&store, "language_model.model.embed_tokens", .{}, VOCAB, DIM, 8, 64);
@@ -2607,6 +2341,89 @@ pub const Qwen4Amd = struct {
         }
     }
 
+    fn recordLmHeadAndArgmax(
+        self: *const Qwen4Amd,
+        g: *replay.AmdReplayGraph,
+        hyper_addr: u64,
+        head_s: u32,
+        for_spec_mtp: bool,
+    ) !void {
+        try self.recordHcMix(g, self.final_mixer, hyper_addr, head_s);
+
+        const lm = kabi.Qwen4QmmAffine6Args{
+            .x_addr = self.dAddr(self.sl.mixed),
+            .w_addr = self.lm_head.w,
+            .s_addr = self.lm_head.s,
+            .b_addr = self.lm_head.b,
+            .y_addr = self.dAddr(self.sl.logits_bf16),
+            .M = VOCAB,
+            .K = DIM,
+            .group_size = 64,
+            .S = head_s,
+        };
+        const lm_kern = if (head_s == 2) self.kernels.qmm_affine6_s2 else self.kernels.qmm_affine6;
+        try g.addDispatch(lm_kern, .{ (VOCAB + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&lm));
+
+        if (for_spec_mtp) {
+            // Concurrently with LM Head, snapshot trunk hyper[0..2] -> mtp_hidden_in[0..2]
+            const cp_h = kabi.Qwen4MtpPrepArgs{
+                .a_addr = hyper_addr,
+                .b_addr = 0,
+                .c_addr = self.dAddr(self.sl.mtp_hidden_in),
+                .dim = HC_DIM * 2,
+                .eps = 0.0,
+                .mode = 2,
+            };
+            try g.addDispatch(self.kernels.mtp_prep, .{ (HC_DIM * 2) / 256, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&cp_h));
+        }
+        g.addBarrier();
+
+        const am0 = kabi.Qwen4ArgmaxFastArgs{
+            .logits_bf16 = self.dAddr(self.sl.logits_bf16),
+            .part_val_addr = self.dAddr(self.sl.argmax_part_val),
+            .part_idx_addr = self.dAddr(self.sl.argmax_part_idx),
+            .out_tok_addr = self.ioAddr(self.io_layout.out_tok),
+            .out_val_addr = self.ioAddr(self.io_layout.out_val),
+            .cand_cnt_addr = 0,
+            .vocab_size = VOCAB,
+            .phase = 0,
+        };
+        try g.addDispatch(self.kernels.argmax_fast, .{ 64, head_s, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&am0));
+        g.addBarrier();
+
+        var am1 = am0;
+        am1.phase = 1;
+        am1.cand_cnt_addr = self.dAddr(self.sl.cand_cnt);
+        try g.addDispatch(self.kernels.argmax_fast, .{ 1, head_s, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&am1));
+        g.addBarrier();
+
+        if (for_spec_mtp) {
+            const mk_toks = kabi.Qwen4MtpPrepArgs{
+                .a_addr = self.ioAddr(self.io_layout.tok_ids),
+                .b_addr = self.ioAddr(self.io_layout.out_tok),
+                .c_addr = self.dAddr(self.sl.mtp_tok_ids),
+                .dim = 2,
+                .eps = 0.0,
+                .mode = 3,
+            };
+            try g.addDispatch(self.kernels.mtp_prep, .{ 1, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&mk_toks));
+        }
+
+        const cc = kabi.Qwen4CandCompactArgs{
+            .logits_bf16 = self.dAddr(self.sl.logits_bf16),
+            .out_val_addr = self.ioAddr(self.io_layout.out_val),
+            .cand_cnt_addr = self.dAddr(self.sl.cand_cnt),
+            .cand_ids_addr = self.ioAddr(self.io_layout.cand_ids),
+            .cand_vals_addr = self.ioAddr(self.io_layout.cand_vals),
+            .vocab_size = VOCAB,
+            .max_cands = MAX_CANDS,
+            .delta = 0.0,
+            .delta_addr = self.ioAddr(self.io_layout.cand_delta),
+        };
+        try g.addDispatch(self.kernels.cand_compact, .{ 64, head_s, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&cc));
+        if (for_spec_mtp) g.addBarrier();
+    }
+
     fn recordForward(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, S: u32, bk: usize, gdn_bank: u1, compute_head: bool, spec_verify_mtp: bool) !void {
         const pos_ctrl_addr = self.ioAddr(self.io_layout.step_ctrl);
         const mtp_pos_qk_addr = pos_ctrl_addr + 64;
@@ -2767,77 +2584,7 @@ pub const Qwen4Amd = struct {
 
         if (spec_verify_mtp and S == 2) {
             // 3a. Fused S=2 Verify + Speculative MTP Draft 1 (ONE SINGLE DOORBELL!)
-            try self.recordHcMix(g, self.final_mixer, self.dAddr(self.sl.hyper), 2);
-
-            const lm2 = kabi.Qwen4QmmAffine6Args{
-                .x_addr = self.dAddr(self.sl.mixed),
-                .w_addr = self.lm_head.w,
-                .s_addr = self.lm_head.s,
-                .b_addr = self.lm_head.b,
-                .y_addr = self.dAddr(self.sl.logits_bf16),
-                .M = VOCAB,
-                .K = DIM,
-                .group_size = 64,
-                .S = 2,
-            };
-            try g.addDispatch(self.kernels.qmm_affine6_s2, .{ (VOCAB + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&lm2));
-
-            // Concurrently with LM Head, snapshot trunk hyper[0..2] -> mtp_hidden_in[0..2]
-            const cp_h = kabi.Qwen4MtpPrepArgs{
-                .a_addr = self.dAddr(self.sl.hyper),
-                .b_addr = 0,
-                .c_addr = self.dAddr(self.sl.mtp_hidden_in),
-                .dim = HC_DIM * 2,
-                .eps = 0.0,
-                .mode = 2,
-            };
-            try g.addDispatch(self.kernels.mtp_prep, .{ (HC_DIM * 2) / 256, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&cp_h));
-            g.addBarrier();
-
-            const am0 = kabi.Qwen4ArgmaxFastArgs{
-                .logits_bf16 = self.dAddr(self.sl.logits_bf16),
-                .part_val_addr = self.dAddr(self.sl.argmax_part_val),
-                .part_idx_addr = self.dAddr(self.sl.argmax_part_idx),
-                .out_tok_addr = self.ioAddr(self.io_layout.out_tok),
-                .out_val_addr = self.ioAddr(self.io_layout.out_val),
-                .cand_cnt_addr = 0,
-                .vocab_size = VOCAB,
-                .phase = 0,
-            };
-            try g.addDispatch(self.kernels.argmax_fast, .{ 64, 2, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&am0));
-            g.addBarrier();
-
-            var am1 = am0;
-            am1.phase = 1;
-            am1.cand_cnt_addr = self.dAddr(self.sl.cand_cnt);
-            try g.addDispatch(self.kernels.argmax_fast, .{ 1, 2, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&am1));
-            g.addBarrier();
-
-            // Build speculative seed tokens [tok_ids[1], out_tok[1]] AND compact temperature candidates concurrently!
-            const mk_toks = kabi.Qwen4MtpPrepArgs{
-                .a_addr = self.ioAddr(self.io_layout.tok_ids),
-                .b_addr = self.ioAddr(self.io_layout.out_tok),
-                .c_addr = self.dAddr(self.sl.mtp_tok_ids),
-                .dim = 2,
-                .eps = 0.0,
-                .mode = 3,
-            };
-            try g.addDispatch(self.kernels.mtp_prep, .{ 1, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&mk_toks));
-
-            const cc = kabi.Qwen4CandCompactArgs{
-                .logits_bf16 = self.dAddr(self.sl.logits_bf16),
-                .out_val_addr = self.ioAddr(self.io_layout.out_val),
-                .cand_cnt_addr = self.dAddr(self.sl.cand_cnt),
-                .cand_ids_addr = self.ioAddr(self.io_layout.cand_ids),
-                .cand_vals_addr = self.ioAddr(self.io_layout.cand_vals),
-                .vocab_size = VOCAB,
-                .max_cands = MAX_CANDS,
-                .delta = 0.0,
-                .delta_addr = self.ioAddr(self.io_layout.cand_delta),
-            };
-            try g.addDispatch(self.kernels.cand_compact, .{ 64, 2, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&cc));
-            g.addBarrier();
-
+            try self.recordLmHeadAndArgmax(g, self.dAddr(self.sl.hyper), 2, true);
             if (self.mtp) |mtp| {
                 try self.recordMtpStep(
                     g,
@@ -2858,53 +2605,7 @@ pub const Qwen4Amd = struct {
 
         // 3b. Final HC Mixer + 6-bit LM Head + 2-stage Argmax on LAST token (s = S - 1) ONLY!
         const last_hyper = self.dAddr(self.sl.hyper) + @as(u64, S - 1) * HC_DIM * 2;
-        try self.recordHcMix(g, self.final_mixer, last_hyper, 1);
-
-        const lm = kabi.Qwen4QmmAffine6Args{
-            .x_addr = self.dAddr(self.sl.mixed),
-            .w_addr = self.lm_head.w,
-            .s_addr = self.lm_head.s,
-            .b_addr = self.lm_head.b,
-            .y_addr = self.dAddr(self.sl.logits_bf16),
-            .M = VOCAB,
-            .K = DIM,
-            .group_size = 64,
-            .S = 1,
-        };
-        try g.addDispatch(self.kernels.qmm_affine6, .{ (VOCAB + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&lm));
-        g.addBarrier();
-
-        const am0 = kabi.Qwen4ArgmaxFastArgs{
-            .logits_bf16 = self.dAddr(self.sl.logits_bf16),
-            .part_val_addr = self.dAddr(self.sl.argmax_part_val),
-            .part_idx_addr = self.dAddr(self.sl.argmax_part_idx),
-            .out_tok_addr = self.ioAddr(self.io_layout.out_tok),
-            .out_val_addr = self.ioAddr(self.io_layout.out_val),
-            .cand_cnt_addr = 0,
-            .vocab_size = VOCAB,
-            .phase = 0,
-        };
-        try g.addDispatch(self.kernels.argmax_fast, .{ 64, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&am0));
-        g.addBarrier();
-
-        var am1 = am0;
-        am1.phase = 1;
-        am1.cand_cnt_addr = self.dAddr(self.sl.cand_cnt);
-        try g.addDispatch(self.kernels.argmax_fast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&am1));
-        g.addBarrier();
-
-        const cc = kabi.Qwen4CandCompactArgs{
-            .logits_bf16 = self.dAddr(self.sl.logits_bf16),
-            .out_val_addr = self.ioAddr(self.io_layout.out_val),
-            .cand_cnt_addr = self.dAddr(self.sl.cand_cnt),
-            .cand_ids_addr = self.ioAddr(self.io_layout.cand_ids),
-            .cand_vals_addr = self.ioAddr(self.io_layout.cand_vals),
-            .vocab_size = VOCAB,
-            .max_cands = MAX_CANDS,
-            .delta = 0.0,
-            .delta_addr = self.ioAddr(self.io_layout.cand_delta),
-        };
-        try g.addDispatch(self.kernels.cand_compact, .{ 64, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&cc));
+        try self.recordLmHeadAndArgmax(g, last_hyper, 1, false);
     }
 
     fn prepareHostInputsStaged(self: *Qwen4Amd, tokens: []const u32, pos0: u32, mtp_pos0: u32) [2]u32 {
@@ -3437,7 +3138,7 @@ pub const Qwen4Amd = struct {
         var best_score: u32 = std.math.maxInt(u32);
         var best_step: u32 = std.math.maxInt(u32);
         var victim_eid: u16 = 0xFFFF;
-        for (start .. start + cnt) |s_idx_u| {
+        for (start..start + cnt) |s_idx_u| {
             const s_idx: u32 = @intCast(s_idx_u);
             const oe = hp.slots[s_idx].owner_expert;
             if (oe >= NUM_EXPERTS) {

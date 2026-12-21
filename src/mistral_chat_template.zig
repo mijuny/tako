@@ -35,10 +35,7 @@ pub const RenderedMistralPrompt = struct {
     effort: MistralEffort,
 };
 
-fn getObjString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const v = obj.get(key) orelse return null;
-    return if (v == .string) v.string else null;
-}
+const getObjString = chat_mod.getObjString;
 
 fn appendMessageContent(
     allocator: std.mem.Allocator,

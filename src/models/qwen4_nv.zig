@@ -13,47 +13,47 @@ const linux = std.os.linux;
 const hal = @import("../hal/device.zig");
 const kabi = @import("../kernels/abi.zig");
 const nv_reg = @import("../kernels/nv/registry.zig");
-const safetensors = @import("../safetensors.zig");
 const weights_mod = @import("../weights.zig");
 const tako_cache = @import("../pack/tako_cache.zig");
 const nv_tier = @import("nv_expert_tier.zig");
 const cpu_moe = @import("../kernels/cpu/moe_q4_simd.zig");
 const sampler = @import("../sampler.zig");
 pub const kv_archive = @import("kv_archive.zig");
+const q4c = @import("qwen4_common.zig");
 
-pub const DIM: u32 = 2048;
-pub const HC_COUNT: u32 = 4;
-pub const HC_DIM: u32 = DIM * HC_COUNT; // 8192
-pub const HC_LOWRANK: u32 = 256;
-pub const NUM_LAYERS: usize = 40;
-pub const NUM_GDN_LAYERS: usize = 30;
-pub const NUM_ATTN_LAYERS: usize = 10;
+pub const DIM: u32 = q4c.DIM;
+pub const HC_COUNT: u32 = q4c.HC_COUNT;
+pub const HC_DIM: u32 = q4c.HC_DIM;
+pub const HC_LOWRANK: u32 = q4c.HC_LOWRANK;
+pub const NUM_LAYERS: usize = q4c.NUM_LAYERS;
+pub const NUM_GDN_LAYERS: usize = q4c.NUM_GDN_LAYERS;
+pub const NUM_ATTN_LAYERS: usize = q4c.NUM_ATTN_LAYERS;
 
-pub const GDN_NK: u32 = 16;
-pub const GDN_NV: u32 = 32;
-pub const GDN_DK: u32 = 128;
-pub const GDN_DV: u32 = 128;
-pub const GDN_KEY_DIM: u32 = GDN_NK * GDN_DK; // 2048
-pub const GDN_VAL_DIM: u32 = GDN_NV * GDN_DV; // 4096
-pub const GDN_CONV_DIM: u32 = GDN_KEY_DIM * 2 + GDN_VAL_DIM; // 8192
+pub const GDN_NK: u32 = q4c.GDN_NK;
+pub const GDN_NV: u32 = q4c.GDN_NV;
+pub const GDN_DK: u32 = q4c.GDN_DK;
+pub const GDN_DV: u32 = q4c.GDN_DV;
+pub const GDN_KEY_DIM: u32 = q4c.GDN_KEY_DIM;
+pub const GDN_VAL_DIM: u32 = q4c.GDN_VAL_DIM;
+pub const GDN_CONV_DIM: u32 = q4c.GDN_CONV_DIM;
 
-pub const ATTN_NH: u32 = 16;
-pub const ATTN_NKV: u32 = 2;
-pub const ATTN_HD: u32 = 256;
-pub const ATTN_Q_DIM: u32 = ATTN_NH * ATTN_HD; // 4096
-pub const ATTN_QG_DIM: u32 = ATTN_Q_DIM * 2; // 8192
-pub const ATTN_KV_DIM: u32 = ATTN_NKV * ATTN_HD; // 512
+pub const ATTN_NH: u32 = q4c.ATTN_NH;
+pub const ATTN_NKV: u32 = q4c.ATTN_NKV;
+pub const ATTN_HD: u32 = q4c.ATTN_HD;
+pub const ATTN_Q_DIM: u32 = q4c.ATTN_Q_DIM;
+pub const ATTN_QG_DIM: u32 = q4c.ATTN_QG_DIM;
+pub const ATTN_KV_DIM: u32 = q4c.ATTN_KV_DIM;
 
-pub const NUM_EXPERTS: u32 = 256;
-pub const TOP_K: u32 = 8;
-pub const MOE_INTER: u32 = 512;
-pub const SHARED_INTER: u32 = 512;
-pub const VOCAB: u32 = 248320;
-pub const EOS_TOKEN_ID: u32 = 248044;
-pub const RMS_EPS: f32 = 1e-6;
-pub const ROPE_THETA: f32 = 10_000_000.0;
-pub const MAX_BATCH: u32 = 512;
-pub const MTP_SPEC_BATCH: u32 = 2;
+pub const NUM_EXPERTS: u32 = q4c.NUM_EXPERTS;
+pub const TOP_K: u32 = q4c.TOP_K;
+pub const MOE_INTER: u32 = q4c.MOE_INTER;
+pub const SHARED_INTER: u32 = q4c.SHARED_INTER;
+pub const VOCAB: u32 = q4c.VOCAB;
+pub const EOS_TOKEN_ID: u32 = q4c.EOS_TOKEN_ID;
+pub const RMS_EPS: f32 = q4c.RMS_EPS;
+pub const ROPE_THETA: f32 = q4c.ROPE_THETA;
+pub const MAX_BATCH: u32 = q4c.MAX_BATCH;
+pub const MTP_SPEC_BATCH: u32 = q4c.MTP_SPEC_BATCH;
 pub const MAX_MOE_TILES: u32 = 512; // Provable upper bound for S=512, TILE_T=16: (4096 + 15*256)/16 = 496 <= 512
 comptime {
     if (NUM_EXPERTS != 256) @compileError("qwen4_moe_group assumes NUM_EXPERTS == 256");
@@ -62,14 +62,14 @@ comptime {
     }
 }
 pub const GEMM_S_MIN: u32 = 16;
-pub const MAX_CANDS: u32 = 512;
+pub const MAX_CANDS: u32 = q4c.MAX_CANDS;
 pub const MAX_SPLIT_SLOTS: u32 = 2048;
 pub const MAX_SUPPORTED_CTX: u32 = 1_048_576;
 
-pub const PLE_SHARDS: usize = 128;
-pub const PLE_ROWS_PER_SHARD: u64 = 1250028;
-pub const PLE_HEADS: usize = 16;
-pub const PLE_HEAD_DIM: usize = 128;
+pub const PLE_SHARDS: usize = q4c.PLE_SHARDS;
+pub const PLE_ROWS_PER_SHARD: u64 = q4c.PLE_ROWS_PER_SHARD;
+pub const PLE_HEADS: usize = q4c.PLE_HEADS;
+pub const PLE_HEAD_DIM: usize = q4c.PLE_HEAD_DIM;
 
 pub const ExecMode = enum {
     chained,
@@ -96,27 +96,10 @@ pub const InitOptions = struct {
     kv_archive_slots: usize = kv_archive.DEFAULT_SLOTS,
 };
 
-pub const QuantLinear = struct {
-    w: u64,
-    s: u64,
-    b: u64,
-};
-
-const HcWeights = struct {
-    hc_norm: u64,
-    down: QuantLinear,
-    up: QuantLinear,
-    inject: QuantLinear,
-};
-
-const PleWeights = struct {
-    key_proj: QuantLinear,
-    value_proj: QuantLinear,
-    norm_key: u64,
-    norm_query: u64,
-    norm_conv: u64,
-    conv1d_w: u64,
-};
+pub const QuantLinear = q4c.QuantLinear;
+const HcWeights = q4c.HcWeights;
+const PleWeights = q4c.PleWeights;
+const PleMmapTable = q4c.PleMmapTable;
 
 const LayerWeights = struct {
     is_full_attn: bool,
@@ -209,258 +192,15 @@ const Qwen4Kernels = struct {
     attn_prefill_bf16: hal.nv_compute.LoadedKernel = .{},
 
     fn loadAll(dev: *hal.Device) !Qwen4Kernels {
-        var k: Qwen4Kernels = .{};
-        errdefer k.unloadAll(dev);
-        const isa = dev.caps.isa;
-        inline for (std.meta.fields(Qwen4Kernels)) |f| {
-            const kid: nv_reg.KernelId = @field(nv_reg.KernelId, "qwen4_" ++ f.name);
-            const art = try nv_reg.getKernel(isa, kid);
-            @field(k, f.name) = try dev.loadKernel(art.cubin, art.entry);
-        }
-        return k;
+        return nv_reg.loadKernelStruct(Qwen4Kernels, "qwen4_", dev);
     }
 
     fn unloadAllChecked(self: *Qwen4Kernels, dev: *hal.Device) !void {
-        var had_err = false;
-        inline for (std.meta.fields(Qwen4Kernels)) |f| {
-            const kp = &@field(self, f.name);
-            if (kp.loaded) {
-                dev.unloadKernelChecked(kp) catch {
-                    had_err = true;
-                };
-            }
-        }
-        if (had_err) return error.KernelUnloadFailed;
+        return nv_reg.unloadKernelStructChecked(self, dev);
     }
 
     fn unloadAll(self: *Qwen4Kernels, dev: *hal.Device) void {
-        self.unloadAllChecked(dev) catch {};
-    }
-};
-
-const PleShardMmap = struct {
-    // Safetensors payloads are NOT guaranteed 4-byte or 2-byte aligned inside the mmap!
-    w_ptr: [*]align(1) const u32,
-    s_ptr: [*]align(1) const u16,
-    b_ptr: [*]align(1) const u16,
-};
-
-const PleMmapTable = struct {
-    allocator: std.mem.Allocator,
-    mapped_files: std.ArrayListUnmanaged(safetensors.SafetensorsFile) = .empty,
-    shards: [PLE_SHARDS]PleShardMmap = undefined,
-    mults: [3]i64 = undefined,
-    sizes: [PLE_HEADS]i64 = undefined,
-    offsets: [PLE_HEADS]i64 = undefined,
-    weight_scale: f32 = 1.0,
-    skip_madvise: bool = false,
-
-    const MADV_RANDOM: u32 = 1;
-    const MADV_WILLNEED: u32 = 3;
-    const MADV_HUGEPAGE: u32 = 14;
-
-    const EXPECTED_W_BYTES: usize = PLE_ROWS_PER_SHARD * 16 * 4;
-    const EXPECTED_SB_BYTES: usize = PLE_ROWS_PER_SHARD * 4 * 2;
-
-    fn init(allocator: std.mem.Allocator, model_dir: []const u8, store: *const weights_mod.WeightStore, skip_madvise: bool) !PleMmapTable {
-        const idx_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{model_dir});
-        defer allocator.free(idx_path);
-        const idx_bytes = try weights_mod.readAllFileLinux(allocator, idx_path);
-        defer allocator.free(idx_bytes);
-
-        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, idx_bytes, .{});
-        defer parsed.deinit();
-        const root_obj = switch (parsed.value) {
-            .object => |o| o,
-            else => return error.InvalidModelIndex,
-        };
-        const wmap_val = root_obj.get("weight_map") orelse return error.InvalidModelIndex;
-        const wmap = switch (wmap_val) {
-            .object => |o| o,
-            else => return error.InvalidModelIndex,
-        };
-
-        var ple_files_set = std.StringHashMap(void).init(allocator);
-        defer ple_files_set.deinit();
-        var it = wmap.iterator();
-        while (it.next()) |e| {
-            if (std.mem.indexOf(u8, e.key_ptr.*, ".ngram_embedding.shards.") != null) {
-                const sname = switch (e.value_ptr.*) {
-                    .string => |s| s,
-                    else => return error.InvalidModelIndex,
-                };
-                try ple_files_set.put(sname, {});
-            }
-        }
-
-        var self: PleMmapTable = .{ .allocator = allocator, .skip_madvise = skip_madvise };
-        errdefer self.deinit();
-
-        var seen_w = [_]bool{false} ** PLE_SHARDS;
-        var seen_s = [_]bool{false} ** PLE_SHARDS;
-        var seen_b = [_]bool{false} ** PLE_SHARDS;
-
-        var fit = ple_files_set.keyIterator();
-        while (fit.next()) |sname_ptr| {
-            const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, sname_ptr.* });
-            defer allocator.free(full);
-            try self.mapped_files.ensureUnusedCapacity(allocator, 1);
-            const sf = try safetensors.SafetensorsFile.open(allocator, full);
-            _ = linux.madvise(@constCast(sf.mapped.ptr), sf.mapped.len, MADV_RANDOM);
-            _ = linux.madvise(@constCast(sf.mapped.ptr), sf.mapped.len, MADV_HUGEPAGE);
-            self.mapped_files.appendAssumeCapacity(sf);
-            const sf_ref = &self.mapped_files.items[self.mapped_files.items.len - 1];
-
-            for (sf_ref.tensors) |t| {
-                const needle = ".ngram_embedding.shards.";
-                const pos = std.mem.indexOf(u8, t.name, needle) orelse continue;
-                const rest = t.name[pos + needle.len ..];
-                const dot = std.mem.indexOfScalar(u8, rest, '.') orelse continue;
-                const sid = try std.fmt.parseInt(usize, rest[0..dot], 10);
-                if (sid >= PLE_SHARDS) return error.InvalidPleShard;
-                const field = rest[dot + 1 ..];
-                const bytes = sf_ref.tensorBytes(t);
-                if (std.mem.eql(u8, field, "weight")) {
-                    if (bytes.len != EXPECTED_W_BYTES or seen_w[sid]) return error.InvalidPleShard;
-                    self.shards[sid].w_ptr = @ptrCast(bytes.ptr);
-                    seen_w[sid] = true;
-                } else if (std.mem.eql(u8, field, "scales")) {
-                    if (bytes.len != EXPECTED_SB_BYTES or seen_s[sid]) return error.InvalidPleShard;
-                    self.shards[sid].s_ptr = @ptrCast(bytes.ptr);
-                    seen_s[sid] = true;
-                } else if (std.mem.eql(u8, field, "biases")) {
-                    if (bytes.len != EXPECTED_SB_BYTES or seen_b[sid]) return error.InvalidPleShard;
-                    self.shards[sid].b_ptr = @ptrCast(bytes.ptr);
-                    seen_b[sid] = true;
-                }
-            }
-        }
-        for (0..PLE_SHARDS) |i| {
-            if (!seen_w[i] or !seen_s[i] or !seen_b[i]) return error.MissingPleShard;
-        }
-
-        const mult_t = try store.require("language_model.model.layers.1.ple.ple_embedding.layer_multipliers");
-        const size_t = try store.require("language_model.model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes");
-        const off_t = try store.require("language_model.model.layers.1.ple.ple_embedding.ngram_heads_offsets");
-        const ws_t = try store.require("language_model.model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale");
-
-        const mult_b = try store.hostPtr(mult_t);
-        const size_b = try store.hostPtr(size_t);
-        const off_b = try store.hostPtr(off_t);
-        const ws_b = try store.hostPtr(ws_t);
-        if (mult_b.len < 3 * 8 or size_b.len < PLE_HEADS * 8 or off_b.len < PLE_HEADS * 8 or ws_b.len < 2) {
-            return error.InvalidPleMetadata;
-        }
-
-        const total_rows: u64 = @as(u64, PLE_SHARDS) * PLE_ROWS_PER_SHARD;
-        for (0..3) |i| self.mults[i] = std.mem.readInt(i64, mult_b[i * 8 ..][0..8], .little);
-        for (0..PLE_HEADS) |i| {
-            self.sizes[i] = std.mem.readInt(i64, size_b[i * 8 ..][0..8], .little);
-            self.offsets[i] = std.mem.readInt(i64, off_b[i * 8 ..][0..8], .little);
-            if (self.sizes[i] <= 0 or self.offsets[i] < 0) return error.InvalidPleMetadata;
-            const end_row = std.math.add(u64, @intCast(self.offsets[i]), @intCast(self.sizes[i])) catch return error.InvalidPleMetadata;
-            if (end_row > total_rows) return error.InvalidPleMetadata;
-        }
-        const ws_raw: u16 = std.mem.readInt(u16, ws_b[0..2], .little);
-        self.weight_scale = weights_mod.bf16ToF32(ws_raw);
-        if (!std.math.isFinite(self.weight_scale)) return error.InvalidPleMetadata;
-        return self;
-    }
-
-    fn deinit(self: *PleMmapTable) void {
-        for (self.mapped_files.items) |*f| f.deinit();
-        self.mapped_files.clearAndFree(self.allocator);
-    }
-
-    /// Computes PLE embeddings for `tokens[0..S]` without mutating caller's committed `prev`!
-    /// Writes full `[prev0, prev1, tokens...]` into `out_hist` and returns the next `[prev0, prev1]`.
-    fn lookupBatchStaged(
-        self: *const PleMmapTable,
-        tokens: []const u32,
-        prev: [2]u32,
-        out_hist: *[2 + MAX_BATCH]u32,
-        dst_bf16: [*]u16,
-    ) [2]u32 {
-        const S = tokens.len;
-        std.debug.assert(S >= 1 and S <= MAX_BATCH);
-        out_hist[0] = prev[0];
-        out_hist[1] = prev[1];
-        for (tokens, 0..) |t, i| out_hist[2 + i] = t;
-        const next_prev: [2]u32 = .{ out_hist[S], out_hist[S + 1] };
-
-        const eos = EOS_TOKEN_ID;
-        const ws = self.weight_scale;
-        const page_sz: usize = std.heap.pageSize();
-        const page_mask: usize = ~(page_sz - 1);
-
-        var coords_sid: [MAX_BATCH][PLE_HEADS]u16 = undefined;
-        var coords_rin: [MAX_BATCH][PLE_HEADS]u32 = undefined;
-
-        for (0..S) |t| {
-            const t0: i64 = @intCast(out_hist[2 + t]);
-            const t1: i64 = @intCast(out_hist[1 + t]);
-            const t2_raw = out_hist[0 + t];
-            const t2: i64 = @intCast(if (out_hist[1 + t] == eos) eos else t2_raw);
-
-            const m0 = t0 *% self.mults[0];
-            const m1 = t1 *% self.mults[1];
-            const h2: u64 = @bitCast(m0 ^ m1);
-            const h3: u64 = @bitCast((m0 ^ m1) ^ (t2 *% self.mults[2]));
-
-            for (0..PLE_HEADS) |h| {
-                const hval = if (h < 8) h2 else h3;
-                const local_row = hval % @as(u64, @intCast(self.sizes[h]));
-                const global_row = @as(u64, @intCast(self.offsets[h])) + local_row;
-                const sid: usize = @intCast(global_row / PLE_ROWS_PER_SHARD);
-                const r_in: usize = @intCast(global_row % PLE_ROWS_PER_SHARD);
-                coords_sid[t][h] = @intCast(sid);
-                coords_rin[t][h] = @intCast(r_in);
-
-                if (!self.skip_madvise and S > 1) {
-                    const sh = self.shards[sid];
-                    const w_start = @intFromPtr(sh.w_ptr + r_in * 16);
-                    const w_end = w_start + 63;
-                    const wa = w_start & page_mask;
-                    const wa_len = ((w_end & page_mask) - wa) + page_sz;
-                    const s_start = @intFromPtr(sh.s_ptr + r_in * 4);
-                    const sa = s_start & page_mask;
-                    const sa_len = (((s_start + 7) & page_mask) - sa) + page_sz;
-                    const b_start = @intFromPtr(sh.b_ptr + r_in * 4);
-                    const ba = b_start & page_mask;
-                    const ba_len = (((b_start + 7) & page_mask) - ba) + page_sz;
-                    _ = linux.madvise(@ptrFromInt(wa), wa_len, MADV_WILLNEED);
-                    _ = linux.madvise(@ptrFromInt(sa), sa_len, MADV_WILLNEED);
-                    _ = linux.madvise(@ptrFromInt(ba), ba_len, MADV_WILLNEED);
-                }
-            }
-        }
-
-        for (0..S) |t| {
-            const out_row = dst_bf16 + t * DIM;
-            for (0..PLE_HEADS) |h| {
-                const sid: usize = coords_sid[t][h];
-                const r_in: usize = coords_rin[t][h];
-                const sh = self.shards[sid];
-                const w_row = sh.w_ptr + r_in * 16;
-                const s_row = sh.s_ptr + r_in * 4;
-                const b_row = sh.b_ptr + r_in * 4;
-                const dst_h = out_row + h * PLE_HEAD_DIM;
-
-                for (0..4) |g| {
-                    const sc = weights_mod.bf16ToF32(s_row[g]) * ws;
-                    const bi = weights_mod.bf16ToF32(b_row[g]) * ws;
-                    for (0..4) |wi| {
-                        const packed_w = w_row[g * 4 + wi];
-                        const base_d = g * 32 + wi * 8;
-                        inline for (0..8) |ni| {
-                            const nib: f32 = @floatFromInt((packed_w >> @intCast(ni * 4)) & 0xF);
-                            dst_h[base_d + ni] = weights_mod.f32ToBf16(nib * sc + bi);
-                        }
-                    }
-                }
-            }
-        }
-        return next_prev;
+        nv_reg.unloadKernelStruct(self, dev);
     }
 };
 
@@ -656,16 +396,7 @@ const AttnCacheEntry = struct {
     kv_stride: u32,
 };
 
-fn shouldFoldOne(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".hc_norm.weight") or
-        std.mem.endsWith(u8, name, ".ple.norm_key.weight") or
-        std.mem.endsWith(u8, name, ".ple.norm_query.weight") or
-        std.mem.endsWith(u8, name, ".ple.norm_conv.weight") or
-        std.mem.endsWith(u8, name, ".self_attn.q_norm.weight") or
-        std.mem.endsWith(u8, name, ".self_attn.k_norm.weight") or
-        std.mem.endsWith(u8, name, "pre_fc_norm_embedding.weight") or
-        std.mem.endsWith(u8, name, "pre_fc_norm_hidden.weight");
-}
+const shouldFoldOne = q4c.shouldFoldOne;
 
 fn shouldKeepHostOnly(name: []const u8) bool {
     return std.mem.indexOf(u8, name, ".ple.ple_embedding.") != null;
@@ -686,20 +417,8 @@ fn zeroVramBuf(dev: *hal.Device, dst: *hal.buffer.Buffer, zero_stg: *hal.buffer.
     }
 }
 
-pub const StepResult = struct {
-    next_tok: u32,
-    max_logit: f32,
-    dispatches: u32,
-};
-
-pub const VerifyDraftResult = struct {
-    tok0: u32,
-    tok1: u32,
-    logit0: f32,
-    logit1: f32,
-    spec_next_draft: u32,
-    dispatches: u32,
-};
+pub const StepResult = q4c.StepResult;
+pub const VerifyDraftResult = q4c.VerifyDraftResult;
 
 const DispatchSink = struct {
     target: union(enum) {
@@ -841,61 +560,10 @@ pub const Qwen4Nv = struct {
 
     const STEP_TIMEOUT_NS: u64 = 10_000_000_000;
 
-    fn loadQuantChecked(store: *const weights_mod.WeightStore, comptime fmt: []const u8, args: anytype, M: u64, K: u64, bits: u64, group_size: u64) !QuantLinear {
-        var b1: [256]u8 = undefined;
-        var b2: [256]u8 = undefined;
-        const p = try std.fmt.bufPrint(&b1, fmt, args);
-        const wk = try std.fmt.bufPrint(&b2, "{s}.weight", .{p});
-        const wt = try store.require(wk);
-        const sk = try std.fmt.bufPrint(&b2, "{s}.scales", .{p});
-        const st = try store.require(sk);
-        const bk = try std.fmt.bufPrint(&b2, "{s}.biases", .{p});
-        const bt = try store.require(bk);
-
-        const exp_w = M * (K * bits / 8);
-        const exp_sb = M * (K / group_size) * 2;
-        if (wt.bytes != exp_w or st.bytes != exp_sb or bt.bytes != exp_sb) {
-            return error.TensorShapeMismatch;
-        }
-        return .{ .w = wt.addr, .s = st.addr, .b = bt.addr };
-    }
-
-    fn loadFoldedNormChecked(store: *const weights_mod.WeightStore, comptime fmt: []const u8, args: anytype, elems: u64) !u64 {
-        const t = try store.requireFmt(fmt, args);
-        if (!t.folded_one) return error.ExpectedFoldedNorm;
-        if (!std.mem.eql(u8, t.dtype, "BF16")) return error.TensorDtypeMismatch;
-        if (t.bytes != elems * 2) return error.TensorShapeMismatch;
-        return t.addr;
-    }
-
-    fn requireBf16Checked(
-        store: *const weights_mod.WeightStore,
-        comptime fmt: []const u8,
-        args: anytype,
-        expected_shape: []const u64,
-    ) !u64 {
-        const t = try store.requireFmt(fmt, args);
-        if (!std.mem.eql(u8, t.dtype, "BF16")) return error.TensorDtypeMismatch;
-        if (t.ndim != expected_shape.len) return error.TensorShapeMismatch;
-        var elems: u64 = 1;
-        for (expected_shape, 0..) |dim, d| {
-            if (t.shape[d] != dim) return error.TensorShapeMismatch;
-            elems *= dim;
-        }
-        if (t.bytes != elems * 2) return error.TensorShapeMismatch;
-        return t.addr;
-    }
-
-    fn loadHc(store: *const weights_mod.WeightStore, comptime prefix_fmt: []const u8, args: anytype, has_inject: bool) !HcWeights {
-        var b1: [256]u8 = undefined;
-        const p = try std.fmt.bufPrint(&b1, prefix_fmt, args);
-        return .{
-            .hc_norm = try loadFoldedNormChecked(store, "{s}.hc_norm.weight", .{p}, HC_DIM),
-            .down = try loadQuantChecked(store, "{s}.input_mix_weight_down", .{p}, HC_LOWRANK, HC_DIM, 8, 64),
-            .up = try loadQuantChecked(store, "{s}.input_mix_weight_up", .{p}, HC_DIM, HC_LOWRANK, 8, 64),
-            .inject = if (has_inject) try loadQuantChecked(store, "{s}.block_inject_weight", .{p}, HC_COUNT, HC_DIM, 8, 64) else .{ .w = 0, .s = 0, .b = 0 },
-        };
-    }
+    const loadQuantChecked = q4c.loadQuantChecked;
+    const loadFoldedNormChecked = q4c.loadFoldedNormChecked;
+    const requireBf16Checked = q4c.requireBf16ShapeChecked;
+    const loadHc = q4c.loadHc;
 
     fn loadFullAttnMoELayer(store: *const weights_mod.WeightStore, comptime prefix_fmt: []const u8, args: anytype, tiered: bool, tier_table_va: u64, tier_layer_idx: u16) !LayerWeights {
         var b1: [256]u8 = undefined;
@@ -1060,7 +728,7 @@ pub const Qwen4Nv = struct {
             });
         }
 
-        var ple_table = try PleMmapTable.init(allocator, model_dir, &store, opts.skip_ple_madvise);
+        var ple_table = try PleMmapTable.initFromStore(allocator, model_dir, &store, opts.skip_ple_madvise);
         errdefer ple_table.deinit();
 
         var kernels = try Qwen4Kernels.loadAll(dev);
@@ -1764,6 +1432,105 @@ pub const Qwen4Nv = struct {
         }
     }
 
+    /// Router + Shared Expert (Gate/Up + Expert-Gate + optional Shared-Down).
+    /// When `run_sh_down_now` is true, `sh_down` runs before returning (tiered & GEMM paths);
+    /// when false, caller overlaps `sh_down` concurrently with non-tiered `moe_gate_up`!
+    fn recordRouterAndShared(
+        self: *const Qwen4Nv,
+        sink: *DispatchSink,
+        lw: LayerWeights,
+        idx_dst: u64,
+        S: u32,
+        run_sh_down_now: bool,
+    ) !void {
+        if (S >= GEMM_S_MIN) {
+            const rg = kabi.Qwen4MoeRouterArgs{
+                .x_addr = self.dAddr(self.sl.mixed),
+                .w_addr = lw.router_w,
+                .idx_out_addr = self.dAddr(self.sl.router_logits),
+                .w_out_addr = 0,
+                .dim = DIM,
+                .num_experts = NUM_EXPERTS,
+                .top_k = TOP_K,
+                .phase = S, // router_gemm reads total S from phase
+                .logits_addr = 0,
+                .sync_addr = 0,
+            };
+            try sink.dispatch(&self.kernels.moe_router_gemm, .{ (NUM_EXPERTS + 63) / 64, (S + 31) / 32, 1 }, .{ 128, 1, 1 }, &rg);
+
+            const sh_gu = kabi.Qwen4ShGateUpGemmArgs{
+                .x_addr = self.dAddr(self.sl.mixed),
+                .gw_addr = lw.sh_gate.w,
+                .gs_addr = lw.sh_gate.s,
+                .gb_addr = lw.sh_gate.b,
+                .uw_addr = lw.sh_up.w,
+                .us_addr = lw.sh_up.s,
+                .ub_addr = lw.sh_up.b,
+                .out_addr = self.dAddr(self.sl.sh_mid),
+                .H = SHARED_INTER,
+                .K = DIM,
+                .S = S,
+            };
+            try sink.dispatch(&self.kernels.sh_gate_up_gemm, .{ (SHARED_INTER + 63) / 64, (S + 31) / 32, 1 }, .{ 128, 1, 1 }, &sh_gu);
+            try self.recordQmm8(sink, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 0, 1, DIM, 64, S, 0);
+            sink.barrier();
+
+            const rp1 = kabi.Qwen4MoeRouterArgs{
+                .x_addr = self.dAddr(self.sl.router_logits),
+                .w_addr = 0,
+                .idx_out_addr = idx_dst,
+                .w_out_addr = self.dAddr(self.sl.top8_w),
+                .dim = S,
+                .num_experts = NUM_EXPERTS,
+                .top_k = TOP_K,
+                .phase = 1,
+                .logits_addr = 0,
+                .sync_addr = 0,
+            };
+            try sink.dispatch(&self.kernels.moe_router, .{ (S + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, &rp1);
+            try self.recordQmm8(sink, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), 0, DIM, SHARED_INTER, 128, S, 0);
+            sink.barrier();
+            return;
+        }
+        const pair_s = (S >= 2 and (S & 1) == 0);
+        const rp0 = kabi.Qwen4MoeRouterArgs{
+            .x_addr = self.dAddr(self.sl.mixed),
+            .w_addr = lw.router_w,
+            .idx_out_addr = idx_dst,
+            .w_out_addr = self.dAddr(self.sl.top8_w),
+            .dim = DIM,
+            .num_experts = NUM_EXPERTS,
+            .top_k = TOP_K,
+            .phase = if (pair_s) 2 else 0,
+            .logits_addr = self.dAddr(self.sl.router_logits),
+            .sync_addr = self.dAddr(self.sl.router_sync),
+        };
+        try sink.dispatch(&self.kernels.moe_router, .{ NUM_EXPERTS / 4, if (pair_s) (S / 2) else S, 1 }, .{ 128, 1, 1 }, &rp0);
+
+        const sh_gu = kabi.Qwen4ShGateUpArgs{
+            .x_addr = self.dAddr(self.sl.mixed),
+            .gw_addr = lw.sh_gate.w,
+            .gs_addr = lw.sh_gate.s,
+            .gb_addr = lw.sh_gate.b,
+            .uw_addr = lw.sh_up.w,
+            .us_addr = lw.sh_up.s,
+            .ub_addr = lw.sh_up.b,
+            .out_addr = self.dAddr(self.sl.sh_mid),
+            .H = SHARED_INTER,
+            .K = DIM,
+        };
+        if (pair_s) {
+            try sink.dispatch(&self.kernels.sh_gate_up_s2, .{ SHARED_INTER / 4, S / 2, 1 }, .{ 128, 1, 1 }, &sh_gu);
+        } else {
+            try sink.dispatch(&self.kernels.sh_gate_up, .{ SHARED_INTER / 4, S, 1 }, .{ 128, 1, 1 }, &sh_gu);
+        }
+        try self.recordQmm8(sink, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 0, 1, DIM, 64, S, 0);
+        sink.barrier();
+        if (run_sh_down_now) {
+            try self.recordQmm8(sink, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), 0, DIM, SHARED_INTER, 128, S, 0);
+        }
+    }
+
     fn recordMoeBlock(self: *const Qwen4Nv, sink: *DispatchSink, lw: LayerWeights, hyper_addr: u64, S: u32) !void {
         if (lw.expert_table_va != 0) {
             // NV-7B Tiered VRAM+RAM Pointer-Table MoE (zero host roundtrip; supports live DMA_COPY promotions!)
@@ -1772,91 +1539,7 @@ pub const Qwen4Nv = struct {
                 self.ioAddr(self.io_layout.tier_top8_all) + @as(u64, lw.tier_layer_idx) * TOP_K * 4
             else
                 self.dAddr(self.sl.top8_idx);
-
-            if (S >= GEMM_S_MIN) {
-                const rg = kabi.Qwen4MoeRouterArgs{
-                    .x_addr = self.dAddr(self.sl.mixed),
-                    .w_addr = lw.router_w,
-                    .idx_out_addr = self.dAddr(self.sl.router_logits),
-                    .w_out_addr = 0,
-                    .dim = DIM,
-                    .num_experts = NUM_EXPERTS,
-                    .top_k = TOP_K,
-                    .phase = S,
-                    .logits_addr = 0,
-                    .sync_addr = 0,
-                };
-                try sink.dispatch(&self.kernels.moe_router_gemm, .{ (NUM_EXPERTS + 63) / 64, (S + 31) / 32, 1 }, .{ 128, 1, 1 }, &rg);
-
-                const sh_gu = kabi.Qwen4ShGateUpGemmArgs{
-                    .x_addr = self.dAddr(self.sl.mixed),
-                    .gw_addr = lw.sh_gate.w,
-                    .gs_addr = lw.sh_gate.s,
-                    .gb_addr = lw.sh_gate.b,
-                    .uw_addr = lw.sh_up.w,
-                    .us_addr = lw.sh_up.s,
-                    .ub_addr = lw.sh_up.b,
-                    .out_addr = self.dAddr(self.sl.sh_mid),
-                    .H = SHARED_INTER,
-                    .K = DIM,
-                    .S = S,
-                };
-                try sink.dispatch(&self.kernels.sh_gate_up_gemm, .{ (SHARED_INTER + 63) / 64, (S + 31) / 32, 1 }, .{ 128, 1, 1 }, &sh_gu);
-                try self.recordQmm8(sink, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 0, 1, DIM, 64, S, 0);
-                sink.barrier();
-
-                const rp1 = kabi.Qwen4MoeRouterArgs{
-                    .x_addr = self.dAddr(self.sl.router_logits),
-                    .w_addr = 0,
-                    .idx_out_addr = idx_dst,
-                    .w_out_addr = self.dAddr(self.sl.top8_w),
-                    .dim = S,
-                    .num_experts = NUM_EXPERTS,
-                    .top_k = TOP_K,
-                    .phase = 1,
-                    .logits_addr = 0,
-                    .sync_addr = 0,
-                };
-                try sink.dispatch(&self.kernels.moe_router, .{ (S + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, &rp1);
-                try self.recordQmm8(sink, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), 0, DIM, SHARED_INTER, 128, S, 0);
-                sink.barrier();
-            } else {
-                const pair_s = (S >= 2 and (S & 1) == 0);
-                const rp0 = kabi.Qwen4MoeRouterArgs{
-                    .x_addr = self.dAddr(self.sl.mixed),
-                    .w_addr = lw.router_w,
-                    .idx_out_addr = idx_dst,
-                    .w_out_addr = self.dAddr(self.sl.top8_w),
-                    .dim = DIM,
-                    .num_experts = NUM_EXPERTS,
-                    .top_k = TOP_K,
-                    .phase = if (pair_s) 2 else 0,
-                    .logits_addr = self.dAddr(self.sl.router_logits),
-                    .sync_addr = self.dAddr(self.sl.router_sync),
-                };
-                try sink.dispatch(&self.kernels.moe_router, .{ NUM_EXPERTS / 4, if (pair_s) (S / 2) else S, 1 }, .{ 128, 1, 1 }, &rp0);
-
-                const sh_gu = kabi.Qwen4ShGateUpArgs{
-                    .x_addr = self.dAddr(self.sl.mixed),
-                    .gw_addr = lw.sh_gate.w,
-                    .gs_addr = lw.sh_gate.s,
-                    .gb_addr = lw.sh_gate.b,
-                    .uw_addr = lw.sh_up.w,
-                    .us_addr = lw.sh_up.s,
-                    .ub_addr = lw.sh_up.b,
-                    .out_addr = self.dAddr(self.sl.sh_mid),
-                    .H = SHARED_INTER,
-                    .K = DIM,
-                };
-                if (pair_s) {
-                    try sink.dispatch(&self.kernels.sh_gate_up_s2, .{ SHARED_INTER / 4, S / 2, 1 }, .{ 128, 1, 1 }, &sh_gu);
-                } else {
-                    try sink.dispatch(&self.kernels.sh_gate_up, .{ SHARED_INTER / 4, S, 1 }, .{ 128, 1, 1 }, &sh_gu);
-                }
-                try self.recordQmm8(sink, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 0, 1, DIM, 64, S, 0);
-                sink.barrier();
-                try self.recordQmm8(sink, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), 0, DIM, SHARED_INTER, 128, S, 0);
-            }
+            try self.recordRouterAndShared(sink, lw, idx_dst, S, true);
 
             const gu_t = kabi.NvMoeGateUpTierArgs{
                 .x_addr = self.dAddr(self.sl.mixed),
@@ -1893,52 +1576,7 @@ pub const Qwen4Nv = struct {
         }
         if (S >= GEMM_S_MIN) {
             // NV-8 Tensor Core Grouped MoE Prefill (BF16 mma.sync, TILE_T=16, exact fixed tile upper bound!)
-            const rg = kabi.Qwen4MoeRouterArgs{
-                .x_addr = self.dAddr(self.sl.mixed),
-                .w_addr = lw.router_w,
-                .idx_out_addr = self.dAddr(self.sl.router_logits),
-                .w_out_addr = 0,
-                .dim = DIM,
-                .num_experts = NUM_EXPERTS,
-                .top_k = TOP_K,
-                .phase = S, // router_gemm reads total S from phase
-                .logits_addr = 0,
-                .sync_addr = 0,
-            };
-            try sink.dispatch(&self.kernels.moe_router_gemm, .{ (NUM_EXPERTS + 63) / 64, (S + 31) / 32, 1 }, .{ 128, 1, 1 }, &rg);
-
-            const sh_gu = kabi.Qwen4ShGateUpGemmArgs{
-                .x_addr = self.dAddr(self.sl.mixed),
-                .gw_addr = lw.sh_gate.w,
-                .gs_addr = lw.sh_gate.s,
-                .gb_addr = lw.sh_gate.b,
-                .uw_addr = lw.sh_up.w,
-                .us_addr = lw.sh_up.s,
-                .ub_addr = lw.sh_up.b,
-                .out_addr = self.dAddr(self.sl.sh_mid),
-                .H = SHARED_INTER,
-                .K = DIM,
-                .S = S,
-            };
-            try sink.dispatch(&self.kernels.sh_gate_up_gemm, .{ (SHARED_INTER + 63) / 64, (S + 31) / 32, 1 }, .{ 128, 1, 1 }, &sh_gu);
-            try self.recordQmm8(sink, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 0, 1, DIM, 64, S, 0);
-            sink.barrier();
-
-            const rp1 = kabi.Qwen4MoeRouterArgs{
-                .x_addr = self.dAddr(self.sl.router_logits),
-                .w_addr = 0,
-                .idx_out_addr = self.dAddr(self.sl.top8_idx),
-                .w_out_addr = self.dAddr(self.sl.top8_w),
-                .dim = S,
-                .num_experts = NUM_EXPERTS,
-                .top_k = TOP_K,
-                .phase = 1,
-                .logits_addr = 0,
-                .sync_addr = 0,
-            };
-            try sink.dispatch(&self.kernels.moe_router, .{ (S + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, &rp1);
-            try self.recordQmm8(sink, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), 0, DIM, SHARED_INTER, 128, S, 0);
-            sink.barrier();
+            try self.recordRouterAndShared(sink, lw, self.dAddr(self.sl.top8_idx), S, true);
 
             const total_pairs: u32 = S * TOP_K;
             const max_tiles: u32 = @min(MAX_MOE_TILES, @min(total_pairs, (total_pairs + 15 * NUM_EXPERTS) / 16));
@@ -2002,42 +1640,7 @@ pub const Qwen4Nv = struct {
             sink.barrier();
             return;
         }
-        const pair_s = (S >= 2 and (S & 1) == 0);
-        // Stage 1: Fused 64-CTA Router logits + last-CTA top-8 softmax (hidden behind sh_gate_up!)
-        //          concurrent with Shared Gate/Up + Shared Expert Gate.
-        const rp0 = kabi.Qwen4MoeRouterArgs{
-            .x_addr = self.dAddr(self.sl.mixed),
-            .w_addr = lw.router_w,
-            .idx_out_addr = self.dAddr(self.sl.top8_idx),
-            .w_out_addr = self.dAddr(self.sl.top8_w),
-            .dim = DIM,
-            .num_experts = NUM_EXPERTS,
-            .top_k = TOP_K,
-            .phase = if (pair_s) 2 else 0,
-            .logits_addr = self.dAddr(self.sl.router_logits),
-            .sync_addr = self.dAddr(self.sl.router_sync),
-        };
-        try sink.dispatch(&self.kernels.moe_router, .{ NUM_EXPERTS / 4, if (pair_s) (S / 2) else S, 1 }, .{ 128, 1, 1 }, &rp0);
-
-        const sh_gu = kabi.Qwen4ShGateUpArgs{
-            .x_addr = self.dAddr(self.sl.mixed),
-            .gw_addr = lw.sh_gate.w,
-            .gs_addr = lw.sh_gate.s,
-            .gb_addr = lw.sh_gate.b,
-            .uw_addr = lw.sh_up.w,
-            .us_addr = lw.sh_up.s,
-            .ub_addr = lw.sh_up.b,
-            .out_addr = self.dAddr(self.sl.sh_mid),
-            .H = SHARED_INTER,
-            .K = DIM,
-        };
-        if (pair_s) {
-            try sink.dispatch(&self.kernels.sh_gate_up_s2, .{ SHARED_INTER / 4, S / 2, 1 }, .{ 128, 1, 1 }, &sh_gu);
-        } else {
-            try sink.dispatch(&self.kernels.sh_gate_up, .{ SHARED_INTER / 4, S, 1 }, .{ 128, 1, 1 }, &sh_gu);
-        }
-        try self.recordQmm8(sink, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 0, 1, DIM, 64, S, 0);
-        sink.barrier();
+        try self.recordRouterAndShared(sink, lw, self.dAddr(self.sl.top8_idx), S, false);
 
         // Stage 2 (4->3 stage fusion!): MoE Gate/Up + Shared Down run concurrently!
         const gu = kabi.Qwen4MoeGateUpArgs{
@@ -2230,6 +1833,90 @@ pub const Qwen4Nv = struct {
         try sink.dispatch(&self.kernels.argmax_fast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &am1);
     }
 
+    /// Final HC Mixer + 6-bit LM Head + 2-stage Argmax + CandCompact (`head_s` = 1 or 2).
+    /// When `for_spec_mtp` is true (`head_s == 2`), snapshots trunk `hyper[0..2]` concurrently
+    /// with LM Head and emits `mk_toks` concurrently with `cand_compact`.
+    fn recordLmHeadAndArgmax(
+        self: *const Qwen4Nv,
+        sink: *DispatchSink,
+        hyper_addr: u64,
+        head_s: u32,
+        for_spec_mtp: bool,
+    ) !void {
+        try self.recordHcMix(sink, self.final_mixer, hyper_addr, head_s);
+
+        const lm = kabi.Qwen4QmmAffine6Args{
+            .x_addr = self.dAddr(self.sl.mixed),
+            .w_addr = self.lm_head.w,
+            .s_addr = self.lm_head.s,
+            .b_addr = self.lm_head.b,
+            .y_addr = self.dAddr(self.sl.logits_bf16),
+            .M = VOCAB,
+            .K = DIM,
+            .group_size = 64,
+            .S = head_s,
+        };
+        const lm_kern = if (head_s == 2) &self.kernels.qmm_affine6_s2 else &self.kernels.qmm_affine6_s1;
+        try sink.dispatch(lm_kern, .{ (VOCAB + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, &lm);
+
+        if (for_spec_mtp) {
+            // Concurrently with LM Head, snapshot trunk hyper[0..2] -> mtp_hidden_in[0..2] (0.000 ms extra!)
+            const cp_h = kabi.Qwen4MtpPrepArgs{
+                .a_addr = hyper_addr,
+                .b_addr = 0,
+                .c_addr = self.dAddr(self.sl.mtp_hidden_in),
+                .dim = HC_DIM * 2,
+                .eps = 0.0,
+                .mode = 2,
+            };
+            try sink.dispatch(&self.kernels.mtp_prep, .{ (HC_DIM * 2) / 256, 1, 1 }, .{ 256, 1, 1 }, &cp_h);
+        }
+        sink.barrier();
+
+        const am0 = kabi.Qwen4ArgmaxFastArgs{
+            .logits_bf16 = self.dAddr(self.sl.logits_bf16),
+            .part_val_addr = self.dAddr(self.sl.argmax_part_val),
+            .part_idx_addr = self.dAddr(self.sl.argmax_part_idx),
+            .out_tok_addr = self.ioAddr(self.io_layout.out_tok),
+            .out_val_addr = self.ioAddr(self.io_layout.out_val),
+            .cand_cnt_addr = self.ioAddr(self.io_layout.cand_cnt),
+            .vocab_size = VOCAB,
+            .phase = 0,
+        };
+        try sink.dispatch(&self.kernels.argmax_fast, .{ 64, head_s, 1 }, .{ 256, 1, 1 }, &am0);
+        sink.barrier();
+        var am1 = am0;
+        am1.phase = 1;
+        try sink.dispatch(&self.kernels.argmax_fast, .{ 1, head_s, 1 }, .{ 256, 1, 1 }, &am1);
+        sink.sysBarrier();
+
+        if (for_spec_mtp) {
+            const mk_toks = kabi.Qwen4MtpPrepArgs{
+                .a_addr = self.ioAddr(self.io_layout.tok_ids),
+                .b_addr = self.ioAddr(self.io_layout.out_tok),
+                .c_addr = self.dAddr(self.sl.mtp_spec_toks),
+                .dim = 2,
+                .eps = 0.0,
+                .mode = 3,
+            };
+            try sink.dispatch(&self.kernels.mtp_prep, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &mk_toks);
+        }
+
+        const cc = kabi.Qwen4CandCompactArgs{
+            .logits_bf16 = self.dAddr(self.sl.logits_bf16),
+            .out_val_addr = self.ioAddr(self.io_layout.out_val),
+            .cand_cnt_addr = self.ioAddr(self.io_layout.cand_cnt),
+            .cand_ids_addr = self.ioAddr(self.io_layout.cand_ids),
+            .cand_vals_addr = self.ioAddr(self.io_layout.cand_vals),
+            .vocab_size = VOCAB,
+            .max_cands = MAX_CANDS,
+            .delta = 0.0,
+            .delta_addr = self.ioAddr(self.io_layout.cand_delta),
+        };
+        try sink.dispatch(&self.kernels.cand_compact, .{ 64, head_s, 1 }, .{ 256, 1, 1 }, &cc);
+        if (for_spec_mtp) sink.sysBarrier();
+    }
+
     fn recordForward(
         self: *const Qwen4Nv,
         sink: *DispatchSink,
@@ -2260,224 +1947,17 @@ pub const Qwen4Nv = struct {
         try sink.dispatch(&self.kernels.embed_affine8, .{ S, 1, 1 }, .{ 256, 1, 1 }, &emb);
         sink.barrier();
 
-        const alt_bank: u1 = gdn_bank ^ 1;
-
         // 2. All 40 decoder layers
         for (0..NUM_LAYERS) |l| {
-            const lw = self.layers[l];
-
-            if (lw.has_ple) {
-                try self.recordQmm8(sink, self.ple.key_proj, self.dAddr(self.sl.ple_emb_vram), self.dAddr(self.sl.ple_key), 0, HC_DIM, DIM, 64, S, 0);
-                try self.recordQmm8(sink, self.ple.value_proj, self.dAddr(self.sl.ple_emb_vram), self.dAddr(self.sl.ple_val), 0, DIM, DIM, 64, S, 0);
-                sink.barrier();
-
-                const pg = kabi.Qwen4PlePostArgs{
-                    .a_addr = self.dAddr(self.sl.ple_key),
-                    .b_addr = self.dAddr(self.sl.hyper),
-                    .c_addr = self.dAddr(self.sl.ple_val),
-                    .d_addr = self.ple.norm_key,
-                    .e_addr = self.ple.norm_query,
-                    .f_addr = self.ple.norm_conv,
-                    .g_addr = self.dAddr(self.sl.ple_gated),
-                    .h_addr = self.dAddr(self.sl.ple_conv_in),
-                    .dim = DIM,
-                    .S = S,
-                    .eps = RMS_EPS,
-                    .mode = 0,
-                };
-                try sink.dispatch(&self.kernels.ple_gate, .{ HC_COUNT, S, 1 }, .{ 256, 1, 1 }, &pg);
-                sink.barrier();
-
-                const pc = kabi.Qwen4PlePostArgs{
-                    .a_addr = self.dAddr(self.sl.ple_conv_in),
-                    .b_addr = self.dAddr(self.sl.ple_gated),
-                    .c_addr = self.dAddr(self.sl.hyper),
-                    .d_addr = self.ple.conv1d_w,
-                    .e_addr = self.dAddr(self.sl.ple_conv_state),
-                    .f_addr = if (spec_verify_mtp) self.dAddr(self.sl.ple_conv_hist) else 0,
-                    .g_addr = 0,
-                    .h_addr = 0,
-                    .dim = HC_DIM,
-                    .S = S,
-                    .eps = RMS_EPS,
-                    .mode = 1,
-                };
-                try sink.dispatch(&self.kernels.ple_conv, .{ (HC_DIM + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &pc);
-                sink.barrier();
-            }
-
-            // A. Attention / GDN Hyper-Connection Mix
-            try self.recordHcMix(sink, lw.attn_hc, self.dAddr(self.sl.hyper), S);
-
-            // B. Token Mixer (GDN or FullAttention)
-            if (!lw.is_full_attn) {
-                const gc = self.gdn_caches[lw.gdn_idx];
-                const qkv_silu_addr = if (spec_verify_mtp) gc.spec_qkv_addr else self.dAddr(self.sl.gdn_qkv_silu);
-                const a_addr = if (spec_verify_mtp) gc.spec_a_addr else self.dAddr(self.sl.gdn_a);
-                const b_addr = if (spec_verify_mtp) gc.spec_b_addr else self.dAddr(self.sl.gdn_b);
-
-                const fuse_gdn_norm = (S <= 16);
-                try self.recordQmm8(sink, lw.in_proj_qkv, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_qkv), 0, GDN_CONV_DIM, DIM, 64, S, 0);
-                // Schedule-only overlap (Fable NV-8 Sec 5.4): for S > 16, `gdn_delta` does not read `gdn_z`,
-                // so launch `in_proj_z` concurrently with latency-bound `gdn_delta` instead of here!
-                if (fuse_gdn_norm) {
-                    try self.recordQmm8(sink, lw.in_proj_z, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_z), 0, GDN_VAL_DIM, DIM, 64, S, 0);
-                }
-                try self.recordQmm8(sink, lw.in_proj_a, self.dAddr(self.sl.mixed), a_addr, 0, GDN_NV, DIM, 64, S, 0);
-                try self.recordQmm8(sink, lw.in_proj_b, self.dAddr(self.sl.mixed), b_addr, 0, GDN_NV, DIM, 64, S, 0);
-                sink.barrier();
-
-                const cv = kabi.Qwen4GdnConvArgs{
-                    .x_addr = self.dAddr(self.sl.gdn_qkv),
-                    .state_addr = gc.conv_addr,
-                    .w_addr = lw.gdn_conv_w,
-                    .out_addr = qkv_silu_addr,
-                    .hist_addr = if (spec_verify_mtp) gc.hist_addr else 0,
-                    .C = GDN_CONV_DIM,
-                    .key_dim = GDN_KEY_DIM,
-                    .S = S,
-                    .eps = RMS_EPS,
-                    .mode = 2,
-                };
-                try sink.dispatch(&self.kernels.gdn_conv, .{ 64, 1, 1 }, .{ 128, 1, 1 }, &cv);
-                sink.barrier();
-
-                const cur_st = self.gdnStateAddrFor(gc, gdn_bank);
-                const out_st = if (spec_verify_mtp) self.gdnStateAddrFor(gc, alt_bank) else cur_st;
-                const dl = kabi.Qwen4GdnDeltaArgs{
-                    .qkv_addr = qkv_silu_addr,
-                    .a_addr = a_addr,
-                    .b_addr = b_addr,
-                    .A_log_addr = lw.gdn_A_log,
-                    .dt_bias_addr = lw.gdn_dt_bias,
-                    .state_addr = cur_st,
-                    .state_out_addr = out_st,
-                    .y_addr = self.dAddr(self.sl.gdn_y),
-                    .z_addr = self.dAddr(self.sl.gdn_z),
-                    .norm_w_addr = lw.gdn_norm_w,
-                    .norm_out_addr = self.dAddr(self.sl.gdn_norm_out),
-                    .sync_addr = self.dAddr(self.sl.gdn_sync),
-                    .S = S,
-                    .flags = if (fuse_gdn_norm) 7 else 3,
-                    .eps = RMS_EPS,
-                };
-                try sink.dispatch(&self.kernels.gdn_delta, .{ GDN_DV / 16, GDN_NV, 1 }, .{ 128, 1, 1 }, &dl);
-                if (!fuse_gdn_norm) {
-                    try self.recordQmm8(sink, lw.in_proj_z, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_z), 0, GDN_VAL_DIM, DIM, 64, S, 0);
-                }
-                sink.barrier();
-
-                if (!fuse_gdn_norm) {
-                    const rn = kabi.Qwen4RmsNormGatedArgs{
-                        .x_addr = self.dAddr(self.sl.gdn_y),
-                        .z_addr = self.dAddr(self.sl.gdn_z),
-                        .w_addr = lw.gdn_norm_w,
-                        .out_addr = self.dAddr(self.sl.gdn_norm_out),
-                        .eps = RMS_EPS,
-                    };
-                    try sink.dispatch(&self.kernels.rmsnorm_gated, .{ GDN_NV, S, 1 }, .{ 32, 1, 1 }, &rn);
-                    sink.barrier();
-                }
-
-                try self.recordQmm8(sink, lw.out_proj_gdn, self.dAddr(self.sl.gdn_norm_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
-                sink.barrier();
-            } else {
-                const ac = self.attn_caches[lw.attn_idx];
-                try self.recordQmm8(sink, lw.q_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_qg), 0, ATTN_QG_DIM, DIM, 64, S, 0);
-                try self.recordQmm8(sink, lw.k_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_k), 0, ATTN_KV_DIM, DIM, 64, S, 0);
-                try self.recordQmm8(sink, lw.v_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_v), 0, ATTN_KV_DIM, DIM, 64, S, 0);
-                sink.barrier();
-
-                try self.recordAttnQkRope(sink, ac, self.dAddr(self.sl.attn_qg), self.dAddr(self.sl.attn_k), self.dAddr(self.sl.attn_v), lw.q_norm, lw.k_norm, self.dAddr(self.sl.attn_q), 0, S, pos_ctrl_addr);
-                sink.barrier();
-
-                try self.recordAttnSdpa(sink, ac, self.dAddr(self.sl.attn_q), self.dAddr(self.sl.attn_qg), self.dAddr(self.sl.attn_out), 0, S, bk, pos_ctrl_addr);
-                sink.barrier();
-
-                try self.recordQmm8(sink, lw.o_proj, self.dAddr(self.sl.attn_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, ATTN_Q_DIM, 64, S, 4);
-                sink.barrier();
-            }
-
-            // C. MLP Hyper-Connection Mix
-            try self.recordHcMix(sink, lw.mlp_hc, self.dAddr(self.sl.hyper), S);
-
-            // D. Sparse MoE + Shared Expert
-            try self.recordMoeBlock(sink, lw, self.dAddr(self.sl.hyper), S);
+            try self.recordLayerPreMoe(sink, l, S, bk, gdn_bank, spec_verify_mtp);
+            try self.recordMoeBlock(sink, self.layers[l], self.dAddr(self.sl.hyper), S);
         }
 
         if (!compute_logits) return;
 
         if (spec_verify_mtp and S == 2) {
             // 3a. Fused S=2 Verify + Speculative MTP Draft 1 (ONE SINGLE SUBMIT!)
-            try self.recordHcMix(sink, self.final_mixer, self.dAddr(self.sl.hyper), 2);
-
-            const lm2 = kabi.Qwen4QmmAffine6Args{
-                .x_addr = self.dAddr(self.sl.mixed),
-                .w_addr = self.lm_head.w,
-                .s_addr = self.lm_head.s,
-                .b_addr = self.lm_head.b,
-                .y_addr = self.dAddr(self.sl.logits_bf16),
-                .M = VOCAB,
-                .K = DIM,
-                .group_size = 64,
-                .S = 2,
-            };
-            try sink.dispatch(&self.kernels.qmm_affine6_s2, .{ (VOCAB + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, &lm2);
-
-            // Concurrently with LM Head, snapshot trunk hyper[0..2] -> mtp_hidden_in[0..2] (0.000 ms extra!)
-            const cp_h = kabi.Qwen4MtpPrepArgs{
-                .a_addr = self.dAddr(self.sl.hyper),
-                .b_addr = 0,
-                .c_addr = self.dAddr(self.sl.mtp_hidden_in),
-                .dim = HC_DIM * 2,
-                .eps = 0.0,
-                .mode = 2,
-            };
-            try sink.dispatch(&self.kernels.mtp_prep, .{ (HC_DIM * 2) / 256, 1, 1 }, .{ 256, 1, 1 }, &cp_h);
-            sink.barrier();
-
-            const am0 = kabi.Qwen4ArgmaxFastArgs{
-                .logits_bf16 = self.dAddr(self.sl.logits_bf16),
-                .part_val_addr = self.dAddr(self.sl.argmax_part_val),
-                .part_idx_addr = self.dAddr(self.sl.argmax_part_idx),
-                .out_tok_addr = self.ioAddr(self.io_layout.out_tok),
-                .out_val_addr = self.ioAddr(self.io_layout.out_val),
-                .cand_cnt_addr = self.ioAddr(self.io_layout.cand_cnt),
-                .vocab_size = VOCAB,
-                .phase = 0,
-            };
-            try sink.dispatch(&self.kernels.argmax_fast, .{ 64, 2, 1 }, .{ 256, 1, 1 }, &am0);
-            sink.barrier();
-            var am1 = am0;
-            am1.phase = 1;
-            try sink.dispatch(&self.kernels.argmax_fast, .{ 1, 2, 1 }, .{ 256, 1, 1 }, &am1);
-            sink.sysBarrier(); // Flush out_tok/out_val/cand_cnt to host_coherent before mk_toks & cand_compact!
-
-            // Build speculative seed tokens [tok_ids[1], out_tok[1]] AND compact temperature candidates concurrently!
-            const mk_toks = kabi.Qwen4MtpPrepArgs{
-                .a_addr = self.ioAddr(self.io_layout.tok_ids),
-                .b_addr = self.ioAddr(self.io_layout.out_tok),
-                .c_addr = self.dAddr(self.sl.mtp_spec_toks),
-                .dim = 2,
-                .eps = 0.0,
-                .mode = 3,
-            };
-            try sink.dispatch(&self.kernels.mtp_prep, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &mk_toks);
-
-            const cc = kabi.Qwen4CandCompactArgs{
-                .logits_bf16 = self.dAddr(self.sl.logits_bf16),
-                .out_val_addr = self.ioAddr(self.io_layout.out_val),
-                .cand_cnt_addr = self.ioAddr(self.io_layout.cand_cnt),
-                .cand_ids_addr = self.ioAddr(self.io_layout.cand_ids),
-                .cand_vals_addr = self.ioAddr(self.io_layout.cand_vals),
-                .vocab_size = VOCAB,
-                .max_cands = MAX_CANDS,
-                .delta = 0.0,
-                .delta_addr = self.ioAddr(self.io_layout.cand_delta),
-            };
-            try sink.dispatch(&self.kernels.cand_compact, .{ 64, 2, 1 }, .{ 256, 1, 1 }, &cc);
-            sink.sysBarrier();
-
+            try self.recordLmHeadAndArgmax(sink, self.dAddr(self.sl.hyper), 2, true);
             if (self.mtp) |mtp| {
                 try self.recordMtpStep(
                     sink,
@@ -2498,52 +1978,7 @@ pub const Qwen4Nv = struct {
 
         // 3b. Plain S=1 (or last-token prefill) Final HC Mixer + 6-bit LM Head + 2-stage Argmax
         const last_hyper_addr = self.dAddr(self.sl.hyper) + @as(u64, S - 1) * HC_DIM * 2;
-        try self.recordHcMix(sink, self.final_mixer, last_hyper_addr, 1);
-
-        const lm = kabi.Qwen4QmmAffine6Args{
-            .x_addr = self.dAddr(self.sl.mixed),
-            .w_addr = self.lm_head.w,
-            .s_addr = self.lm_head.s,
-            .b_addr = self.lm_head.b,
-            .y_addr = self.dAddr(self.sl.logits_bf16),
-            .M = VOCAB,
-            .K = DIM,
-            .group_size = 64,
-            .S = 1,
-        };
-        try sink.dispatch(&self.kernels.qmm_affine6_s1, .{ (VOCAB + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, &lm);
-        sink.barrier();
-
-        const am0 = kabi.Qwen4ArgmaxFastArgs{
-            .logits_bf16 = self.dAddr(self.sl.logits_bf16),
-            .part_val_addr = self.dAddr(self.sl.argmax_part_val),
-            .part_idx_addr = self.dAddr(self.sl.argmax_part_idx),
-            .out_tok_addr = self.ioAddr(self.io_layout.out_tok),
-            .out_val_addr = self.ioAddr(self.io_layout.out_val),
-            .cand_cnt_addr = self.ioAddr(self.io_layout.cand_cnt),
-            .vocab_size = VOCAB,
-            .phase = 0,
-        };
-        try sink.dispatch(&self.kernels.argmax_fast, .{ 64, 1, 1 }, .{ 256, 1, 1 }, &am0);
-        sink.barrier();
-
-        var am1 = am0;
-        am1.phase = 1;
-        try sink.dispatch(&self.kernels.argmax_fast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &am1);
-        sink.sysBarrier();
-
-        const cc = kabi.Qwen4CandCompactArgs{
-            .logits_bf16 = self.dAddr(self.sl.logits_bf16),
-            .out_val_addr = self.ioAddr(self.io_layout.out_val),
-            .cand_cnt_addr = self.ioAddr(self.io_layout.cand_cnt),
-            .cand_ids_addr = self.ioAddr(self.io_layout.cand_ids),
-            .cand_vals_addr = self.ioAddr(self.io_layout.cand_vals),
-            .vocab_size = VOCAB,
-            .max_cands = MAX_CANDS,
-            .delta = 0.0,
-            .delta_addr = self.ioAddr(self.io_layout.cand_delta),
-        };
-        try sink.dispatch(&self.kernels.cand_compact, .{ 64, 1, 1 }, .{ 256, 1, 1 }, &cc);
+        try self.recordLmHeadAndArgmax(sink, last_hyper_addr, 1, false);
     }
 
     fn prepareHostInputsStaged(self: *Qwen4Nv, tokens: []const u32, pos0: u32, mtp_pos0: u32) [2]u32 {
@@ -2917,48 +2352,7 @@ pub const Qwen4Nv = struct {
             var g = hal.nv_replay.NvReplayGraph.init(self.allocator);
             errdefer g.deinit(&self.dev.nv.rm, &self.dev.nv.uvm, &self.dev.nv.mem, &self.dev.nv.compute);
             var sink = DispatchSink{ .target = .{ .graph = &g } };
-            try self.recordHcMix(&sink, self.final_mixer, self.dAddr(self.sl.hyper), 1);
-            const lm = kabi.Qwen4QmmAffine6Args{
-                .x_addr = self.dAddr(self.sl.mixed),
-                .w_addr = self.lm_head.w,
-                .s_addr = self.lm_head.s,
-                .b_addr = self.lm_head.b,
-                .y_addr = self.dAddr(self.sl.logits_bf16),
-                .M = VOCAB,
-                .K = DIM,
-                .group_size = 64,
-                .S = 1,
-            };
-            try sink.dispatch(&self.kernels.qmm_affine6_s1, .{ (VOCAB + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, &lm);
-            sink.barrier();
-            const am0 = kabi.Qwen4ArgmaxFastArgs{
-                .logits_bf16 = self.dAddr(self.sl.logits_bf16),
-                .part_val_addr = self.dAddr(self.sl.argmax_part_val),
-                .part_idx_addr = self.dAddr(self.sl.argmax_part_idx),
-                .out_tok_addr = self.ioAddr(self.io_layout.out_tok),
-                .out_val_addr = self.ioAddr(self.io_layout.out_val),
-                .cand_cnt_addr = self.ioAddr(self.io_layout.cand_cnt),
-                .vocab_size = VOCAB,
-                .phase = 0,
-            };
-            try sink.dispatch(&self.kernels.argmax_fast, .{ 64, 1, 1 }, .{ 256, 1, 1 }, &am0);
-            sink.barrier();
-            var am1 = am0;
-            am1.phase = 1;
-            try sink.dispatch(&self.kernels.argmax_fast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &am1);
-            sink.sysBarrier();
-            const cc = kabi.Qwen4CandCompactArgs{
-                .logits_bf16 = self.dAddr(self.sl.logits_bf16),
-                .out_val_addr = self.ioAddr(self.io_layout.out_val),
-                .cand_cnt_addr = self.ioAddr(self.io_layout.cand_cnt),
-                .cand_ids_addr = self.ioAddr(self.io_layout.cand_ids),
-                .cand_vals_addr = self.ioAddr(self.io_layout.cand_vals),
-                .vocab_size = VOCAB,
-                .max_cands = MAX_CANDS,
-                .delta = 0.0,
-                .delta_addr = self.ioAddr(self.io_layout.cand_delta),
-            };
-            try sink.dispatch(&self.kernels.cand_compact, .{ 64, 1, 1 }, .{ 256, 1, 1 }, &cc);
+            try self.recordLmHeadAndArgmax(&sink, self.dAddr(self.sl.hyper), 1, false);
             try g.compileFlatVram(&self.dev.nv.rm, &self.dev.nv.uvm, &self.dev.nv.mem, &self.dev.nv.copy);
             self.hybrid_head_graph = g;
         }

@@ -463,20 +463,7 @@ pub const AmdMoeDownFusedTierArgs = extern struct {
     _pad0: u32 = 0,
 };
 
-pub const AmdShGateUpWmmaArgs = extern struct {
-    x_addr: u64,
-    gw_addr: u64,
-    gs_addr: u64,
-    gb_addr: u64,
-    uw_addr: u64,
-    us_addr: u64,
-    ub_addr: u64,
-    out_addr: u64,
-    H: u32,
-    K: u32,
-    S: u32,
-    _pad0: u32 = 0,
-};
+pub const AmdShGateUpWmmaArgs = Qwen4ShGateUpGemmArgs;
 
 pub const AmdMoeGateUpWmmaTierArgs = extern struct {
     x_addr: u64,
@@ -839,15 +826,7 @@ pub const M5Fp8MatmulArgs = extern struct {
     out_mode: u32 = 0,
 };
 
-pub const M5MoeGroupArgs = extern struct {
-    idx_addr: u64,
-    tile_expert_addr: u64,
-    tile_count_addr: u64,
-    tile_sk_addr: u64,
-    num_tiles_addr: u64,
-    total_pairs: u32,
-    max_tiles: u32,
-};
+pub const M5MoeGroupArgs = Qwen4MoeGroupArgs;
 
 pub const M5MoeW1GroupedArgs = extern struct {
     x_addr: u64,

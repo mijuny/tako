@@ -51,6 +51,13 @@ pub const LoadedKernel = struct {
     }
 };
 
+pub fn TypedKernel(comptime Args: type) type {
+    return struct {
+        pub const ArgsType = Args;
+        raw: LoadedKernel,
+    };
+}
+
 pub const AgxKernelModule = struct {
     allocator: std.mem.Allocator,
     bundle: agxbin.AgxBundle,
@@ -106,6 +113,16 @@ pub const AgxKernelModule = struct {
             if (std.mem.eql(u8, k.entry.nameSlice(), name)) return k;
         }
         return ReplayError.KernelNotFound;
+    }
+
+    /// Bind every `LoadedKernel` or `TypedKernel(Args)` field of `T` to `prefix ++ field.name` at comptime.
+    pub fn bindPrefixed(self: *const AgxKernelModule, comptime T: type, comptime prefix: []const u8) ReplayError!T {
+        var out: T = undefined;
+        inline for (@typeInfo(T).@"struct".fields) |f| {
+            const lk = try self.findKernel(prefix ++ f.name);
+            @field(out, f.name) = if (f.type == LoadedKernel) lk else .{ .raw = lk };
+        }
+        return out;
     }
 
     pub fn codeUscBounds(self: *const AgxKernelModule) struct { start: u32, end: u32 } {
@@ -169,6 +186,61 @@ pub const AgxReplayGraph = struct {
         self.ops.deinit(self.allocator);
         self.staged_args.deinit(self.allocator);
         self.compiled = false;
+    }
+
+    /// Recursively deinit & null `AgxReplayGraph`, `?AgxReplayGraph`, optional structs containing
+    /// `.graph: AgxReplayGraph`, or nested fixed-size arrays thereof.
+    pub fn clearCache(dev: *agx_dev.AgxDevice, ptr: anytype) void {
+        const T = @TypeOf(ptr.*);
+        if (T == AgxReplayGraph) {
+            ptr.deinit(dev);
+        } else if (T == ?AgxReplayGraph) {
+            if (ptr.*) |*g| {
+                g.deinit(dev);
+                ptr.* = null;
+            }
+        } else switch (@typeInfo(T)) {
+            .array => {
+                for (ptr) |*elem| clearCache(dev, elem);
+            },
+            .optional => |opt| {
+                if (@typeInfo(opt.child) == .@"struct" and @hasField(opt.child, "graph")) {
+                    if (ptr.*) |*e| {
+                        e.graph.deinit(dev);
+                        ptr.* = null;
+                    }
+                } else @compileError("clearCache: unsupported optional " ++ @typeName(T));
+            },
+            else => @compileError("clearCache: unsupported type " ++ @typeName(T)),
+        }
+    }
+
+    /// Compile-time type-safe dispatch for `TypedKernel(Args)` allowing anonymous `.{ ... }` args.
+    pub fn add(
+        self: *AgxReplayGraph,
+        kern: anytype,
+        grid_groups: [3]u32,
+        args: @TypeOf(kern).ArgsType,
+        barrier_after: BarrierKind,
+    ) !void {
+        try self.addDispatch(kern.raw, grid_groups, std.mem.asBytes(&args), barrier_after);
+    }
+
+    /// Convenience typed wrapper around `addDispatch` accepting an `extern struct` value directly.
+    pub fn dispatch(
+        self: *AgxReplayGraph,
+        kern: LoadedKernel,
+        grid_groups: [3]u32,
+        args: anytype,
+        barrier_after: BarrierKind,
+    ) !void {
+        comptime {
+            const ti = @typeInfo(@TypeOf(args));
+            if (ti != .@"struct" or ti.@"struct".layout != .@"extern") {
+                @compileError("AgxReplayGraph.dispatch requires an extern struct args value");
+            }
+        }
+        try self.addDispatch(kern, grid_groups, std.mem.asBytes(&args), barrier_after);
     }
 
     /// Record a direct compute dispatch with an immutable argument struct copy.

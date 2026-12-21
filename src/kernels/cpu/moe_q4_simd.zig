@@ -7,9 +7,9 @@
 //! concurrently, exchanging only 4 KiB BF16 activations instead of 1.69 MiB weights/expert.
 
 const std = @import("std");
-const linux = std.os.linux;
-const weights_mod = @import("../../weights.zig");
 const tako_cache = @import("../../pack/tako_cache.zig");
+const pool_mod = @import("futex_pool.zig");
+const cli_args = @import("../../cli_args.zig");
 
 pub const DIM: usize = 2048;
 pub const MOE_INTER: usize = 512;
@@ -18,36 +18,14 @@ pub const GROUPS_DIM: usize = DIM / GROUP_SIZE; // 32
 pub const GROUPS_INTER: usize = MOE_INTER / GROUP_SIZE; // 8
 pub const MAX_ACTIVE_EXPERTS: usize = 8;
 
-const Vec8f = @Vector(8, f32);
-const Vec8u = @Vector(8, u32);
-const SHIFTS: @Vector(8, u5) = .{ 0, 4, 8, 12, 16, 20, 24, 28 };
-const NIBBLE_MASK: Vec8u = @splat(0xF);
-
-inline fn bf16ToF32(b: u16) f32 {
-    return @bitCast(@as(u32, b) << 16);
-}
-
-inline fn f32ToBf16(v: f32) u16 {
-    const bits: u32 = @bitCast(v);
-    const lsb = (bits >> 16) & 1;
-    const rounded = bits +% (0x7FFF +% lsb);
-    return @truncate(rounded >> 16);
-}
-
-const builtin = @import("builtin");
-const HAS_HW_FMA: bool = switch (builtin.cpu.arch) {
-    .x86_64, .x86 => std.Target.x86.featureSetHas(builtin.cpu.features, .fma),
-    .aarch64 => std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon),
-    else => false,
-};
-
-inline fn fmaVec(a: Vec8f, b: Vec8f, c: Vec8f) Vec8f {
-    return if (HAS_HW_FMA) @mulAdd(Vec8f, a, b, c) else a * b + c;
-}
-
-inline fn fmaScalar(a: f32, b: f32, c: f32) f32 {
-    return if (HAS_HW_FMA) @mulAdd(f32, a, b, c) else a * b + c;
-}
+const Vec8f = pool_mod.Vec8f;
+const Vec8u = pool_mod.Vec8u;
+const SHIFTS = pool_mod.SHIFTS;
+const NIBBLE_MASK = pool_mod.NIBBLE_MASK;
+const bf16ToF32 = pool_mod.bf16ToF32;
+const f32ToBf16 = pool_mod.f32ToBf16;
+const fmaVec = pool_mod.fmaVec;
+const fmaScalar = pool_mod.fmaScalar;
 
 /// Vectorized affine-Q4 dot product of one row (length `G * 64`) against pre-unpacked `x_f32`
 /// and precomputed per-group sums `x_gsum[G]`. Compiles directly to AVX2+FMA on x86_64_v3,
@@ -106,27 +84,34 @@ const JobState = struct {
     // Per-expert down_proj outputs (Phase 2 -> final weighted sum)
     exp_out: [MAX_ACTIVE_EXPERTS][DIM]f32 align(64) = undefined,
 
-    // Lock-free work-stealing counters & Futex generation barriers
-    p1_cursor: std.atomic.Value(u32) = .init(0),
-    p1_done: std.atomic.Value(u32) = .init(0),
-    p2_cursor: std.atomic.Value(u32) = .init(0),
-    p2_done: std.atomic.Value(u32) = .init(0),
+    // Lock-free work-stealing cursors (reset per dispatch)
+    p1_cursor: std.atomic.Value(u32) align(64) = .init(0),
+    p2_cursor: std.atomic.Value(u32) align(64) = .init(0),
 
-    epoch: std.atomic.Value(u32) = .init(0),
-    phase2_epoch: std.atomic.Value(u32) = .init(0),
-    shutdown: std.atomic.Value(u32) = .init(0),
-    num_workers: u32 = 0,
+    pub fn scrubSensitiveState(st: *JobState) void {
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.x_f32));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.x_gsum));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.mid_f32));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.mid_gsum));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.exp_out));
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.jobs));
+        st.n_experts = 0;
+    }
 };
 
-fn computeMidGsum(mid: *const [MOE_INTER]f32, gsum: *[GROUPS_INTER]f32) void {
-    for (0..GROUPS_INTER) |g| {
-        var acc: Vec8f = @splat(0.0);
-        const base = g * GROUP_SIZE;
-        inline for (0..8) |sub| {
-            const v: Vec8f = mid[base + sub * 8 ..][0..8].*;
-            acc += v;
+fn computeAllMidGsum(st: *JobState) void {
+    for (0..st.n_experts) |e| {
+        const mid = &st.mid_f32[e];
+        const gsum = &st.mid_gsum[e];
+        for (0..GROUPS_INTER) |g| {
+            var acc: Vec8f = @splat(0.0);
+            const base = g * GROUP_SIZE;
+            inline for (0..8) |sub| {
+                const v: Vec8f = mid[base + sub * 8 ..][0..8].*;
+                acc += v;
+            }
+            gsum[g] = @reduce(.Add, acc);
         }
-        gsum[g] = @reduce(.Add, acc);
     }
 }
 
@@ -149,7 +134,7 @@ fn runPhase1Work(st: *JobState) void {
         const us: [*]const u16 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_US));
         const ub: [*]const u16 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_UB));
 
-        for (r0 .. r0 + CHUNK) |h| {
+        for (r0..r0 + CHUNK) |h| {
             const g_val = dotRowQ4(GROUPS_DIM, &st.x_f32, &st.x_gsum, gw + h * 256, gs + h * GROUPS_DIM, gb + h * GROUPS_DIM);
             const u_val = dotRowQ4(GROUPS_DIM, &st.x_f32, &st.x_gsum, uw + h * 256, us + h * GROUPS_DIM, ub + h * GROUPS_DIM);
             const gf = bf16ToF32(f32ToBf16(g_val));
@@ -177,130 +162,35 @@ fn runPhase2Work(st: *JobState) void {
         const ds: [*]const u16 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_DS));
         const db: [*]const u16 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_DB));
 
-        for (m0 .. m0 + CHUNK) |m| {
+        for (m0..m0 + CHUNK) |m| {
             const d_val = dotRowQ4(GROUPS_INTER, &st.mid_f32[e], &st.mid_gsum[e], dw + m * 64, ds + m * GROUPS_INTER, db + m * GROUPS_INTER);
             st.exp_out[e][m] = bf16ToF32(f32ToBf16(d_val));
         }
     }
 }
 
-const FUTEX_WAIT_PRIVATE: usize = 128; // FUTEX_WAIT (0) | FUTEX_PRIVATE_FLAG (128)
-const FUTEX_WAKE_PRIVATE: usize = 129; // FUTEX_WAKE (1) | FUTEX_PRIVATE_FLAG (128)
-
-inline fn futexWait(addr: *const std.atomic.Value(u32), expected: u32) void {
-    _ = linux.syscall4(.futex, @intFromPtr(&addr.raw), FUTEX_WAIT_PRIVATE, expected, 0);
-}
-
-inline fn futexWake(addr: *const std.atomic.Value(u32), count: u32) void {
-    _ = linux.syscall3(.futex, @intFromPtr(&addr.raw), FUTEX_WAKE_PRIVATE, count);
-}
-
-fn workerMain(st: *JobState) void {
-    var last_epoch: u32 = 0;
-    while (true) {
-        // Wait for next epoch (futex sleeps cleanly with 0% idle CPU!)
-        while (true) {
-            const cur = st.epoch.load(.acquire);
-            if (cur != last_epoch) {
-                last_epoch = cur;
-                break;
-            }
-            if (st.shutdown.load(.acquire) != 0) return;
-            futexWait(&st.epoch, cur);
-        }
-        if (st.shutdown.load(.acquire) != 0) return;
-
-        // Phase 1: Gate + Up + SiLU*Up
-        runPhase1Work(st);
-        const d1 = st.p1_done.fetchAdd(1, .acq_rel) + 1;
-        if (d1 == st.num_workers) futexWake(&st.p1_done, 1);
-
-        // Wait for main thread to compute mid_gsum and release Phase 2
-        // Spin briefly for uncontested low latency, then sleep on futex to prevent
-        // livelock/starvation when oversubscribed (e.g. taskset or busy desktop).
-        var p2_spins: u32 = 0;
-        while (true) {
-            const p2e = st.phase2_epoch.load(.acquire);
-            if (p2e == last_epoch) break;
-            if (st.shutdown.load(.acquire) != 0) return;
-            if (p2_spins < 256) {
-                p2_spins += 1;
-                std.atomic.spinLoopHint();
-            } else {
-                futexWait(&st.phase2_epoch, p2e);
-            }
-        }
-
-        // Phase 2: Down projection
-        runPhase2Work(st);
-        const d2 = st.p2_done.fetchAdd(1, .acq_rel) + 1;
-        if (d2 == st.num_workers) futexWake(&st.p2_done, 1);
-    }
-}
+const InnerPool = pool_mod.TwoPhasePool(JobState, runPhase1Work, computeAllMidGsum, runPhase2Work, .{
+    .inter_layer_spins = 0,
+    .barrier_spins = 256,
+    .pin_p_cores = false,
+});
 
 pub const CpuMoePool = struct {
-    allocator: std.mem.Allocator,
-    state: *JobState,
-    threads: []std.Thread,
+    inner: InnerPool,
     num_threads: usize,
 
     pub fn init(allocator: std.mem.Allocator, requested_threads: usize) !CpuMoePool {
-        const cpu_cnt = std.Thread.getCpuCount() catch 4;
-        const n_total: usize = if (requested_threads > 0)
-            @min(requested_threads, 64)
-        else
-            @min(@max(cpu_cnt, 1), @min(@max(cpu_cnt / 2, 4), 32));
-        const n_workers: usize = if (n_total > 1) n_total - 1 else 0;
-
-        const st = try allocator.create(JobState);
-        errdefer allocator.destroy(st);
-        st.* = .{ .num_workers = @intCast(n_workers) };
-
-        const threads = try allocator.alloc(std.Thread, n_workers);
-        errdefer allocator.free(threads);
-
-        var spawned: usize = 0;
-        errdefer {
-            st.shutdown.store(1, .release);
-            _ = st.epoch.fetchAdd(1, .acq_rel);
-            futexWake(&st.epoch, @intCast(std.math.maxInt(i32)));
-            futexWake(&st.phase2_epoch, @intCast(std.math.maxInt(i32)));
-            for (threads[0..spawned]) |t| t.join();
-        }
-        for (0..n_workers) |i| {
-            threads[i] = try std.Thread.spawn(.{}, workerMain, .{st});
-            spawned += 1;
-        }
-
-        return .{
-            .allocator = allocator,
-            .state = st,
-            .threads = threads,
-            .num_threads = n_total,
-        };
+        const inner = try InnerPool.init(allocator, requested_threads, 64, 32);
+        return .{ .inner = inner, .num_threads = inner.num_threads };
     }
 
     pub fn deinit(self: *CpuMoePool) void {
-        self.state.shutdown.store(1, .release);
-        _ = self.state.epoch.fetchAdd(1, .acq_rel);
-        futexWake(&self.state.epoch, @intCast(std.math.maxInt(i32)));
-        futexWake(&self.state.phase2_epoch, @intCast(std.math.maxInt(i32)));
-        for (self.threads) |t| t.join();
-        self.scrubSensitiveState();
-        self.allocator.free(self.threads);
-        self.allocator.destroy(self.state);
+        self.inner.deinit();
     }
 
     /// Zero-retention cryptographic scrub of all CPU-side activations, intermediates, and outputs.
     pub fn scrubSensitiveState(self: *CpuMoePool) void {
-        const st = self.state;
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.x_f32));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.x_gsum));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.mid_f32));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.mid_gsum));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.exp_out));
-        std.crypto.secureZero(u8, std.mem.sliceAsBytes(&st.jobs));
-        st.n_experts = 0;
+        self.inner.ctx().scrubSensitiveState();
     }
 
     /// Execute `jobs[0..n]` (`1 <= n <= 8`) routed Q4 experts on `x_bf16[2048]` and accumulate
@@ -316,7 +206,7 @@ pub const CpuMoePool = struct {
             return;
         }
         const active_jobs = jobs[0..@min(jobs.len, MAX_ACTIVE_EXPERTS)];
-        const st = self.state;
+        const st = self.inner.ctx();
 
         // 1. Pre-unpack BF16 activation once + compute 32 per-group sums
         for (0..GROUPS_DIM) |g| {
@@ -332,54 +222,10 @@ pub const CpuMoePool = struct {
 
         st.n_experts = active_jobs.len;
         for (active_jobs, 0..) |j, i| st.jobs[i] = j;
-
         st.p1_cursor.store(0, .monotonic);
-        st.p1_done.store(0, .monotonic);
         st.p2_cursor.store(0, .monotonic);
-        st.p2_done.store(0, .monotonic);
 
-        if (st.num_workers > 0) {
-            var next_ep = st.epoch.load(.monotonic) +% 1;
-            if (next_ep == 0) next_ep = 1;
-            st.epoch.store(next_ep, .release);
-            futexWake(&st.epoch, @intCast(std.math.maxInt(i32)));
-
-            // Main thread participates in Phase 1
-            runPhase1Work(st);
-            var s1: u32 = 0;
-            while (true) {
-                const done1 = st.p1_done.load(.acquire);
-                if (done1 >= st.num_workers) break;
-                if (s1 < 256) {
-                    s1 += 1;
-                    std.atomic.spinLoopHint();
-                } else {
-                    futexWait(&st.p1_done, done1);
-                }
-            }
-
-            for (0..active_jobs.len) |e| computeMidGsum(&st.mid_f32[e], &st.mid_gsum[e]);
-
-            // Release Phase 2
-            st.phase2_epoch.store(next_ep, .release);
-            futexWake(&st.phase2_epoch, @intCast(std.math.maxInt(i32)));
-            runPhase2Work(st);
-            var s2: u32 = 0;
-            while (true) {
-                const done2 = st.p2_done.load(.acquire);
-                if (done2 >= st.num_workers) break;
-                if (s2 < 256) {
-                    s2 += 1;
-                    std.atomic.spinLoopHint();
-                } else {
-                    futexWait(&st.p2_done, done2);
-                }
-            }
-        } else {
-            runPhase1Work(st);
-            for (0..active_jobs.len) |e| computeMidGsum(&st.mid_f32[e], &st.mid_gsum[e]);
-            runPhase2Work(st);
-        }
+        self.inner.dispatch();
 
         // Weighted sum across experts using SIMD
         @memset(out_f32, 0.0);
@@ -395,11 +241,7 @@ pub const CpuMoePool = struct {
     }
 };
 
-fn nowNs() u64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-}
+const nowNs = cli_args.nowNs;
 
 /// Scalar reference implementation for unit testing and accuracy calibration.
 pub fn executeScalarReference(x_bf16: *const [DIM]u16, jobs: []const ExpertJob, out_f32: *[DIM]f32) void {
@@ -468,16 +310,12 @@ pub fn executeScalarReference(x_bf16: *const [DIM]u16, jobs: []const ExpertJob, 
 pub fn cmdCpuMoeBench(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var threads: usize = 0;
     var iters: usize = 200;
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--threads")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            threads = try std.fmt.parseInt(usize, args[i], 10);
-        } else if (std.mem.eql(u8, args[i], "--iters")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            iters = try std.fmt.parseInt(usize, args[i], 10);
+    var cur = cli_args.ArgCursor{ .args = args };
+    while (cur.next()) |a| {
+        if (std.mem.eql(u8, a, "--threads")) {
+            threads = try cur.requireInt(usize);
+        } else if (std.mem.eql(u8, a, "--iters")) {
+            iters = try cur.requireInt(usize);
         } else {
             return error.UnexpectedArgument;
         }
@@ -500,7 +338,7 @@ pub fn cmdCpuMoeBench(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         for (sb_offs, 0..) |so, idx| {
             const p: [*]u16 = @ptrCast(@alignCast(base + so));
             const val = f32ToBf16(if (idx % 2 == 0) 0.01 else -0.075);
-            for (0 .. tako_cache.EXP_SB_BYTES / 2) |k| p[k] = val;
+            for (0..tako_cache.EXP_SB_BYTES / 2) |k| p[k] = val;
         }
     }
 
@@ -592,7 +430,7 @@ test "CpuMoePool AVX2/FMA SIMD matches scalar reference bit-accurately across K=
         for (sb_offs, 0..) |so, idx| {
             const p: [*]u16 = @ptrCast(@alignCast(base + so));
             const val = f32ToBf16(if (idx % 2 == 0) 0.0125 else -0.09);
-            for (0 .. tako_cache.EXP_SB_BYTES / 2) |k| p[k] = val;
+            for (0..tako_cache.EXP_SB_BYTES / 2) |k| p[k] = val;
         }
     }
 

@@ -75,9 +75,9 @@ Full Mistral 5 Nano Apple AGX & Dual-ANE Hybrid A+ reports: [docs/APPLE_AGX_MIST
 
 Every release is gated by offline unit tests, bit-exact greedy parity checks, long-context needle retrieval, real-world agent coding tasks, and strict zero-leak hardware teardown:
 
-| Verification Gate | Verified Result (`v0.5.0`) | Scope & Invariant |
+| Verification Gate | Verified Result (`v0.6.0`) | Scope & Invariant |
 |---|---|---|
-| **Offline Unit Test Suite** | **65/65 PASS** (`ReleaseSafe`, native + `x86_64_v3`) | `asahi_abi`, `cdm`, `agxbin`, `hsaco`, `qmd`, `ane_templates` SHA-256, `packAffine8H13` layouts, `umax.8h` saturation/NaN bounds, `OutConvHelper`, `PrefixCache`, `ThinkingBudget`, Tekken/Tiktoken, AVX2/MXFP4 SIMD parity |
+| **Offline Unit Test Suite** | **72/72 PASS** (`ReleaseSafe`, native + `x86_64_v3`) | `asahi_abi`, `cdm`, `agxbin`, `hsaco`, `qmd`, `ane_templates` SHA-256, `packAffine8H13` layouts, `umax.8h` saturation/NaN bounds, `OutConvHelper`, `PrefixCache`, `ThinkingBudget`, Tekken/Tiktoken, AVX2/MXFP4 SIMD parity, CLI parsers |
 | **Static ELF Invariant** | **`0` dynamic libraries** (`x86_64_v3` & `aarch64-linux-none`) | `readelf -d zig-out/bin/tako` prints `There is no dynamic section in this file.` |
 | **Zero-Spill Kernel Invariant** | **`0` stack spills** across all NVIDIA, AMD & Apple kernels | Exact IEEE CUDA (`-O3`, no `--use_fast_math`, `local_mem_high_bytes=0`), RDNA 4 `.hsaco`, and all **44** Qwen4 + **40** Mistral 5 G13X `.agxbin` shaders |
 | **Greedy `S=1 == S=2` MTP Parity** | **0 mismatches** on all 3 vendors | RTX 5090: `128/128` Qwen4 & `0-ULP` Mistral 5; RX 9060 XT: `32/32`; M1 Ultra: `0/64` short, `0/10` @ `28K`, identical 400-tok HTTP MD5 (`MTP == S=1`) |
@@ -93,7 +93,7 @@ Every release is gated by offline unit tests, bit-exact greedy parity checks, lo
 - **NVIDIA RTX (`sm_86`, `sm_120`, `src/hal/nv/`):** Direct RM/UVM ioctls, TSG/GPFIFO/USERD, QMDv3/QMDv5, `DMA_COPY`, VRAM-resident replay graphs, FlashAttention-2 BF16 Tensor-Core prefill SDPA (`mma.sync.aligned.m16n8k16`), `.tako` v1 binary weight cache (`TAKO0001` + `FastCrc32`), 4-slot VRAM `KV+GDN Archive` (`15.8 ms` 24K restore), and AVX2/FMA persistent futex CPU Hybrid MoE for 8 GB GPUs & 95B Mistral 5.
 - **AMD RDNA 4 (`gfx1200`, `src/hal/amd/`):** Direct `/dev/kfd` + `/dev/dri/renderD*`, HSA 1.2 AQL user-mode queues, `v_wmma_f32_16x16x16_bf16` dense & `TILE_T=32` grouped MoE prefill, `S=2` weight-sharing MTP verify, 1-doorbell `AmdReplayGraph`, and balanced per-layer ReBAR VRAM hot-slot pool with LFU hysteresis promotion.
 - **Apple Silicon (`G13X` + Dual-ANE, `src/hal/apple/`):** Direct `drm_asahi` compute command queues (`16 KiB` UAT pages, `AgxReplayGraph`), 44 Qwen4 + 40 Mistral 5 zero-spill G13X shaders (SLC-tiled 3-pass prefill attention, 3-pass long-ctx decode attention, direct-register `frag_rc` CoopMat GEMMs, 0-SMEM `small_m`), and weightless resident-BO Dual-ANE (`omarchy-ane` ABI 1.1.0, sysfs DVFS health guard, 8-thread init pack, 4-thread `OutConvHelper` output conversion).
-- **Unified Zero-Libc HTTP/SSE Server (`src/server.zig`):** OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) + Ollama (`/api/tags`, `/api/ps`, `/api/chat`, `/api/generate`, `/api/show`, `/api/version`) APIs, dual-stack IPv4/IPv6 (`--host ::`), API-key auth with per-owner isolation, 10-slot tiered `PrefixCache` (Dynamic LCP + `sys_msg_end` + `EvictLimit` coexistence), `X-Tako-Session` pinning, `ThinkingBudget` soft-close, fast client-abort, clean `SIGTERM` handling, and zero-retention session scrub.
+- **Unified Zero-Libc HTTP/SSE Server (`src/server.zig` & `src/server/`):** OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) + Ollama (`/api/tags`, `/api/ps`, `/api/chat`, `/api/generate`, `/api/show`, `/api/version`) APIs, dual-stack IPv4/IPv6 (`--host ::`), API-key auth with per-owner isolation, 10-slot tiered `PrefixCache` (Dynamic LCP + `sys_msg_end` + `EvictLimit` coexistence), `X-Tako-Session` pinning, `ThinkingBudget` soft-close, fast client-abort, clean `SIGTERM` handling, and zero-retention session scrub.
 
 ---
 
@@ -102,7 +102,7 @@ Every release is gated by offline unit tests, bit-exact greedy parity checks, lo
 Requires **Zig 0.16.0** on Linux (`x86_64` or `aarch64`):
 
 ```bash
-# Run full offline unit test suite (65/65, no GPU required)
+# Run full offline unit test suite (72/72, no GPU required)
 zig build test -Doptimize=ReleaseSafe
 
 # Build 100% static x86_64_v3 (AVX2/FMA) ReleaseFast binary

@@ -318,6 +318,8 @@ pub const AgxDevice = struct {
 
     // Quarantine flag: set on any timeout or ambiguous submit error.
     quarantined: bool = false,
+    // Guards host-side arena/bind teardown so repeated deinit() after a failing deinitChecked() is idempotent.
+    released: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, opts: InitOptions) !AgxDevice {
         if (capabilities.hostPageSize() != abi.UAT_PAGE_SIZE) {
@@ -767,10 +769,15 @@ pub const AgxDevice = struct {
     }
 
     pub fn deinitChecked(self: *AgxDevice) AgxError!void {
+        if (self.released) return;
+        self.released = true;
         defer {
             self.live_binds.deinit(self.allocator);
+            self.live_binds = .empty;
             self.usc_arena.deinit(self.allocator);
+            self.usc_arena = .{};
             self.data_arena.deinit(self.allocator);
+            self.data_arena = .{};
         }
         if (self.fd < 0) return;
 
@@ -850,4 +857,14 @@ test "VaArena recycles unmapped USC spans without exhaustion" {
     arena.release(alloc, b, 8 * page);
     try std.testing.expectEqual(@as(u64, 0x10000_0000 + page), arena.cursor);
     try std.testing.expectEqual(@as(usize, 0), arena.free_list.items.len);
+}
+
+test "AgxDevice.deinitChecked is idempotent on quarantine" {
+    const alloc = std.testing.allocator;
+    var dev: AgxDevice = .{ .allocator = alloc, .fd = 0, .quarantined = true };
+    try dev.live_binds.append(alloc, .{ .handle = 1, .va = 0x10000, .size = abi.UAT_PAGE_SIZE });
+    try std.testing.expectError(AgxError.DeviceQuarantined, dev.deinitChecked());
+    // Second teardown (e.g. armed errdefer dev.deinit()) must be a safe no-op with zero double-free.
+    dev.deinit();
+    try dev.deinitChecked();
 }

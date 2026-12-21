@@ -354,60 +354,11 @@ const Kernels = struct {
     cand_compact_f32: hal.nv_compute.LoadedKernel = .{},
 
     fn loadAll(dev: *hal.Device) !Kernels {
-        var k: Kernels = .{};
-        errdefer k.unloadAll(dev);
-        const isa = dev.caps.isa;
-        const loadOne = struct {
-            fn f(d: *hal.Device, i: hal.capabilities.ComputeIsa, id: nv_reg.KernelId) !hal.nv_compute.LoadedKernel {
-                const art = try nv_reg.getKernel(i, id);
-                return d.loadKernel(art.cubin, art.entry);
-            }
-        }.f;
-        k.embed_wide = try loadOne(dev, isa, .m5_embed_wide);
-        k.wide_read_norm = try loadOne(dev, isa, .m5_wide_read_norm);
-        k.wide_write = try loadOne(dev, isa, .m5_wide_write);
-        k.bf16_gemv = try loadOne(dev, isa, .m5_bf16_gemv);
-        k.bf16_gemv_s2 = try loadOne(dev, isa, .m5_bf16_gemv_s2);
-        k.bf16_gemm = try loadOne(dev, isa, .m5_bf16_gemm);
-        k.fp8_gemv = try loadOne(dev, isa, .m5_fp8_gemv);
-        k.fp8_gemv_s2 = try loadOne(dev, isa, .m5_fp8_gemv_s2);
-        k.fp8_gemm = try loadOne(dev, isa, .m5_fp8_gemm);
-        k.gdp_conv = try loadOne(dev, isa, .m5_gdp_conv);
-        k.gdp_delta_h3 = try loadOne(dev, isa, .m5_gdp_delta_h3);
-        k.gdp_conv_delta_h3_s1 = try loadOne(dev, isa, .m5_gdp_conv_delta_h3_s1);
-        k.gdp_conv_delta_h3_s2 = try loadOne(dev, isa, .m5_gdp_conv_delta_h3_s2);
-        k.gdp_delta_h3_split = try loadOne(dev, isa, .m5_gdp_delta_h3_split);
-        k.gdp_onorm = try loadOne(dev, isa, .m5_gdp_onorm);
-        k.mtp_mix = try loadOne(dev, isa, .m5_mtp_mix);
-        k.layernorm = try loadOne(dev, isa, .m5_layernorm);
-        k.kv_store = try loadOne(dev, isa, .m5_kv_store);
-        k.dsa_score = try loadOne(dev, isa, .m5_dsa_score);
-        k.dsa_topk = try loadOne(dev, isa, .m5_dsa_topk);
-        k.sparse_mqa_sdpa = try loadOne(dev, isa, .m5_sparse_mqa_sdpa);
-        k.moe_router = try loadOne(dev, isa, .m5_moe_router);
-        k.moe_group = try loadOne(dev, isa, .m5_moe_group);
-        k.mxfp4_moe_w1_tier = try loadOne(dev, isa, .m5_mxfp4_moe_w1_tier);
-        k.mxfp4_moe_w2_tier = try loadOne(dev, isa, .m5_mxfp4_moe_w2_tier);
-        k.mxfp4_moe_w1_grouped = try loadOne(dev, isa, .m5_mxfp4_moe_w1_grouped);
-        k.mxfp4_moe_w2_grouped = try loadOne(dev, isa, .m5_mxfp4_moe_w2_grouped);
-        k.moe_combine_s = try loadOne(dev, isa, .m5_moe_combine_s);
-        k.wide_write_read_norm = try loadOne(dev, isa, .m5_wide_write_read_norm);
-        k.moe_combine_norm = try loadOne(dev, isa, .m5_moe_combine_norm);
-        k.moe_group_t32 = try loadOne(dev, isa, .m5_moe_group_t32);
-        k.mxfp4_moe_w1_grouped_t32 = try loadOne(dev, isa, .m5_mxfp4_moe_w1_grouped_t32);
-        k.mxfp4_moe_w2_grouped_t32 = try loadOne(dev, isa, .m5_mxfp4_moe_w2_grouped_t32);
-        k.lm_cs_filter = try loadOne(dev, isa, .m5_lm_cs_filter);
-        k.lm_bf16_rescore = try loadOne(dev, isa, .m5_lm_bf16_rescore);
-        k.argmax_f32 = try loadOne(dev, isa, .m5_argmax_f32);
-        k.cand_compact_f32 = try loadOne(dev, isa, .m5_cand_compact_f32);
-        return k;
+        return nv_reg.loadKernelStruct(Kernels, "m5_", dev);
     }
 
     fn unloadAll(self: *Kernels, dev: *hal.Device) void {
-        inline for (std.meta.fields(Kernels)) |fld| {
-            const ptr = &@field(self, fld.name);
-            if (ptr.code_buf.size > 0) dev.unloadKernel(ptr);
-        }
+        nv_reg.unloadKernelStruct(self, dev);
     }
 };
 
@@ -458,9 +409,9 @@ const ScratchLayout = struct {
     cs_rescore_ids: u64 = 0,
     cs_rescore_vals: u64 = 0,
     mtp_prev_tail: u64 = 0, // BF16 [DIM]
-    mtp_h_save: u64 = 0,    // BF16 [2, DIM]
-    mtp_eh: u64 = 0,        // BF16 [MAX_BATCH, 2*DIM] (aliased in pool_base)
-    mtp_x: u64 = 0,         // BF16 [MAX_BATCH, DIM] (aliased in pool_base)
+    mtp_h_save: u64 = 0, // BF16 [2, DIM]
+    mtp_eh: u64 = 0, // BF16 [MAX_BATCH, 2*DIM] (aliased in pool_base)
+    mtp_x: u64 = 0, // BF16 [MAX_BATCH, DIM] (aliased in pool_base)
     total_bytes: u64 = 0,
 
     fn compute(max_ctx: u32) ScratchLayout {
@@ -651,7 +602,7 @@ const DispatchSink = struct {
 
     /// Automatically fuses a pending 3-stream `wide_write` with the next 3-stream `wide_read_norm`
     /// into ONE `m5_wide_write_read_norm` dispatch (-72 launches & -72 barriers/token, 0-ULP exact!).
-        fn emitWideReadNorm(self: *DispatchSink, kernels: *const Kernels, rn: kabi.M5WideReadNormArgs, S: u32, do_barrier: bool) !void {
+    fn emitWideReadNorm(self: *DispatchSink, kernels: *const Kernels, rn: kabi.M5WideReadNormArgs, S: u32, do_barrier: bool) !void {
         if (self.pending_ww) |ww| {
             if (ww.mode == 0 and rn.num_streams == NUM_STREAMS and rn.in_f32 == 0 and rn.add_f32_addr == 0 and
                 ww.streams_addr == rn.streams_addr and ww.dim == rn.dim and self.pending_ww_S == S)
@@ -2471,7 +2422,7 @@ pub const Mistral5Nv = struct {
             const prev_li = self.moe_layer_idx[mi - 1];
             try self.emitFoldedRoutedNorm(sink, &self.layers[prev_li].moe, S);
             try self.emitMoeUpAndWrite(sink, &self.layers[prev_li], S);
-            for (prev_li + 1 .. cur_li) |li| {
+            for (prev_li + 1..cur_li) |li| {
                 const lw = &self.layers[li];
                 if (lw.desc.kind == .dense_ffn_only) {
                     try self.emitDenseFfn(sink, lw, S);
@@ -2489,7 +2440,7 @@ pub const Mistral5Nv = struct {
         const use_3bank_s2 = (S == 2);
         try self.emitFoldedRoutedNorm(sink, &self.layers[last_li].moe, S);
         try self.emitMoeUpAndWrite(sink, &self.layers[last_li], S);
-        for (last_li + 1 .. self.num_layers) |li| {
+        for (last_li + 1..self.num_layers) |li| {
             const lw = &self.layers[li];
             if (lw.desc.kind == .dense_ffn_only) {
                 try self.emitDenseFfn(sink, lw, S);

@@ -2,7 +2,6 @@
 //! Zero ROCm, zero libhsa-runtime64.so, zero libvulkan.so, zero libc.
 
 const std = @import("std");
-const linux = std.os.linux;
 const amd_abi = @import("hal/amd/kfd_abi.zig");
 const amd_topo = @import("hal/amd/topology.zig");
 const amd_hsaco = @import("hal/amd/hsaco.zig");
@@ -12,8 +11,9 @@ const capabilities = @import("hal/capabilities.zig");
 const kabi = @import("kernels/abi.zig");
 const qwen4_amd = @import("models/qwen4_amd.zig");
 const tokenizer = @import("tokenizer.zig");
-const chat_template = @import("chat_template.zig");
 const sampler = @import("sampler.zig");
+const cli_args = @import("cli_args.zig");
+const weights_mod = @import("weights.zig");
 
 const TEST_HSACO_GFX1200 = @embedFile("kernels/amd/hsaco/test_gfx1200.hsaco");
 const QWEN4_HSACO_GFX1200 = @embedFile("kernels/amd/hsaco/qwen4_gfx1200.hsaco");
@@ -26,16 +26,8 @@ const WmmaProbeArgs = extern struct {
     _pad0: u32 = 0,
 };
 
-fn f32ToBf16(x: f32) u16 {
-    const u: u32 = @bitCast(x);
-    if ((u & 0x7fff_ffff) > 0x7f80_0000) return @truncate((u >> 16) | 0x0040);
-    const rb: u32 = 0x7fff + ((u >> 16) & 1);
-    return @truncate((u +% rb) >> 16);
-}
-
-fn bf16ToF32(h: u16) f32 {
-    return @bitCast(@as(u32, h) << 16);
-}
+const f32ToBf16 = weights_mod.f32ToBf16;
+const bf16ToF32 = weights_mod.bf16ToF32;
 
 fn updateMaxErr(max_err: *f32, got: f32, ref: f32) !void {
     if (!std.math.isFinite(got) or !std.math.isFinite(ref)) return error.AmdNonFiniteOutput;
@@ -65,10 +57,110 @@ const ChainStepArgs = extern struct {
     _pad: u32 = 0,
 };
 
-fn nowNs() u64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+const nowNs = cli_args.nowNs;
+
+fn runBenchBestUs(
+    dev: *amd_kfd.KfdDevice,
+    kern: amd_kfd.AmdKernel,
+    grid: [3]u32,
+    block: [3]u16,
+    args_bytes: []const u8,
+    iters: usize,
+) !f64 {
+    _ = try runSingleAmdKernel(dev, kern, grid, block, args_bytes);
+    var best_us: f64 = 1e18;
+    for (0..iters) |_| {
+        const us = try runSingleAmdKernel(dev, kern, grid, block, args_bytes);
+        if (us < best_us) best_us = us;
+    }
+    return best_us;
+}
+
+fn dispatchNopChain(
+    dev: *amd_kfd.KfdDevice,
+    k_nop: amd_kfd.AmdKernel,
+    ka_va: u64,
+    n_stages: usize,
+) !struct { enq_us: f64, gpu_us: f64 } {
+    try dev.queue.reserveBatch(n_stages, 0, 0);
+    const sig = try dev.queue.prepareSignal(0, 1);
+    const t_enq0 = nowNs();
+    var last: u64 = 0;
+    for (0..n_stages) |i| {
+        const is_last = (i + 1 == n_stages);
+        last = try dev.queue.enqueueKernel(
+            k_nop,
+            .{ 1, 1, 1 },
+            .{ 32, 1, 1 },
+            ka_va,
+            true,
+            amd_abi.HSA_FENCE_SCOPE_AGENT,
+            if (is_last) amd_abi.HSA_FENCE_SCOPE_SYSTEM else amd_abi.HSA_FENCE_SCOPE_AGENT,
+            if (is_last) sig else 0,
+        );
+    }
+    const t_db = nowNs();
+    try dev.queue.ringDoorbell(last);
+    try dev.queue.waitSignalZero(0, 2_000_000_000);
+    const t_done = nowNs();
+    return .{
+        .enq_us = @as(f64, @floatFromInt(t_db - t_enq0)) / 1e3,
+        .gpu_us = @as(f64, @floatFromInt(t_done - t_db)) / 1e3,
+    };
+}
+
+fn dispatchCopyTimedMs(
+    dev: *amd_kfd.KfdDevice,
+    k_copy: amd_kfd.AmdKernel,
+    groups: u32,
+    block: u16,
+    ka_va: u64,
+    acq_scope: u8,
+) !f64 {
+    try dev.queue.reserveBatch(1, 0, 0);
+    const sig = try dev.queue.prepareSignal(0, 1);
+    const pkt = try dev.queue.enqueueKernel(k_copy, .{ groups, 1, 1 }, .{ block, 1, 1 }, ka_va, true, acq_scope, amd_abi.HSA_FENCE_SCOPE_SYSTEM, sig);
+    const t0 = nowNs();
+    try dev.queue.ringDoorbell(pkt);
+    try dev.queue.waitSignalZero(0, 2_000_000_000);
+    return @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+}
+
+fn assertStepsMatchRef(
+    model: *qwen4_amd.Qwen4Amd,
+    toks: []const u32,
+    ref_toks: []const u32,
+    ref_vals: []const f32,
+    tol: f32,
+    err_out: anyerror,
+) !f32 {
+    var max_diff: f32 = 0.0;
+    for (toks, 0..) |tok, idx| {
+        const r = try model.stepOne(tok);
+        if (r.next_tok != ref_toks[idx]) return err_out;
+        const d = @abs(r.max_logit - ref_vals[idx]);
+        if (!(d <= tol)) return err_out;
+        if (d > max_diff) max_diff = d;
+    }
+    return max_diff;
+}
+
+fn assertCandDistMatchesFull(
+    model: *qwen4_amd.Qwen4Amd,
+    slot: usize,
+    scfg: sampler.SampleConfig,
+    err_out: anyerror,
+) !usize {
+    const dist_fast = try model.buildDistForSlot(slot, scfg, null);
+    model.setCandDelta(0.0);
+    const dist_full = try model.buildDistForSlot(slot, scfg, null);
+    if (dist_fast.len != dist_full.len or dist_fast.len == 0) return err_out;
+    for (0..dist_fast.len) |ci| {
+        if (dist_fast.cands[ci].id != dist_full.cands[ci].id or @abs(dist_fast.cands[ci].val - dist_full.cands[ci].val) > 1e-6) {
+            return err_out;
+        }
+    }
+    return dist_fast.len;
 }
 
 pub fn cmdAmdProbe(gpu_selector: ?[]const u8) !void {
@@ -316,52 +408,12 @@ pub fn cmdAmdChainBench(gpu_selector: ?[]const u8) !void {
         var enq_times: [iters]f64 = undefined;
         var gpu_times: [iters]f64 = undefined;
 
-        // Warmup
-        for (0..5) |_| {
-            try dev.queue.reserveBatch(n_stages, 0, 0);
-            const sig = try dev.queue.prepareSignal(0, 1);
-            var last: u64 = 0;
-            for (0..n_stages) |i| {
-                const is_last = (i + 1 == n_stages);
-                last = try dev.queue.enqueueKernel(
-                    k_nop,
-                    .{ 1, 1, 1 },
-                    .{ 32, 1, 1 },
-                    ka_va,
-                    true,
-                    amd_abi.HSA_FENCE_SCOPE_AGENT,
-                    if (is_last) amd_abi.HSA_FENCE_SCOPE_SYSTEM else amd_abi.HSA_FENCE_SCOPE_AGENT,
-                    if (is_last) sig else 0,
-                );
-            }
-            try dev.queue.ringDoorbell(last);
-            try dev.queue.waitSignalZero(0, 2_000_000_000);
-        }
-
+        // Warmup + timed passes
+        for (0..5) |_| _ = try dispatchNopChain(&dev, k_nop, ka_va, n_stages);
         for (0..iters) |it| {
-            try dev.queue.reserveBatch(n_stages, 0, 0);
-            const sig = try dev.queue.prepareSignal(0, 1);
-            const t_enq0 = nowNs();
-            var last: u64 = 0;
-            for (0..n_stages) |i| {
-                const is_last = (i + 1 == n_stages);
-                last = try dev.queue.enqueueKernel(
-                    k_nop,
-                    .{ 1, 1, 1 },
-                    .{ 32, 1, 1 },
-                    ka_va,
-                    true,
-                    amd_abi.HSA_FENCE_SCOPE_AGENT,
-                    if (is_last) amd_abi.HSA_FENCE_SCOPE_SYSTEM else amd_abi.HSA_FENCE_SCOPE_AGENT,
-                    if (is_last) sig else 0,
-                );
-            }
-            const t_db = nowNs();
-            try dev.queue.ringDoorbell(last);
-            try dev.queue.waitSignalZero(0, 2_000_000_000);
-            const t_done = nowNs();
-            enq_times[it] = @as(f64, @floatFromInt(t_db - t_enq0)) / 1e3;
-            gpu_times[it] = @as(f64, @floatFromInt(t_done - t_db)) / 1e3;
+            const t = try dispatchNopChain(&dev, k_nop, ka_va, n_stages);
+            enq_times[it] = t.enq_us;
+            gpu_times[it] = t.gpu_us;
         }
         std.mem.sort(f64, &enq_times, {}, std.sort.asc(f64));
         std.mem.sort(f64, &gpu_times, {}, std.sort.asc(f64));
@@ -433,34 +485,16 @@ pub fn cmdAmdMembw(gpu_selector: ?[]const u8) !void {
     };
     const ka_va = try dev.queue.stageKernargsFor(k_copy, std.mem.asBytes(&args));
 
-    // Warmup + full-buffer verification
+    // Warmup + timed passes + full-buffer verification
     for (0..5) |w| {
-        try dev.queue.reserveBatch(1, 0, 0);
-        const sig = try dev.queue.prepareSignal(0, 1);
-        const pkt = try dev.queue.enqueueKernel(
-            k_copy,
-            .{ groups, 1, 1 },
-            .{ block, 1, 1 },
-            ka_va,
-            true,
-            if (w == 0) amd_abi.HSA_FENCE_SCOPE_SYSTEM else amd_abi.HSA_FENCE_SCOPE_AGENT,
-            amd_abi.HSA_FENCE_SCOPE_SYSTEM,
-            sig,
-        );
-        try dev.queue.ringDoorbell(pkt);
-        try dev.queue.waitSignalZero(0, 2_000_000_000);
+        const acq: u8 = if (w == 0) amd_abi.HSA_FENCE_SCOPE_SYSTEM else amd_abi.HSA_FENCE_SCOPE_AGENT;
+        _ = try dispatchCopyTimedMs(&dev, k_copy, groups, block, ka_va, acq);
     }
 
     const iters: usize = 25;
     var times: [iters]f64 = undefined;
     for (0..iters) |it| {
-        try dev.queue.reserveBatch(1, 0, 0);
-        const sig = try dev.queue.prepareSignal(0, 1);
-        const pkt = try dev.queue.enqueueKernel(k_copy, .{ groups, 1, 1 }, .{ block, 1, 1 }, ka_va, true, amd_abi.HSA_FENCE_SCOPE_AGENT, amd_abi.HSA_FENCE_SCOPE_SYSTEM, sig);
-        const t0 = nowNs();
-        try dev.queue.ringDoorbell(pkt);
-        try dev.queue.waitSignalZero(0, 2_000_000_000);
-        times[it] = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+        times[it] = try dispatchCopyTimedMs(&dev, k_copy, groups, block, ka_va, amd_abi.HSA_FENCE_SCOPE_AGENT);
     }
     std.mem.sort(f64, &times, {}, std.sort.asc(f64));
     const p50_ms = times[iters / 2];
@@ -471,13 +505,7 @@ pub fn cmdAmdMembw(gpu_selector: ?[]const u8) !void {
     src_u32[0] ^= 0x1234_5678;
     src_u32[src_u32.len - 1] ^= 0x8765_4321;
     capabilities.cpuStoreFence();
-    {
-        try dev.queue.reserveBatch(1, 0, 0);
-        const sig = try dev.queue.prepareSignal(0, 1);
-        const pkt = try dev.queue.enqueueKernel(k_copy, .{ groups, 1, 1 }, .{ block, 1, 1 }, ka_va, true, amd_abi.HSA_FENCE_SCOPE_SYSTEM, amd_abi.HSA_FENCE_SCOPE_SYSTEM, sig);
-        try dev.queue.ringDoorbell(pkt);
-        try dev.queue.waitSignalZero(0, 2_000_000_000);
-    }
+    _ = try dispatchCopyTimedMs(&dev, k_copy, groups, block, ka_va, amd_abi.HSA_FENCE_SCOPE_SYSTEM);
     capabilities.cpuLoadFence();
     var mismatches: usize = 0;
     for (0..src_u32.len) |idx| {
@@ -495,13 +523,7 @@ pub fn cmdAmdMembw(gpu_selector: ?[]const u8) !void {
     const gtt_ka_va = try dev.queue.stageKernargsFor(k_copy, std.mem.asBytes(&gtt_args));
     var gtt_times: [iters]f64 = undefined;
     for (0..iters) |it| {
-        try dev.queue.reserveBatch(1, 0, 0);
-        const sig = try dev.queue.prepareSignal(0, 1);
-        const pkt = try dev.queue.enqueueKernel(k_copy, .{ groups, 1, 1 }, .{ block, 1, 1 }, gtt_ka_va, true, amd_abi.HSA_FENCE_SCOPE_SYSTEM, amd_abi.HSA_FENCE_SCOPE_SYSTEM, sig);
-        const t0 = nowNs();
-        try dev.queue.ringDoorbell(pkt);
-        try dev.queue.waitSignalZero(0, 2_000_000_000);
-        gtt_times[it] = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+        gtt_times[it] = try dispatchCopyTimedMs(&dev, k_copy, groups, block, gtt_ka_va, amd_abi.HSA_FENCE_SCOPE_SYSTEM);
     }
     capabilities.cpuLoadFence();
     for (0..gtt_u32.len) |idx| {
@@ -724,12 +746,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             .out_mode = 0,
         };
         // Warmup + timed run
-        _ = try runSingleAmdKernel(&dev, k_q8, .{ (M + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a));
-        var best_us: f64 = 1e18;
-        for (0..10) |_| {
-            const us = try runSingleAmdKernel(&dev, k_q8, .{ (M + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a));
-            if (us < best_us) best_us = us;
-        }
+        const best_us = try runBenchBestUs(&dev, k_q8, .{ (M + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a), 10);
         capabilities.cpuLoadFence();
 
         var max_err: f32 = 0.0;
@@ -773,12 +790,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         a_wmma.y_addr = buf_aux.gpu_va;
 
         const us_scalar_s64 = try runSingleAmdKernel(&dev, k_q8, .{ (M + 3) / 4, S_wmma, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a_ref));
-        _ = try runSingleAmdKernel(&dev, k_q8w, .{ (M + 63) / 64, (S_wmma + 15) / 16, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a_wmma));
-        var best_wmma_us: f64 = 1e18;
-        for (0..10) |_| {
-            const us_w = try runSingleAmdKernel(&dev, k_q8w, .{ (M + 63) / 64, (S_wmma + 15) / 16, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a_wmma));
-            if (us_w < best_wmma_us) best_wmma_us = us_w;
-        }
+        const best_wmma_us = try runBenchBestUs(&dev, k_q8w, .{ (M + 63) / 64, (S_wmma + 15) / 16, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a_wmma), 10);
         capabilities.cpuLoadFence();
 
         const y_wmma = buf_aux.sliceAs(u16).?;
@@ -820,12 +832,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             .group_size = G,
             .S = 1,
         };
-        _ = try runSingleAmdKernel(&dev, k_q6, .{ (M + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a));
-        var best_us: f64 = 1e18;
-        for (0..10) |_| {
-            const us = try runSingleAmdKernel(&dev, k_q6, .{ (M + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a));
-            if (us < best_us) best_us = us;
-        }
+        const best_us = try runBenchBestUs(&dev, k_q6, .{ (M + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a), 10);
         capabilities.cpuLoadFence();
 
         var max_err: f32 = 0.0;
@@ -840,14 +847,14 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
                 const sc = bf16ToF32(s16[m * gpr + grp]);
                 const bi = bf16ToF32(b16[m * gpr + grp]);
                 const qs = [16]u32{
-                    (w0 >> 0) & 0x3f,               (w0 >> 6) & 0x3f,
-                    (w0 >> 12) & 0x3f,              (w0 >> 18) & 0x3f,
-                    (w0 >> 24) & 0x3f,              ((w0 >> 30) | (w1 << 2)) & 0x3f,
-                    (w1 >> 4) & 0x3f,               (w1 >> 10) & 0x3f,
-                    (w1 >> 16) & 0x3f,              (w1 >> 22) & 0x3f,
+                    (w0 >> 0) & 0x3f,                (w0 >> 6) & 0x3f,
+                    (w0 >> 12) & 0x3f,               (w0 >> 18) & 0x3f,
+                    (w0 >> 24) & 0x3f,               ((w0 >> 30) | (w1 << 2)) & 0x3f,
+                    (w1 >> 4) & 0x3f,                (w1 >> 10) & 0x3f,
+                    (w1 >> 16) & 0x3f,               (w1 >> 22) & 0x3f,
                     ((w1 >> 28) | (w2 << 4)) & 0x3f, (w2 >> 2) & 0x3f,
-                    (w2 >> 8) & 0x3f,               (w2 >> 14) & 0x3f,
-                    (w2 >> 20) & 0x3f,              (w2 >> 26) & 0x3f,
+                    (w2 >> 8) & 0x3f,                (w2 >> 14) & 0x3f,
+                    (w2 >> 20) & 0x3f,               (w2 >> 26) & 0x3f,
                 };
                 var dot: f32 = 0.0;
                 var xsum: f32 = 0.0;
@@ -1598,20 +1605,14 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
     var gpu_sel: ?[]const u8 = null;
     var vram_mb: u64 = 128;
     var cache_path: ?[]const u8 = null;
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--gpu")) {
-            if (i + 1 >= args.len) return error.InvalidArguments;
-            i += 1;
-            gpu_sel = args[i];
-        } else if (std.mem.eql(u8, args[i], "--vram-mb")) {
-            if (i + 1 >= args.len) return error.InvalidArguments;
-            i += 1;
-            vram_mb = try std.fmt.parseInt(u64, args[i], 10);
-        } else if (std.mem.eql(u8, args[i], "--cache")) {
-            if (i + 1 >= args.len) return error.InvalidArguments;
-            i += 1;
-            cache_path = args[i];
+    var cur = cli_args.ArgCursor{ .args = args[1..] };
+    while (cur.next()) |a| {
+        if (std.mem.eql(u8, a, "--gpu")) {
+            gpu_sel = cur.requireStr() catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, a, "--vram-mb")) {
+            vram_mb = cur.requireInt(u64) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, a, "--cache")) {
+            cache_path = cur.requireStr() catch return error.InvalidArguments;
         } else {
             return error.InvalidArguments;
         }
@@ -1697,14 +1698,7 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
 
     // Pass 2: Determinism check (resetCache + re-run identical 8 tokens)
     try model.resetCache();
-    var max_det_diff: f32 = 0.0;
-    for (test_toks, 0..) |tok, idx| {
-        const r = try model.stepOne(tok);
-        if (r.next_tok != out_toks_1[idx]) return error.AmdQwen4DeterminismMismatch;
-        const d = @abs(r.max_logit - out_vals_1[idx]);
-        if (!(d <= 1e-6)) return error.AmdQwen4DeterminismMismatch;
-        if (d > max_det_diff) max_det_diff = d;
-    }
+    const max_det_diff = try assertStepsMatchRef(&model, &test_toks, &out_toks_1, &out_vals_1, 1e-6, error.AmdQwen4DeterminismMismatch);
     std.debug.print("  [OK] resetCache determinism: 8/8 exact tokens, max_logit_diff={d:.6}\n", .{max_det_diff});
 
     // Pass 3: Live zero-recompile VRAM <-> GTT tier relocation on an ACTUAL routed expert of Layer 3!
@@ -1738,14 +1732,7 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
     }
 
     try model.resetCache();
-    var max_tier_diff: f32 = 0.0;
-    for (test_toks, 0..) |tok, idx| {
-        const r = try model.stepOne(tok);
-        if (r.next_tok != out_toks_1[idx]) return error.AmdQwen4TierParityMismatch;
-        const d = @abs(r.max_logit - out_vals_1[idx]);
-        if (!(d <= 1e-6)) return error.AmdQwen4TierParityMismatch;
-        if (d > max_tier_diff) max_tier_diff = d;
-    }
+    const max_tier_diff = try assertStepsMatchRef(&model, &test_toks, &out_toks_1, &out_vals_1, 1e-6, error.AmdQwen4TierParityMismatch);
     std.debug.print("  [OK] live zero-recompile tier switch (L3 expert {d}: {s} -> {s}): 8/8 exact, max_diff={d:.6}\n", .{
         target_exp,
         if (was_vram) "VRAM" else "GTT",
@@ -1768,12 +1755,7 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
     try model.relocateExpertTier(1, target_exp, was_vram);
     if (model.reloc_bufs.items.len != 0 or model.reloc_vram_bytes != 0) return error.AmdRelocLeak;
     try model.resetCache();
-    for (test_toks, 0..) |tok, idx| {
-        const r = try model.stepOne(tok);
-        if (r.next_tok != out_toks_1[idx] or !(@abs(r.max_logit - out_vals_1[idx]) <= 1e-6)) {
-            return error.AmdQwen4TierParityMismatch;
-        }
-    }
+    _ = try assertStepsMatchRef(&model, &test_toks, &out_toks_1, &out_vals_1, 1e-6, error.AmdQwen4TierParityMismatch);
     std.debug.print("  [OK] round-trip tier switch back (original slab reused, reloc_bufs=0): 8/8 exact\n", .{});
 
     // Pass 4: Asserting coverage of no-head prefill, PrefixSnapshot, zero-retention scrub, candidate fast path, and ring wrap!
@@ -1797,10 +1779,7 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
     } else |err| {
         if (err != error.LogitsInvalid) return err;
     }
-    for (test_toks[4..8], 4..) |tok, idx| {
-        const r = try model.stepOne(tok);
-        if (r.next_tok != out_toks_1[idx] or r.max_logit != out_vals_1[idx]) return error.AmdSnapshotParityMismatch;
-    }
+    _ = try assertStepsMatchRef(&model, test_toks[4..8], out_toks_1[4..8], out_vals_1[4..8], 0.0, error.AmdSnapshotParityMismatch);
     std.debug.print("  [OK] PrefixSnapshot capture/restore (pos=4 -> 8 -> 4 -> 8): 4/4 exact\n", .{});
 
     // resetCache MUST advance kv_gen and reject snapshots taken before reset!
@@ -1819,10 +1798,7 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
     } else |err| {
         if (err != error.InvalidSnapshot) return err;
     }
-    for (test_toks, 0..) |tok, idx| {
-        const r = try model.stepOne(tok);
-        if (r.next_tok != out_toks_1[idx] or r.max_logit != out_vals_1[idx]) return error.AmdScrubParityMismatch;
-    }
+    _ = try assertStepsMatchRef(&model, &test_toks, &out_toks_1, &out_vals_1, 0.0, error.AmdScrubParityMismatch);
     std.debug.print("  [OK] scrubSessionMemoryChecked + stale-snapshot guard: 8/8 exact\n", .{});
 
     // Candidate compaction fast path vs full-vocab BF16 fallback: exact identical FilteredDist!
@@ -1830,16 +1806,8 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
     model.setCandDelta(10.0);
     try model.resetCache();
     _ = try model.prefill(&test_toks);
-    const dist_fast = try model.buildDistForSlot(0, scfg, null);
-    model.setCandDelta(0.0);
-    const dist_full = try model.buildDistForSlot(0, scfg, null);
-    if (dist_fast.len != dist_full.len or dist_fast.len == 0) return error.AmdCandDistMismatch;
-    for (0..dist_fast.len) |ci| {
-        if (dist_fast.cands[ci].id != dist_full.cands[ci].id or @abs(dist_fast.cands[ci].val - dist_full.cands[ci].val) > 1e-6) {
-            return error.AmdCandDistMismatch;
-        }
-    }
-    std.debug.print("  [OK] cand_compact fast path vs full-vocab fallback: {d}/{d} exact distribution\n", .{ dist_fast.len, dist_full.len });
+    const dist_n = try assertCandDistMatchesFull(&model, 0, scfg, error.AmdCandDistMismatch);
+    std.debug.print("  [OK] cand_compact fast path vs full-vocab fallback: {d}/{d} exact distribution\n", .{ dist_n, dist_n });
 
     // Pass 4b: RDNA 4 WMMA Batched Prefill (S=64) parity vs exact S=1 token-by-token prefill + real speedup!
     var batch64_toks: [64]u32 = undefined;
@@ -1892,53 +1860,31 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
     }
 
     // 5a. Natural 1-submit fused MTP decode (32/32 exact greedy parity vs plain S=1!)
-    var mtp_gen: [N_MTP_GEN]u32 = undefined;
-    try model.resetCache();
-    const m_pre = try model.prefillForMtp(&test_toks);
-    if (m_pre.next_tok != plain_gen[0]) return error.AmdMtpPrefillMismatch;
-    mtp_gen[0] = m_pre.next_tok;
-    var m_anchor = m_pre.next_tok;
-    var m_draft = try model.mtpDraftInitial(m_anchor);
-    var m_cnt: usize = 1;
-    var m_accepts: usize = 0;
-    var m_rejects: usize = 0;
-    var m_rounds: usize = 0;
-    while (m_cnt < N_MTP_GEN) {
-        const pos0 = model.pos;
-        const vr = try model.stepVerifyAndDraft(m_anchor, m_draft);
-        m_rounds += 1;
-        if (vr.tok0 == m_draft) {
-            model.commitFastAccept(pos0);
-            m_accepts += 1;
-            mtp_gen[m_cnt] = m_draft;
-            m_cnt += 1;
-            if (m_cnt < N_MTP_GEN) {
-                mtp_gen[m_cnt] = vr.tok1;
-                m_cnt += 1;
-            }
-            m_anchor = vr.tok1;
-            m_draft = vr.spec_next_draft;
-        } else {
-            m_rejects += 1;
-            const bonus = vr.tok0;
-            mtp_gen[m_cnt] = bonus;
-            m_cnt += 1;
-            m_draft = try model.mtpRollbackAndDraft(pos0, bonus, m_cnt < N_MTP_GEN);
-            m_anchor = bonus;
-        }
-    }
+    const mtp_pass = try cli_args.runQwen4MtpLoop(
+        allocator,
+        &model,
+        &test_toks,
+        N_MTP_GEN,
+        qwen4_amd.EOS_TOKEN_ID,
+        tokenizer.TOK_IM_END,
+        true,
+        false,
+        false,
+    );
+    defer allocator.free(mtp_pass.toks);
+    if (mtp_pass.toks.len != N_MTP_GEN or mtp_pass.toks[0] != plain_gen[0]) return error.AmdMtpPrefillMismatch;
     for (0..N_MTP_GEN) |gi| {
-        if (mtp_gen[gi] != plain_gen[gi]) {
-            std.debug.print("  [FAIL] AMD MTP mismatch at token {d}: mtp={d} vs plain={d}\n", .{ gi, mtp_gen[gi], plain_gen[gi] });
+        if (mtp_pass.toks[gi] != plain_gen[gi]) {
+            std.debug.print("  [FAIL] AMD MTP mismatch at token {d}: mtp={d} vs plain={d}\n", .{ gi, mtp_pass.toks[gi], plain_gen[gi] });
             return error.AmdMtpParityMismatch;
         }
     }
     std.debug.print("  [OK] AMD 1-submit fused MTP vs S=1 plain: {d}/{d} exact parity ({d} rounds, {d} accept, {d} rollback)\n", .{
         N_MTP_GEN,
         N_MTP_GEN,
-        m_rounds,
-        m_accepts,
-        m_rejects,
+        mtp_pass.rounds,
+        mtp_pass.accepted,
+        mtp_pass.rollback_cnt,
     });
 
     // 5b. Forced ACCEPT + slot-1 buildDistForSlot + mtpRedraftSlot1 + forced REJECT rollback exercise!
@@ -1952,15 +1898,7 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
     const vr_acc = try model.stepVerifyAndDraft(plain_gen[0], plain_gen[1]);
     if (vr_acc.tok0 != plain_gen[1] or vr_acc.tok1 != plain_gen[2]) return error.AmdMtpAcceptParityMismatch;
     model.commitFastAccept(pos_a);
-    const dist_s1_fast = try model.buildDistForSlot(1, scfg, null);
-    model.setCandDelta(0.0);
-    const dist_s1_full = try model.buildDistForSlot(1, scfg, null);
-    if (dist_s1_fast.len != dist_s1_full.len or dist_s1_fast.len == 0) return error.AmdMtpSlot1DistMismatch;
-    for (0..dist_s1_fast.len) |ci| {
-        if (dist_s1_fast.cands[ci].id != dist_s1_full.cands[ci].id or @abs(dist_s1_fast.cands[ci].val - dist_s1_full.cands[ci].val) > 1e-6) {
-            return error.AmdMtpSlot1DistMismatch;
-        }
-    }
+    const dist_s1_n = try assertCandDistMatchesFull(&model, 1, scfg, error.AmdMtpSlot1DistMismatch);
     const redrafted = try model.mtpRedraftSlot1(pos_a + 1, plain_gen[2]);
     if (redrafted != vr_acc.spec_next_draft) return error.AmdMtpRedraftMismatch;
     // Now force a REJECT from bank=1 (testing bank 1 rollback!) and verify next token matches plain_gen[3..5]!
@@ -1986,8 +1924,8 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
         return error.AmdMtpColdDraftParityMismatch;
     }
     std.debug.print("  [OK] AMD MTP accept+slot1-dist+redraft+bank1-rollback: exact parity (slot1={d}/{d} cands, redraft={d}=={d}, rb_draft={d}=={d})\n", .{
-        dist_s1_fast.len,
-        dist_s1_full.len,
+        dist_s1_n,
+        dist_s1_n,
         redrafted,
         vr_acc.spec_next_draft,
         post_rb_draft,
@@ -2055,35 +1993,25 @@ pub fn cmdAmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
     var use_mtp = true;
     var no_think = true;
 
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--gpu")) {
-            if (i + 1 >= args.len) return error.InvalidArguments;
-            i += 1;
-            gpu_sel = args[i];
-        } else if (std.mem.eql(u8, args[i], "--prompt")) {
-            if (i + 1 >= args.len) return error.InvalidArguments;
-            i += 1;
-            prompt_text = args[i];
-        } else if (std.mem.eql(u8, args[i], "--max-tokens")) {
-            if (i + 1 >= args.len) return error.InvalidArguments;
-            i += 1;
-            max_tokens = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, args[i], "--max-ctx")) {
-            if (i + 1 >= args.len) return error.InvalidArguments;
-            i += 1;
-            max_ctx = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, args[i], "--vram-mb")) {
-            if (i + 1 >= args.len) return error.InvalidArguments;
-            i += 1;
-            vram_mb = try std.fmt.parseInt(u64, args[i], 10);
-        } else if (std.mem.eql(u8, args[i], "--mtp")) {
+    var cur = cli_args.ArgCursor{ .args = args[1..] };
+    while (cur.next()) |a| {
+        if (std.mem.eql(u8, a, "--gpu")) {
+            gpu_sel = cur.requireStr() catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, a, "--prompt")) {
+            prompt_text = cur.requireStr() catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, a, "--max-tokens")) {
+            max_tokens = try cur.requireInt(u32);
+        } else if (std.mem.eql(u8, a, "--max-ctx")) {
+            max_ctx = try cur.requireInt(u32);
+        } else if (std.mem.eql(u8, a, "--vram-mb")) {
+            vram_mb = try cur.requireInt(u64);
+        } else if (std.mem.eql(u8, a, "--mtp")) {
             use_mtp = true;
-        } else if (std.mem.eql(u8, args[i], "--no-mtp")) {
+        } else if (std.mem.eql(u8, a, "--no-mtp")) {
             use_mtp = false;
-        } else if (std.mem.eql(u8, args[i], "--no-think")) {
+        } else if (std.mem.eql(u8, a, "--no-think")) {
             no_think = true;
-        } else if (std.mem.eql(u8, args[i], "--think")) {
+        } else if (std.mem.eql(u8, a, "--think")) {
             no_think = false;
         } else {
             return error.InvalidArguments;
@@ -2093,15 +2021,8 @@ pub fn cmdAmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
     var tk = try tokenizer.Tokenizer.initFromDir(allocator, model_dir);
     defer tk.deinit();
 
-    var json_buf: std.ArrayList(u8) = .empty;
-    defer json_buf.deinit(allocator);
-    try json_buf.appendSlice(allocator, "[{\"role\":\"user\",\"content\":");
-    try chat_template.appendJsonString(&json_buf, allocator, prompt_text);
-    try json_buf.appendSlice(allocator, "}]");
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_buf.items, .{});
-    defer parsed.deinit();
-    const rendered = try chat_template.renderChatPrompt(allocator, &tk, parsed.value, null, !no_think, if (no_think) "none" else null, false, true);
-    defer allocator.free(rendered.ids);
+    const rendered_ids = try cli_args.buildQwen4UserPromptIds(allocator, &tk, prompt_text, no_think);
+    defer allocator.free(rendered_ids);
 
     var dev = try amd_kfd.KfdDevice.init(gpu_sel);
     errdefer dev.deinit();
@@ -2137,105 +2058,59 @@ pub fn cmdAmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         model.store.gtt_experts,
     });
 
-    const t_pre0 = nowNs();
-    const first = if (use_mtp and model.mtp != null) try model.prefillForMtp(rendered.ids) else try model.prefill(rendered.ids);
-    const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
-
-    var gen_toks: std.ArrayListUnmanaged(u32) = .empty;
-    defer gen_toks.deinit(allocator);
-    try gen_toks.append(allocator, first.next_tok);
-
-    var cur_tok = first.next_tok;
-    const t_dec0 = nowNs();
+    var pre_ms: f64 = 0;
+    var dec_ms: f64 = 0;
     var dec_cnt: usize = 0;
-    var mtp_accepts: usize = 0;
-    var mtp_rounds: usize = 0;
-    var init_draft_ns: u64 = 0;
-    var verify_first_ns: u64 = 0;
-    var verify_warm_ns: u64 = 0;
-    var verify_warm_cnt: usize = 0;
-    var rollback_ns: u64 = 0;
-    var rollback_cnt: usize = 0;
+    var mtp_st: ?cli_args.Qwen4MtpStats = null;
+    var plain_toks: std.ArrayListUnmanaged(u32) = .empty;
+    defer plain_toks.deinit(allocator);
+    defer if (mtp_st) |s| allocator.free(s.toks);
+
     if (use_mtp and model.mtp != null) {
-        if (cur_tok != qwen4_amd.EOS_TOKEN_ID and cur_tok != tokenizer.TOK_IM_END and max_tokens > 1) {
-            const td0 = nowNs();
-            var cur_draft = try model.mtpDraftInitial(cur_tok);
-            init_draft_ns = nowNs() - td0;
-            while (gen_toks.items.len < max_tokens) {
-                if (cur_tok == qwen4_amd.EOS_TOKEN_ID or cur_tok == tokenizer.TOK_IM_END) break;
-                if (model.pos + 2 > model.max_ctx or model.mtp_pos + 2 > model.max_ctx) {
-                    if (model.pos >= model.max_ctx) break;
-                    const r = try model.stepOne(cur_tok);
-                    cur_tok = r.next_tok;
-                    try gen_toks.append(allocator, cur_tok);
-                    dec_cnt += 1;
-                    break;
-                }
-                const pos0 = model.pos;
-                const tv0 = nowNs();
-                const vr = try model.stepVerifyAndDraft(cur_tok, cur_draft);
-                const tv_dt = nowNs() - tv0;
-                if (mtp_rounds == 0) {
-                    verify_first_ns = tv_dt;
-                } else {
-                    verify_warm_ns += tv_dt;
-                    verify_warm_cnt += 1;
-                }
-                mtp_rounds += 1;
-                if (vr.tok0 == cur_draft) {
-                    model.commitFastAccept(pos0);
-                    mtp_accepts += 1;
-                    try gen_toks.append(allocator, cur_draft);
-                    dec_cnt += 1;
-                    if (cur_draft == qwen4_amd.EOS_TOKEN_ID or cur_draft == tokenizer.TOK_IM_END) break;
-                    if (gen_toks.items.len < max_tokens) {
-                        try gen_toks.append(allocator, vr.tok1);
-                        dec_cnt += 1;
-                    }
-                    cur_tok = vr.tok1;
-                    cur_draft = vr.spec_next_draft;
-                } else {
-                    const bonus = vr.tok0;
-                    try gen_toks.append(allocator, bonus);
-                    dec_cnt += 1;
-                    const want_more = gen_toks.items.len < max_tokens and bonus != qwen4_amd.EOS_TOKEN_ID and bonus != tokenizer.TOK_IM_END;
-                    const tr0 = nowNs();
-                    cur_draft = try model.mtpRollbackAndDraft(pos0, bonus, want_more);
-                    rollback_ns += nowNs() - tr0;
-                    rollback_cnt += 1;
-                    cur_tok = bonus;
-                }
-            }
-        }
+        const s = try cli_args.runQwen4MtpLoop(
+            allocator,
+            &model,
+            rendered_ids,
+            max_tokens,
+            qwen4_amd.EOS_TOKEN_ID,
+            tokenizer.TOK_IM_END,
+            false,
+            false,
+            true,
+        );
+        pre_ms = s.prefill_ms;
+        dec_ms = s.decode_ms;
+        dec_cnt = s.decode_toks;
+        mtp_st = s;
     } else {
+        const t_pre0 = nowNs();
+        const first = try model.prefill(rendered_ids);
+        pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+        try plain_toks.append(allocator, first.next_tok);
+        var cur_tok = first.next_tok;
+        const t_dec0 = nowNs();
         var step: u32 = 1;
         while (step < max_tokens) : (step += 1) {
             if (cur_tok == qwen4_amd.EOS_TOKEN_ID or cur_tok == tokenizer.TOK_IM_END) break;
             const r = try model.stepOne(cur_tok);
             cur_tok = r.next_tok;
-            try gen_toks.append(allocator, cur_tok);
+            try plain_toks.append(allocator, cur_tok);
             dec_cnt += 1;
         }
+        dec_ms = @as(f64, @floatFromInt(nowNs() - t_dec0)) / 1e6;
     }
-    const dec_ms = @as(f64, @floatFromInt(nowNs() - t_dec0)) / 1e6;
 
-    var dec: tokenizer.StreamDecoder = .{};
-    var out_txt: std.ArrayList(u8) = .empty;
-    defer out_txt.deinit(allocator);
-    for (gen_toks.items) |t| {
-        if (t == qwen4_amd.EOS_TOKEN_ID or t == tokenizer.TOK_IM_END) break;
-        dec.pushBytes(tk.tokenBytes(t), &out_txt, allocator) catch continue;
-    }
-    std.debug.print("  output: {s}\n", .{out_txt.items});
+    const out_slice: []const u32 = if (mtp_st) |s| s.toks else plain_toks.items;
+    cli_args.printDecodedTokens(allocator, &tk, out_slice, qwen4_amd.EOS_TOKEN_ID, tokenizer.TOK_IM_END, "  output: ");
     std.debug.print("  prefill: {d} tok in {d:.1} ms ({d:.1} tok/s) | decode: {d} tok in {d:.1} ms ({d:.2} tok/s) | mtp_accept={d}/{d}\n", .{
-        rendered.ids.len,
+        rendered_ids.len,
         pre_ms,
-        @as(f64, @floatFromInt(rendered.ids.len)) * 1000.0 / @max(pre_ms, 0.001),
+        @as(f64, @floatFromInt(rendered_ids.len)) * 1000.0 / @max(pre_ms, 0.001),
         dec_cnt,
         dec_ms,
         if (dec_cnt > 0) @as(f64, @floatFromInt(dec_cnt)) * 1000.0 / @max(dec_ms, 0.001) else 0.0,
-        mtp_accepts,
-        mtp_rounds,
+        if (mtp_st) |s| s.accepted else 0,
+        if (mtp_st) |s| s.rounds else 0,
     });
     if (model.store.hot_pool.enabled) {
         const tot_h = model.store.hot_pool.vram_hits + model.store.hot_pool.gtt_hits;
@@ -2252,15 +2127,18 @@ pub fn cmdAmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
             @as(f64, @floatFromInt(model.store.hot_pool.decode_promo_ns)) / 1e6,
         });
     }
-    if (use_mtp and mtp_rounds > 0) {
-        std.debug.print("  mtp breakdown: init_draft={d:.1}ms | verify_first={d:.1}ms | verify_warm={d:.1}ms/rd ({d} rds) | rollback={d:.1}ms/rb ({d} rbs)\n", .{
-            @as(f64, @floatFromInt(init_draft_ns)) / 1e6,
-            @as(f64, @floatFromInt(verify_first_ns)) / 1e6,
-            if (verify_warm_cnt > 0) @as(f64, @floatFromInt(verify_warm_ns)) / (@as(f64, @floatFromInt(verify_warm_cnt)) * 1e6) else 0.0,
-            verify_warm_cnt,
-            if (rollback_cnt > 0) @as(f64, @floatFromInt(rollback_ns)) / (@as(f64, @floatFromInt(rollback_cnt)) * 1e6) else 0.0,
-            rollback_cnt,
-        });
+    if (mtp_st) |s| {
+        if (s.rounds > 0) {
+            const rb_only_ms = s.rollback_ms - (@as(f64, @floatFromInt(s.init_draft_ns)) / 1e6);
+            std.debug.print("  mtp breakdown: init_draft={d:.1}ms | verify_first={d:.1}ms | verify_warm={d:.1}ms/rd ({d} rds) | rollback={d:.1}ms/rb ({d} rbs)\n", .{
+                @as(f64, @floatFromInt(s.init_draft_ns)) / 1e6,
+                @as(f64, @floatFromInt(s.verify_first_ns)) / 1e6,
+                if (s.verify_warm_cnt > 0) @as(f64, @floatFromInt(s.verify_warm_ns)) / (@as(f64, @floatFromInt(s.verify_warm_cnt)) * 1e6) else 0.0,
+                s.verify_warm_cnt,
+                if (s.rollback_cnt > 0) rb_only_ms / @as(f64, @floatFromInt(s.rollback_cnt)) else 0.0,
+                s.rollback_cnt,
+            });
+        }
     }
 
     try model.deinitChecked();

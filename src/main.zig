@@ -16,7 +16,6 @@ const mistral5_cli = @import("mistral5_cli.zig");
 const server = @import("server.zig");
 const amd_cli = @import("amd_cli.zig");
 const agx_cli = @import("agx_cli.zig");
-const agx_ane_gate1 = @import("agx_ane_gate1.zig");
 const tako_cache = @import("pack/tako_cache.zig");
 const cpu_moe = @import("kernels/cpu/moe_q4_simd.zig");
 
@@ -426,16 +425,6 @@ pub fn main(init: std.process.Init) !void {
         try agx_cli.cmdAgxM5KernelTest(allocator, args[2..]);
         return;
     }
-    if (std.mem.eql(u8, cmd, "agx-ane-gate1")) {
-        if (args.len < 4) {
-            std.debug.print("Usage: tako agx-ane-gate1 <model_dir> <anec_tmpl_dir> [iters=30] [uma_mb=4096]\n", .{});
-            return;
-        }
-        const iters: usize = if (args.len >= 5) try std.fmt.parseInt(usize, args[4], 10) else 30;
-        const uma_mb: u64 = if (args.len >= 6) try std.fmt.parseInt(u64, args[5], 10) else 4096;
-        try agx_ane_gate1.cmdAgxAneGate1(allocator, args[2], args[3], iters, uma_mb);
-        return;
-    }
     if (std.mem.eql(u8, cmd, "agx-m5-bench")) {
         try agx_cli.cmdAgxM5Bench(allocator, args[2..]);
         return;
@@ -541,6 +530,7 @@ test {
     _ = hal;
     _ = nv_abi;
     _ = server;
+    _ = @import("cli_args.zig");
     _ = @import("tokenizer.zig");
     _ = @import("mistral_chat_template.zig");
     _ = @import("sampler.zig");

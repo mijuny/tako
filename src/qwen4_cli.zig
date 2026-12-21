@@ -8,70 +8,48 @@
 //!   - `--verify-parity` (`qwen4-mtp`: proves bit-exact `qwen4-mtp == qwen4-gen`!)
 
 const std = @import("std");
-const linux = std.os.linux;
-const hal = @import("hal/device.zig");
 const qwen4 = @import("models/qwen4_nv.zig");
 const tokenizer = @import("tokenizer.zig");
-const chat_template = @import("chat_template.zig");
+const cli_args = @import("cli_args.zig");
 
-fn nowNs() u64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-}
+const nowNs = cli_args.nowNs;
+const buildPromptIds = cli_args.buildQwen4UserPromptIds;
 
-fn parseCsvIds(allocator: std.mem.Allocator, csv: []const u8) ![]u32 {
-    var out: std.ArrayListUnmanaged(u32) = .empty;
-    errdefer out.deinit(allocator);
-    var it = std.mem.splitScalar(u8, csv, ',');
-    while (it.next()) |tok_s| {
-        const trimmed = std.mem.trim(u8, tok_s, " \t\r\n");
-        if (trimmed.len == 0) continue;
-        const id = try std.fmt.parseInt(u32, trimmed, 10);
-        if (id >= qwen4.VOCAB) return error.InvalidTokenId;
-        try out.append(allocator, id);
+const Qwen4CommonFlags = struct {
+    gpu_sel: ?[]const u8 = null,
+    ids_csv: ?[]const u8 = null,
+    prompt_text: ?[]const u8 = null,
+    max_tokens: u32 = 128,
+    max_ctx: u32 = 4096,
+    kv_q8: bool = true,
+    no_think: bool = false,
+
+    fn consume(self: *Qwen4CommonFlags, cur: *cli_args.ArgCursor, a: []const u8) !bool {
+        if (std.mem.eql(u8, a, "--gpu")) {
+            self.gpu_sel = try cur.requireStr();
+        } else if (std.mem.eql(u8, a, "--ids")) {
+            self.ids_csv = try cur.requireStr();
+        } else if (std.mem.eql(u8, a, "--prompt")) {
+            self.prompt_text = try cur.requireStr();
+        } else if (std.mem.eql(u8, a, "--tokens")) {
+            self.max_tokens = try cur.requireInt(u32);
+        } else if (std.mem.eql(u8, a, "--max-ctx")) {
+            self.max_ctx = try cur.requireInt(u32);
+        } else if (std.mem.eql(u8, a, "--kv-q8")) {
+            self.kv_q8 = true;
+        } else if (std.mem.eql(u8, a, "--kv-bf16")) {
+            self.kv_q8 = false;
+        } else if (std.mem.eql(u8, a, "--no-think")) {
+            self.no_think = true;
+        } else {
+            return false;
+        }
+        return true;
     }
-    if (out.items.len == 0) return error.EmptyPrompt;
-    return out.toOwnedSlice(allocator);
-}
-
-fn buildPromptIds(
-    allocator: std.mem.Allocator,
-    tk: *const tokenizer.Tokenizer,
-    user_msg: []const u8,
-    no_think: bool,
-) ![]u32 {
-    var json_buf: std.ArrayList(u8) = .empty;
-    defer json_buf.deinit(allocator);
-    try json_buf.appendSlice(allocator, "[{\"role\":\"user\",\"content\":");
-    try chat_template.appendJsonString(&json_buf, allocator, user_msg);
-    try json_buf.appendSlice(allocator, "}]");
-
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_buf.items, .{});
-    defer parsed.deinit();
-
-    const rendered = try chat_template.renderChatPrompt(
-        allocator,
-        tk,
-        parsed.value,
-        null,
-        !no_think,
-        if (no_think) "none" else null,
-        false,
-        true,
-    );
-    return rendered.ids;
-}
+};
 
 fn printDecodedText(allocator: std.mem.Allocator, tk: *const tokenizer.Tokenizer, toks: []const u32) void {
-    var dec: tokenizer.StreamDecoder = .{};
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    for (toks) |t| {
-        if (t == qwen4.EOS_TOKEN_ID or t == tokenizer.TOK_IM_END) break;
-        dec.pushBytes(tk.tokenBytes(t), &out, allocator) catch continue;
-    }
-    std.debug.print("{s}\n", .{out.items});
+    cli_args.printDecodedTokens(allocator, tk, toks, qwen4.EOS_TOKEN_ID, tokenizer.TOK_IM_END, "");
 }
 
 const RunStats = struct {
@@ -132,116 +110,24 @@ fn runGeneration(
     };
 }
 
-const MtpRunStats = struct {
-    toks: []u32,
-    prefill_ms: f64,
-    decode_ms: f64,
-    decode_toks: usize,
-    rounds: u32,
-    accepted: u32,
-    verify_ms: f64,
-    rollback_ms: f64,
-    dispatches: u32,
-};
-
 fn runMtpGeneration(
     allocator: std.mem.Allocator,
     model: *qwen4.Qwen4Nv,
     prompt_ids: []const u32,
     max_tokens: u32,
     trace_imm: bool,
-) !MtpRunStats {
-    try model.resetCache();
-
-    if (prompt_ids.len == 0) return error.EmptyPrompt;
-    if (prompt_ids.len > model.max_ctx) return error.ContextFull;
-    const rem_ctx: usize = @as(usize, model.max_ctx) - prompt_ids.len;
-    const bounded_max: usize = @min(@as(usize, max_tokens), rem_ctx + 1);
-
-    var gen_toks: std.ArrayListUnmanaged(u32) = .empty;
-    errdefer gen_toks.deinit(allocator);
-    try gen_toks.ensureTotalCapacity(allocator, bounded_max);
-
-    const t_pre0 = nowNs();
-    const first = try model.prefillForMtp(prompt_ids);
-    const t_pre1 = nowNs();
-    const prefill_ms = @as(f64, @floatFromInt(t_pre1 - t_pre0)) / 1e6;
-
-    var anchor = first.next_tok;
-    if (bounded_max > 0) gen_toks.appendAssumeCapacity(anchor);
-
-    var rounds: u32 = 0;
-    var accepted: u32 = 0;
-    var verify_ns: u64 = 0;
-    var rollback_ns: u64 = 0;
-    var dispatches = first.dispatches;
-
-    const t_dec0 = nowNs();
-    if (gen_toks.items.len < bounded_max and anchor != qwen4.EOS_TOKEN_ID and anchor != tokenizer.TOK_IM_END) {
-        const td0 = nowNs();
-        var cur_draft = model.mtpDraftInitial(anchor) catch |e| {
-            std.debug.print("  [MTP FAIL] mtpDraftInitial failed: {s}\n", .{@errorName(e)});
-            return e;
-        };
-        rollback_ns += nowNs() - td0;
-
-        while (gen_toks.items.len < bounded_max) {
-            if (anchor == qwen4.EOS_TOKEN_ID or anchor == tokenizer.TOK_IM_END) break;
-            // Fall back to plain S=1 if only 1 token remains in context!
-            if (model.pos + 2 > model.max_ctx or model.mtp_pos + 2 > model.max_ctx) {
-                if (model.pos >= model.max_ctx) break;
-                const r = try model.stepOne(anchor, .flat);
-                anchor = r.next_tok;
-                gen_toks.appendAssumeCapacity(anchor);
-                break;
-            }
-
-            const pos0 = model.pos;
-            const tv0 = nowNs();
-            const vr = model.stepVerifyAndDraftMode(anchor, cur_draft, trace_imm) catch |e| {
-                std.debug.print("  [MTP FAIL] stepVerifyAndDraft(pos0={d}, anchor={d}, draft={d}) failed: {s}\n", .{ pos0, anchor, cur_draft, @errorName(e) });
-                return e;
-            };
-            verify_ns += nowNs() - tv0;
-            dispatches = vr.dispatches;
-            rounds += 1;
-
-            if (vr.tok0 == cur_draft) {
-                accepted += 1;
-                model.commitFastAccept(pos0);
-                gen_toks.appendAssumeCapacity(cur_draft);
-                if (cur_draft == qwen4.EOS_TOKEN_ID or cur_draft == tokenizer.TOK_IM_END) break;
-                if (gen_toks.items.len < bounded_max) {
-                    gen_toks.appendAssumeCapacity(vr.tok1);
-                }
-                anchor = vr.tok1;
-                cur_draft = vr.spec_next_draft;
-            } else {
-                const bonus = vr.tok0;
-                gen_toks.appendAssumeCapacity(bonus);
-                anchor = bonus;
-                const need_more = (gen_toks.items.len < bounded_max) and
-                    (bonus != qwen4.EOS_TOKEN_ID and bonus != tokenizer.TOK_IM_END);
-                const tr0 = nowNs();
-                cur_draft = try model.mtpRollbackAndDraft(pos0, bonus, need_more);
-                rollback_ns += nowNs() - tr0;
-            }
-        }
-    }
-    const t_dec1 = nowNs();
-    const decode_toks = if (gen_toks.items.len > 1) gen_toks.items.len - 1 else 0;
-
-    return .{
-        .toks = try gen_toks.toOwnedSlice(allocator),
-        .prefill_ms = prefill_ms,
-        .decode_ms = @as(f64, @floatFromInt(t_dec1 - t_dec0)) / 1e6,
-        .decode_toks = decode_toks,
-        .rounds = rounds,
-        .accepted = accepted,
-        .verify_ms = @as(f64, @floatFromInt(verify_ns)) / 1e6,
-        .rollback_ms = @as(f64, @floatFromInt(rollback_ns)) / 1e6,
-        .dispatches = dispatches,
-    };
+) !cli_args.Qwen4MtpStats {
+    return cli_args.runQwen4MtpLoop(
+        allocator,
+        model,
+        prompt_ids,
+        max_tokens,
+        qwen4.EOS_TOKEN_ID,
+        tokenizer.TOK_IM_END,
+        true,
+        trace_imm,
+        true,
+    );
 }
 
 pub fn cmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
@@ -256,75 +142,36 @@ pub fn cmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
     }
 
     const model_dir: []const u8 = args[0];
-    var gpu_sel: ?[]const u8 = null;
-    var ids_csv: ?[]const u8 = null;
-    var prompt_text: ?[]const u8 = null;
-    var max_tokens: u32 = 128;
-    var max_ctx: u32 = 4096;
+    var common: Qwen4CommonFlags = .{};
     var mode_str: []const u8 = "flat";
-    var kv_q8 = true;
-    var no_think = false;
     var cache_path: ?[]const u8 = null;
     var vram_budget_mb: u64 = 0;
     var hybrid_moe = false;
     var cpu_threads: usize = 0;
     var enable_dma_promote = true;
 
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.eql(u8, a, "--gpu")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            gpu_sel = args[i];
-        } else if (std.mem.eql(u8, a, "--ids")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            ids_csv = args[i];
-        } else if (std.mem.eql(u8, a, "--prompt")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            prompt_text = args[i];
-        } else if (std.mem.eql(u8, a, "--tokens")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            max_tokens = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, a, "--max-ctx")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            max_ctx = try std.fmt.parseInt(u32, args[i], 10);
+    var cur = cli_args.ArgCursor{ .args = args[1..] };
+    while (cur.next()) |a| {
+        if (try common.consume(&cur, a)) {
+            continue;
         } else if (std.mem.eql(u8, a, "--mode")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            mode_str = args[i];
+            mode_str = try cur.requireStr();
         } else if (std.mem.eql(u8, a, "--cache")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            cache_path = args[i];
+            cache_path = try cur.requireStr();
         } else if (std.mem.eql(u8, a, "--vram-mb")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            vram_budget_mb = try std.fmt.parseInt(u64, args[i], 10);
+            vram_budget_mb = try cur.requireInt(u64);
         } else if (std.mem.eql(u8, a, "--hybrid-moe")) {
             hybrid_moe = true;
         } else if (std.mem.eql(u8, a, "--cpu-threads")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            cpu_threads = try std.fmt.parseInt(usize, args[i], 10);
+            cpu_threads = try cur.requireInt(usize);
         } else if (std.mem.eql(u8, a, "--no-dma-promote")) {
             enable_dma_promote = false;
-        } else if (std.mem.eql(u8, a, "--kv-q8")) {
-            kv_q8 = true;
-        } else if (std.mem.eql(u8, a, "--kv-bf16")) {
-            kv_q8 = false;
-        } else if (std.mem.eql(u8, a, "--no-think")) {
-            no_think = true;
         } else {
             std.debug.print("unexpected argument: {s}\n", .{a});
             return error.UnexpectedArgument;
         }
     }
-    if (ids_csv != null and prompt_text != null) return error.AmbiguousPromptArgs;
+    if (common.ids_csv != null and common.prompt_text != null) return error.AmbiguousPromptArgs;
 
     const compare_all = std.mem.eql(u8, mode_str, "compare");
     const single_mode: qwen4.ExecMode = if (std.mem.eql(u8, mode_str, "chained"))
@@ -340,44 +187,37 @@ pub fn cmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
         return error.InvalidMode;
     };
 
-    var tok_loaded = false;
-    var tk: tokenizer.Tokenizer = undefined;
-    if (tokenizer.Tokenizer.initFromDir(allocator, model_dir)) |loaded_tk| {
-        tk = loaded_tk;
-        tok_loaded = true;
-    } else |err| {
-        if (prompt_text != null or ids_csv == null) return err;
-    }
-    defer if (tok_loaded) tk.deinit();
+    var prompt_bundle = try cli_args.Qwen4PromptBundle.load(
+        allocator,
+        model_dir,
+        common.ids_csv,
+        common.prompt_text,
+        "Explain quantum entanglement in three sentences.",
+        common.no_think,
+        qwen4.VOCAB,
+    );
+    defer prompt_bundle.deinit(allocator);
+    const prompt_ids = prompt_bundle.prompt_ids;
 
-    const prompt_ids = if (ids_csv) |csv|
-        try parseCsvIds(allocator, csv)
-    else
-        try buildPromptIds(allocator, &tk, prompt_text orelse "Explain quantum entanglement in three sentences.", no_think);
-    defer allocator.free(prompt_ids);
-
-    var dev: hal.Device = .{};
-    try dev.initNvidiaInPlace(gpu_sel);
-    errdefer dev.deinit();
-    try dev.initComputeEngine(256);
-    const boosted = dev.enablePerfBoost();
-    const free_before = try dev.queryFreeVram();
+    var sess: cli_args.NvCliSession = .{};
+    try sess.initInPlace(common.gpu_sel, 256);
+    errdefer sess.deinit();
 
     std.debug.print("tako qwen4-gen on {s} (isa={s}, QMD=V0{d}.00, KV={s}, perf_boost={}, prompt_toks={d}, max_toks={d})\n", .{
-        dev.caps.name(),
-        @tagName(dev.caps.isa),
-        dev.nv.rm.classes.qmd_version,
-        if (kv_q8) "Q8_0" else "BF16",
-        boosted,
+        sess.dev.caps.name(),
+        @tagName(sess.dev.caps.isa),
+        sess.dev.nv.rm.classes.qmd_version,
+        if (common.kv_q8) "Q8_0" else "BF16",
+        sess.boosted,
         prompt_ids.len,
-        max_tokens,
+        common.max_tokens,
     });
 
     {
         const t_load0 = nowNs();
-        var model = try qwen4.Qwen4Nv.initWithOptions(allocator, &dev, model_dir, .{
-            .max_ctx = max_ctx,
-            .kv_q8 = kv_q8,
+        var model = try qwen4.Qwen4Nv.initWithOptions(allocator, &sess.dev, model_dir, .{
+            .max_ctx = common.max_ctx,
+            .kv_q8 = common.kv_q8,
             .load_mtp = false,
             .skip_ple_madvise = true,
             .cache_path = cache_path,
@@ -391,21 +231,21 @@ pub fn cmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
         const t_load1 = nowNs();
         std.debug.print("  Model init: {d:.2} s (VRAM free after load={d} MiB)\n", .{
             @as(f64, @floatFromInt(t_load1 - t_load0)) / 1e9,
-            (try dev.queryFreeVram()) / (1024 * 1024),
+            (try sess.dev.queryFreeVram()) / (1024 * 1024),
         });
 
         if (compare_all) {
-            const ref = try runGeneration(allocator, &model, prompt_ids, max_tokens, .immediate);
+            const ref = try runGeneration(allocator, &model, prompt_ids, common.max_tokens, .immediate);
             defer allocator.free(ref.toks);
-            const fl = try runGeneration(allocator, &model, prompt_ids, max_tokens, .flat);
+            const fl = try runGeneration(allocator, &model, prompt_ids, common.max_tokens, .flat);
             defer allocator.free(fl.toks);
-            const ch = try runGeneration(allocator, &model, prompt_ids, max_tokens, .chained);
+            const ch = try runGeneration(allocator, &model, prompt_ids, common.max_tokens, .chained);
             defer allocator.free(ch.toks);
 
             const flat_exact = std.mem.eql(u32, ref.toks, fl.toks);
             const chain_exact = std.mem.eql(u32, ref.toks, ch.toks);
 
-            if (tok_loaded) printDecodedText(allocator, &tk, fl.toks);
+            if (prompt_bundle.tok_loaded) printDecodedText(allocator, &prompt_bundle.tk, fl.toks);
 
             const imm_tps = if (ref.decode_ms > 0) @as(f64, @floatFromInt(ref.decode_toks)) * 1000.0 / ref.decode_ms else 0;
             const flat_tps = if (fl.decode_ms > 0) @as(f64, @floatFromInt(fl.decode_toks)) * 1000.0 / fl.decode_ms else 0;
@@ -418,9 +258,9 @@ pub fn cmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
 
             if (!flat_exact or !chain_exact) return error.ModeParityMismatch;
         } else {
-            const st = try runGeneration(allocator, &model, prompt_ids, max_tokens, single_mode);
+            const st = try runGeneration(allocator, &model, prompt_ids, common.max_tokens, single_mode);
             defer allocator.free(st.toks);
-            if (tok_loaded) printDecodedText(allocator, &tk, st.toks);
+            if (prompt_bundle.tok_loaded) printDecodedText(allocator, &prompt_bundle.tk, st.toks);
 
             const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.decode_toks)) * 1000.0 / st.decode_ms else 0;
             const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(prompt_ids.len)) * 1000.0 / st.prefill_ms else 0;
@@ -454,13 +294,7 @@ pub fn cmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
         try model.deinitChecked();
     }
 
-    const free_after = try dev.queryFreeVram();
-    std.debug.print("  VRAM free before={d} MiB, after={d} MiB, active_allocs={d}\n", .{
-        free_before / (1024 * 1024),
-        free_after / (1024 * 1024),
-        dev.nv.mem.active_allocations,
-    });
-    try dev.deinitChecked();
+    try sess.finishChecked(null);
 }
 
 fn makeRealPromptTokens(allocator: std.mem.Allocator, tk: *const tokenizer.Tokenizer, target_len: usize) ![]u32 {
@@ -504,6 +338,34 @@ fn runS1RefPrefill(model: *qwen4.Qwen4Nv, ids: []const u32) !qwen4.StepResult {
     return last;
 }
 
+fn benchPrefillPass(
+    model: *qwen4.Qwen4Nv,
+    bench_ids: []const u32,
+    iters: u32,
+    use_mtp: bool,
+) !void {
+    const tag = if (use_mtp) "mtp  " else "plain";
+    const best_tag = if (use_mtp) "MTP  " else "Plain";
+    var best_ms: f64 = 1e18;
+    for (0..iters) |it| {
+        try model.resetCache();
+        const t0 = nowNs();
+        const r = if (use_mtp) try model.prefillForMtp(bench_ids) else try model.prefill(bench_ids, .flat);
+        const ms = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+        const tps = @as(f64, @floatFromInt(bench_ids.len)) * 1000.0 / ms;
+        if (ms < best_ms) best_ms = ms;
+        std.debug.print("  [{s} it={d}] S={d} in {d:.2} ms ({d:.1} tok/s) next_tok={d} max_logit={d:.4}\n", .{
+            tag, it, bench_ids.len, ms, tps, r.next_tok, r.max_logit,
+        });
+    }
+    std.debug.print("  => {s} BEST : S={d} in {d:.2} ms ({d:.1} tok/s)\n", .{
+        best_tag,
+        bench_ids.len,
+        best_ms,
+        @as(f64, @floatFromInt(bench_ids.len)) * 1000.0 / best_ms,
+    });
+}
+
 pub fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (args.len < 1) {
         std.debug.print(
@@ -524,25 +386,16 @@ pub fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, args: []const [:0]cons
     var bench_mtp = false;
     var do_verify = false;
 
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
+    var cur = cli_args.ArgCursor{ .args = args[1..] };
+    while (cur.next()) |a| {
         if (std.mem.eql(u8, a, "--gpu")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            gpu_sel = args[i];
+            gpu_sel = try cur.requireStr();
         } else if (std.mem.eql(u8, a, "--tokens")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            prompt_tokens = try std.fmt.parseInt(u32, args[i], 10);
+            prompt_tokens = try cur.requireInt(u32);
         } else if (std.mem.eql(u8, a, "--iters")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            iters = try std.fmt.parseInt(u32, args[i], 10);
+            iters = try cur.requireInt(u32);
         } else if (std.mem.eql(u8, a, "--max-ctx")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            max_ctx = try std.fmt.parseInt(u32, args[i], 10);
+            max_ctx = try cur.requireInt(u32);
         } else if (std.mem.eql(u8, a, "--kv-q8")) {
             kv_q8 = true;
         } else if (std.mem.eql(u8, a, "--kv-bf16")) {
@@ -577,18 +430,15 @@ pub fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, args: []const [:0]cons
     const verify_1024: ?[]u32 = if (do_verify and bench_mtp) try makeRealPromptTokens(allocator, &tk, 1024) else null;
     defer if (verify_1024) |v| allocator.free(v);
 
-    var dev: hal.Device = .{};
-    try dev.initNvidiaInPlace(gpu_sel);
-    errdefer dev.deinit();
-    try dev.initComputeEngine(256);
-    const boosted = dev.enablePerfBoost();
-    const free_before = try dev.queryFreeVram();
+    var sess: cli_args.NvCliSession = .{};
+    try sess.initInPlace(gpu_sel, 256);
+    errdefer sess.deinit();
 
     std.debug.print("tako qwen4-prefill-bench on {s} (isa={s}, KV={s}, perf_boost={}, S={d}, iters={d}, mtp={}, verify={})\n", .{
-        dev.caps.name(),
-        @tagName(dev.caps.isa),
+        sess.dev.caps.name(),
+        @tagName(sess.dev.caps.isa),
         if (kv_q8) "Q8_0" else "BF16",
-        boosted,
+        sess.boosted,
         prompt_tokens,
         iters,
         bench_mtp,
@@ -596,7 +446,7 @@ pub fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, args: []const [:0]cons
     });
 
     {
-        var model = try qwen4.Qwen4Nv.initWithOptions(allocator, &dev, model_dir, .{
+        var model = try qwen4.Qwen4Nv.initWithOptions(allocator, &sess.dev, model_dir, .{
             .max_ctx = max_ctx,
             .kv_q8 = kv_q8,
             .load_mtp = bench_mtp,
@@ -605,51 +455,8 @@ pub fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, args: []const [:0]cons
         var model_cleaned = false;
         errdefer if (!model_cleaned) model.deinit();
 
-        // 1. Plain prefill benchmark
-        var best_ms: f64 = 1e18;
-        var last_tok: u32 = 0;
-        var last_logit: f32 = 0;
-        for (0..iters) |it| {
-            try model.resetCache();
-            const t0 = nowNs();
-            const r = try model.prefill(bench_ids, .flat);
-            const t1 = nowNs();
-            const ms = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
-            const tps = @as(f64, @floatFromInt(prompt_tokens)) * 1000.0 / ms;
-            if (ms < best_ms) best_ms = ms;
-            last_tok = r.next_tok;
-            last_logit = r.max_logit;
-            std.debug.print("  [plain it={d}] S={d} in {d:.2} ms ({d:.1} tok/s) next_tok={d} max_logit={d:.4}\n", .{
-                it, prompt_tokens, ms, tps, r.next_tok, r.max_logit,
-            });
-        }
-        std.debug.print("  => Plain BEST : S={d} in {d:.2} ms ({d:.1} tok/s)\n", .{
-            prompt_tokens,
-            best_ms,
-            @as(f64, @floatFromInt(prompt_tokens)) * 1000.0 / best_ms,
-        });
-
-        // 2. MTP observe prefill benchmark
-        if (bench_mtp) {
-            var best_mtp_ms: f64 = 1e18;
-            for (0..iters) |it| {
-                try model.resetCache();
-                const t0 = nowNs();
-                const r = try model.prefillForMtp(bench_ids);
-                const t1 = nowNs();
-                const ms = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
-                const tps = @as(f64, @floatFromInt(prompt_tokens)) * 1000.0 / ms;
-                if (ms < best_mtp_ms) best_mtp_ms = ms;
-                std.debug.print("  [mtp   it={d}] S={d} in {d:.2} ms ({d:.1} tok/s) next_tok={d} max_logit={d:.4}\n", .{
-                    it, prompt_tokens, ms, tps, r.next_tok, r.max_logit,
-                });
-            }
-            std.debug.print("  => MTP   BEST : S={d} in {d:.2} ms ({d:.1} tok/s)\n", .{
-                prompt_tokens,
-                best_mtp_ms,
-                @as(f64, @floatFromInt(prompt_tokens)) * 1000.0 / best_mtp_ms,
-            });
-        }
+        try benchPrefillPass(&model, bench_ids, iters, false);
+        if (bench_mtp) try benchPrefillPass(&model, bench_ids, iters, true);
 
         // 3. Numerical & boundary verification vs exact S=1 token-by-token prefill (FAIL-HARD!)
         if (do_verify) {
@@ -787,13 +594,7 @@ pub fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, args: []const [:0]cons
         try model.deinitChecked();
     }
 
-    const free_after = try dev.queryFreeVram();
-    std.debug.print("  VRAM free before={d} MiB, after={d} MiB, active_allocs={d}\n", .{
-        free_before / (1024 * 1024),
-        free_after / (1024 * 1024),
-        dev.nv.mem.active_allocations,
-    });
-    try dev.deinitChecked();
+    try sess.finishChecked(null);
 }
 
 pub fn cmdQwen4Mtp(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
@@ -808,45 +609,14 @@ pub fn cmdQwen4Mtp(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
     }
 
     const model_dir: []const u8 = args[0];
-    var gpu_sel: ?[]const u8 = null;
-    var ids_csv: ?[]const u8 = null;
-    var prompt_text: ?[]const u8 = null;
-    var max_tokens: u32 = 128;
-    var max_ctx: u32 = 4096;
-    var kv_q8 = true;
-    var no_think = false;
+    var common: Qwen4CommonFlags = .{};
     var verify_parity = false;
     var trace_imm = false;
 
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.eql(u8, a, "--gpu")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            gpu_sel = args[i];
-        } else if (std.mem.eql(u8, a, "--ids")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            ids_csv = args[i];
-        } else if (std.mem.eql(u8, a, "--prompt")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            prompt_text = args[i];
-        } else if (std.mem.eql(u8, a, "--tokens")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            max_tokens = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, a, "--max-ctx")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            i += 1;
-            max_ctx = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, a, "--kv-q8")) {
-            kv_q8 = true;
-        } else if (std.mem.eql(u8, a, "--kv-bf16")) {
-            kv_q8 = false;
-        } else if (std.mem.eql(u8, a, "--no-think")) {
-            no_think = true;
+    var cur = cli_args.ArgCursor{ .args = args[1..] };
+    while (cur.next()) |a| {
+        if (try common.consume(&cur, a)) {
+            continue;
         } else if (std.mem.eql(u8, a, "--verify-parity")) {
             verify_parity = true;
         } else if (std.mem.eql(u8, a, "--trace-imm")) {
@@ -856,46 +626,39 @@ pub fn cmdQwen4Mtp(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
             return error.UnexpectedArgument;
         }
     }
-    if (ids_csv != null and prompt_text != null) return error.AmbiguousPromptArgs;
+    if (common.ids_csv != null and common.prompt_text != null) return error.AmbiguousPromptArgs;
 
-    var tok_loaded = false;
-    var tk: tokenizer.Tokenizer = undefined;
-    if (tokenizer.Tokenizer.initFromDir(allocator, model_dir)) |loaded_tk| {
-        tk = loaded_tk;
-        tok_loaded = true;
-    } else |err| {
-        if (prompt_text != null or ids_csv == null) return err;
-    }
-    defer if (tok_loaded) tk.deinit();
+    var prompt_bundle = try cli_args.Qwen4PromptBundle.load(
+        allocator,
+        model_dir,
+        common.ids_csv,
+        common.prompt_text,
+        "Write a clean Zig function implementing binary search and explain its complexity.",
+        common.no_think,
+        qwen4.VOCAB,
+    );
+    defer prompt_bundle.deinit(allocator);
+    const prompt_ids = prompt_bundle.prompt_ids;
 
-    const prompt_ids = if (ids_csv) |csv|
-        try parseCsvIds(allocator, csv)
-    else
-        try buildPromptIds(allocator, &tk, prompt_text orelse "Write a clean Zig function implementing binary search and explain its complexity.", no_think);
-    defer allocator.free(prompt_ids);
-
-    var dev: hal.Device = .{};
-    try dev.initNvidiaInPlace(gpu_sel);
-    errdefer dev.deinit();
-    try dev.initComputeEngine(256);
-    const boosted = dev.enablePerfBoost();
-    const free_before = try dev.queryFreeVram();
+    var sess: cli_args.NvCliSession = .{};
+    try sess.initInPlace(common.gpu_sel, 256);
+    errdefer sess.deinit();
 
     std.debug.print("tako qwen4-mtp on {s} (isa={s}, QMD=V0{d}.00, KV={s}, perf_boost={}, prompt_toks={d}, max_toks={d})\n", .{
-        dev.caps.name(),
-        @tagName(dev.caps.isa),
-        dev.nv.rm.classes.qmd_version,
-        if (kv_q8) "Q8_0" else "BF16",
-        boosted,
+        sess.dev.caps.name(),
+        @tagName(sess.dev.caps.isa),
+        sess.dev.nv.rm.classes.qmd_version,
+        if (common.kv_q8) "Q8_0" else "BF16",
+        sess.boosted,
         prompt_ids.len,
-        max_tokens,
+        common.max_tokens,
     });
 
     {
         const t_load0 = nowNs();
-        var model = try qwen4.Qwen4Nv.initWithOptions(allocator, &dev, model_dir, .{
-            .max_ctx = max_ctx,
-            .kv_q8 = kv_q8,
+        var model = try qwen4.Qwen4Nv.initWithOptions(allocator, &sess.dev, model_dir, .{
+            .max_ctx = common.max_ctx,
+            .kv_q8 = common.kv_q8,
             .load_mtp = true,
             .skip_ple_madvise = true,
         });
@@ -904,13 +667,13 @@ pub fn cmdQwen4Mtp(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
         const t_load1 = nowNs();
         std.debug.print("  Model init: {d:.2} s (VRAM free after load={d} MiB)\n", .{
             @as(f64, @floatFromInt(t_load1 - t_load0)) / 1e9,
-            (try dev.queryFreeVram()) / (1024 * 1024),
+            (try sess.dev.queryFreeVram()) / (1024 * 1024),
         });
 
-        const mtp_st = try runMtpGeneration(allocator, &model, prompt_ids, max_tokens, trace_imm);
+        const mtp_st = try runMtpGeneration(allocator, &model, prompt_ids, common.max_tokens, trace_imm);
         defer allocator.free(mtp_st.toks);
 
-        if (tok_loaded) printDecodedText(allocator, &tk, mtp_st.toks);
+        if (prompt_bundle.tok_loaded) printDecodedText(allocator, &prompt_bundle.tk, mtp_st.toks);
 
         const dec_tps = if (mtp_st.decode_ms > 0) @as(f64, @floatFromInt(mtp_st.decode_toks)) * 1000.0 / mtp_st.decode_ms else 0;
         const acc_pct = if (mtp_st.rounds > 0) 100.0 * @as(f64, @floatFromInt(mtp_st.accepted)) / @as(f64, @floatFromInt(mtp_st.rounds)) else 0;
@@ -934,7 +697,7 @@ pub fn cmdQwen4Mtp(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
         });
 
         if (verify_parity) {
-            const plain_st = try runGeneration(allocator, &model, prompt_ids, max_tokens, .flat);
+            const plain_st = try runGeneration(allocator, &model, prompt_ids, common.max_tokens, .flat);
             defer allocator.free(plain_st.toks);
             const plain_tps = if (plain_st.decode_ms > 0) @as(f64, @floatFromInt(plain_st.decode_toks)) * 1000.0 / plain_st.decode_ms else 0;
             const n_cmp = @min(mtp_st.toks.len, plain_st.toks.len);
@@ -961,11 +724,5 @@ pub fn cmdQwen4Mtp(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
         try model.deinitChecked();
     }
 
-    const free_after = try dev.queryFreeVram();
-    std.debug.print("  VRAM free before={d} MiB, after={d} MiB, active_allocs={d}\n", .{
-        free_before / (1024 * 1024),
-        free_after / (1024 * 1024),
-        dev.nv.mem.active_allocations,
-    });
-    try dev.deinitChecked();
+    try sess.finishChecked(null);
 }
