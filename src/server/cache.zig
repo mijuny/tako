@@ -185,9 +185,18 @@ pub const PrefixCache = struct {
     slot_session: [MAX_SNAPS]u64 = .{0} ** MAX_SNAPS,
     slot_lru: [MAX_SNAPS]u64 = .{0} ** MAX_SNAPS,
     lru_clock: u64 = 0,
+    evictions: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) PrefixCache {
         return .{ .allocator = allocator };
+    }
+
+    pub fn initWithBudget(allocator: std.mem.Allocator, max_bytes: usize) PrefixCache {
+        return .{
+            .allocator = allocator,
+            .max_cache_bytes = max_bytes,
+            .sys_budget_bytes = @min(SYS_BUDGET_BYTES, max_bytes / 4),
+        };
     }
 
     pub fn deinit(self: *PrefixCache) void {
@@ -246,6 +255,7 @@ pub const PrefixCache = struct {
         if (self.snaps[v]) |*old| {
             old.deinit(self.allocator);
             self.snaps[v] = null;
+            self.evictions += 1;
         }
         self.slot_session[v] = 0;
         self.slot_lru[v] = 0;
@@ -339,7 +349,7 @@ pub const PrefixCache = struct {
         return .{ .lcp = best_lcp, .diverged = best_diverged };
     }
 
-    fn saveSlot(self: *PrefixCache, slot: usize, snap: AnyPrefixSnapshot, session_tag: u64) void {
+    fn saveSlot(self: *PrefixCache, slot: usize, snap: AnyPrefixSnapshot, session_tag: u64, count_replace_as_evict: bool) void {
         var owned = snap;
         if (slot >= MAX_SNAPS) {
             owned.deinit(self.allocator);
@@ -365,6 +375,7 @@ pub const PrefixCache = struct {
         if (self.snaps[slot]) |*old| {
             old.deinit(self.allocator);
             self.snaps[slot] = null;
+            if (count_replace_as_evict) self.evictions += 1;
         }
         if (slot < SYS_SLOTS) self.enforceSysBudget(in_bytes, slot);
         if (!self.enforceBudget(in_bytes, slot, evict_limit)) {
@@ -390,7 +401,7 @@ pub const PrefixCache = struct {
                         self.slot_lru[i] = self.lru_clock;
                         return;
                     }
-                    self.saveSlot(i, snap, 0);
+                    self.saveSlot(i, snap, 0, false);
                     return;
                 }
             }
@@ -402,19 +413,19 @@ pub const PrefixCache = struct {
                     std.mem.eql(u32, old_toks[0..snap_toks.len], snap_toks))
                 {
                     if (old.matchesMtpReq(true) and !snap_mtp) continue;
-                    self.saveSlot(i, snap, 0);
+                    self.saveSlot(i, snap, 0, false);
                     return;
                 }
             }
         }
         for (0..SYS_SLOTS) |i| {
             if (self.snaps[i] == null) {
-                self.saveSlot(i, snap, 0);
+                self.saveSlot(i, snap, 0, false);
                 return;
             }
         }
         const victim = self.findOldestInRange(0, SYS_SLOTS, null, false) orelse 0;
-        self.saveSlot(victim, snap, 0);
+        self.saveSlot(victim, snap, 0, true);
     }
 
     fn saveRangeLineage(self: *PrefixCache, lo: usize, hi: usize, snap: AnyPrefixSnapshot, session_tag: u64) void {
@@ -442,12 +453,12 @@ pub const PrefixCache = struct {
                 self.slot_lru[bi] = self.lru_clock;
                 return;
             }
-            self.saveSlot(bi, snap, session_tag);
+            self.saveSlot(bi, snap, session_tag, false);
             return;
         }
         for (lo..hi) |i| {
             if (self.snaps[i] == null) {
-                self.saveSlot(i, snap, session_tag);
+                self.saveSlot(i, snap, session_tag, false);
                 return;
             }
         }
@@ -456,7 +467,7 @@ pub const PrefixCache = struct {
             victim = self.findOldestInRange(lo, hi, null, true);
         }
         if (victim == null) victim = self.findOldestInRange(lo, hi, null, false);
-        self.saveSlot(victim orelse lo, snap, session_tag);
+        self.saveSlot(victim orelse lo, snap, session_tag, true);
     }
 
     pub fn saveForSession(self: *PrefixCache, snap: AnyPrefixSnapshot, session_tag: u64) void {
@@ -873,4 +884,43 @@ test "PrefixCache AGX Qwen4 20K/51K/31K coexistence under 2 GiB cap" {
     for (0..32) |i| q7[i] = 7 * 100000 + @as(u32, @intCast(i));
     try std.testing.expect(cache.findBestMatch(&q7, true, 0) == null);
     try std.testing.expect(cache.findBestMatch(&q7, false, 0) != null);
+}
+
+test "PrefixCache initWithBudget and eviction telemetry" {
+    const alloc = std.testing.allocator;
+    const K: usize = 1024;
+
+    // Small custom budget clamps sys_budget_bytes to 1/4 of max_cache_bytes; large keeps SYS_BUDGET_BYTES.
+    var small = PrefixCache.initWithBudget(alloc, 512 * K);
+    defer small.deinit();
+    try std.testing.expectEqual(@as(usize, 512 * K), small.max_cache_bytes);
+    try std.testing.expectEqual(@as(usize, 128 * K), small.sys_budget_bytes);
+
+    var large = PrefixCache.initWithBudget(alloc, 4096 * 1024 * 1024);
+    defer large.deinit();
+    try std.testing.expectEqual(@as(usize, 4096 * 1024 * 1024), large.max_cache_bytes);
+    try std.testing.expectEqual(PrefixCache.SYS_BUDGET_BYTES, large.sys_budget_bytes);
+
+    // Same-lineage growth must NOT count as an eviction.
+    small.saveForSession(try makeSyntheticM5AgxSnap(alloc, 1, 32, 200 * K, true), 0x1111);
+    small.saveForSession(try makeSyntheticM5AgxSnap(alloc, 1, 64, 220 * K, true), 0x1111);
+    try std.testing.expectEqual(@as(u64, 0), small.evictions);
+
+    // Second unrelated session fits within 512K (220 + 220 = 440K) -> still 0 evictions.
+    small.saveForSession(try makeSyntheticM5AgxSnap(alloc, 2, 32, 220 * K, true), 0x2222);
+    try std.testing.expectEqual(@as(u64, 0), small.evictions);
+
+    // Third unrelated session (220K) forces a byte-budget eviction of session 1 -> evictions == 1.
+    small.saveForSession(try makeSyntheticM5AgxSnap(alloc, 3, 32, 220 * K, true), 0x3333);
+    try std.testing.expectEqual(@as(u64, 1), small.evictions);
+
+    // Slot-overflow eviction (5 distinct small sessions across 4 prompt slots) increments evictions.
+    small.clear();
+    const ev0 = small.evictions;
+    for (0..4) |d| {
+        small.saveForSession(try makeSyntheticM5AgxSnap(alloc, @intCast(10 + d), 16, 16 * K, true), @intCast(100 + d));
+    }
+    try std.testing.expectEqual(ev0, small.evictions);
+    small.saveForSession(try makeSyntheticM5AgxSnap(alloc, 14, 16, 16 * K, true), 104);
+    try std.testing.expectEqual(ev0 + 1, small.evictions);
 }

@@ -83,6 +83,7 @@ pub const ServeConfig = struct {
     use_mtp: bool = true,
     kv_q8: bool = true,
     enable_prefix_cache: bool = true,
+    prefix_cache_mb: usize = PrefixCache.MAX_CACHE_BYTES / (1024 * 1024),
     kv_archive_slots: usize = qwen4.kv_archive.DEFAULT_SLOTS,
     api_key: ?[]const u8 = null,
     api_keys_file: ?[]const u8 = null,
@@ -131,7 +132,7 @@ const ServerState = struct {
             .dev_isa = dev_isa,
             .tok = tok,
             .auth = auth,
-            .prefix_cache = PrefixCache.init(allocator),
+            .prefix_cache = PrefixCache.initWithBudget(allocator, cfg.prefix_cache_mb * 1024 * 1024),
             .model_digest = computeModelDigest(allocator, cfg.model_dir),
             .started_at = unixSec(),
         };
@@ -233,7 +234,7 @@ fn handleClient(st: *ServerState, fd: i32) void {
             return;
         }
         if (std.mem.eql(u8, req.path, "/api/version")) {
-            sendHttpResponse(fd, "200 OK", "application/json", "{\"version\":\"0.6.0-tako\"}", st.cfg.cors_origin);
+            sendHttpResponse(fd, "200 OK", "application/json", "{\"version\":\"0.6.1-tako\"}", st.cfg.cors_origin);
             return;
         }
     } else if (std.mem.eql(u8, req.method, "POST")) {
@@ -351,7 +352,7 @@ fn runServerAgxQwen4(allocator: std.mem.Allocator, cfg: ServeConfig, auth: AuthS
     defer state.prefix_cache.deinit();
 
     std.debug.print(
-        "tako serve listening on http://{s}:{d} | backend=tako-agx | model={s} (qwen4) | device={s} ({s}, cores={d}) | max_ctx={d} | mtp={} | ane_prefill={} | load={d:.2}s | UMA={d} MiB\n",
+        "tako serve listening on http://{s}:{d} | backend=tako-agx | model={s} (qwen4) | device={s} ({s}, cores={d}) | max_ctx={d} | cache={d}MiB | mtp={} | ane_prefill={} | load={d:.2}s | UMA={d} MiB\n",
         .{
             q_cfg.host,
             q_cfg.port,
@@ -360,6 +361,7 @@ fn runServerAgxQwen4(allocator: std.mem.Allocator, cfg: ServeConfig, auth: AuthS
             @tagName(dev.chip),
             dev.probe.params.activeCoreCount(),
             q_cfg.max_ctx,
+            q_cfg.prefix_cache_mb,
             model.mtp != null,
             model.isAnePrefillActive(),
             load_s,
@@ -421,7 +423,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         }
         var m5_cfg = cfg;
         if (std.mem.eql(u8, m5_cfg.model_name, "qwen4-35b-a3b")) m5_cfg.model_name = "mistral5-nano-95b-a7b";
-        if (m5_cfg.max_ctx > 65536) m5_cfg.max_ctx = 65536;
+        if (m5_cfg.max_ctx > mistral5_agx.MAX_SUPPORTED_CTX) m5_cfg.max_ctx = mistral5_agx.MAX_SUPPORTED_CTX;
 
         var dev = try agx_dev.AgxDevice.init(allocator, .{ .render_node = m5_cfg.gpu_selector, .uma_mb = m5_cfg.vram_budget_mb });
         errdefer dev.deinit();
@@ -444,7 +446,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         defer state.prefix_cache.deinit();
 
         std.debug.print(
-            "tako serve listening on http://{s}:{d} | backend=tako-agx | model={s} | device={s} ({s}, cores={d}) | max_ctx={d} | mtp={} | ane_prefill={} | load={d:.2}s | UMA={d} MiB\n",
+            "tako serve listening on http://{s}:{d} | backend=tako-agx | model={s} | device={s} ({s}, cores={d}) | max_ctx={d} | cache={d}MiB | mtp={} | ane_prefill={} | load={d:.2}s | UMA={d} MiB\n",
             .{
                 m5_cfg.host,
                 m5_cfg.port,
@@ -453,6 +455,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
                 @tagName(dev.chip),
                 dev.probe.params.activeCoreCount(),
                 m5_cfg.max_ctx,
+                m5_cfg.prefix_cache_mb,
                 model.mtp != null,
                 model.isAnePrefillActive(),
                 load_s,
@@ -727,7 +730,7 @@ pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void 
             \\usage: tako serve <model_dir> [--backend auto|nv|amd|agx] [--gpu <pci|index>] [--vram-mb N | --uma-mb N]
             \\                  [--host 127.0.0.1] [--port 8098] [--max-ctx 32768]
             \\                  [--model-name <name>] [--model-alias <alias>]
-            \\                  [--kv-q8 | --kv-bf16] [--no-mtp] [--no-prefix-cache] [--ane-prefill]
+            \\                  [--kv-q8 | --kv-bf16] [--no-mtp] [--no-prefix-cache] [--prefix-cache-mb 2048] [--ane-prefill]
             \\                  [--api-key <key>] [--api-keys-file <path>] [--cors-origin <origin>]
             \\
         , .{});
@@ -789,6 +792,13 @@ pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void 
             cfg.use_mtp = false;
         } else if (std.mem.eql(u8, a, "--no-prefix-cache")) {
             cfg.enable_prefix_cache = false;
+        } else if (std.mem.eql(u8, a, "--prefix-cache-mb")) {
+            const mb = try cur.requireInt(usize);
+            if (mb < 64) {
+                std.debug.print("--prefix-cache-mb must be >= 64 (got {d})\n", .{mb});
+                return error.InvalidArgument;
+            }
+            cfg.prefix_cache_mb = mb;
         } else if (std.mem.eql(u8, a, "--kv-archive-slots")) {
             cfg.kv_archive_slots = @min(try cur.requireInt(usize), qwen4.kv_archive.MAX_SLOTS);
         } else if (std.mem.eql(u8, a, "--api-key")) {

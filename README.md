@@ -75,13 +75,13 @@ Full Mistral 5 Nano Apple AGX & Dual-ANE Hybrid A+ reports: [docs/APPLE_AGX_MIST
 
 Every release is gated by offline unit tests, bit-exact greedy parity checks, long-context needle retrieval, real-world agent coding tasks, and strict zero-leak hardware teardown:
 
-| Verification Gate | Verified Result (`v0.6.0`) | Scope & Invariant |
+| Verification Gate | Verified Result (`v0.6.1`) | Scope & Invariant |
 |---|---|---|
-| **Offline Unit Test Suite** | **72/72 PASS** (`ReleaseSafe`, native + `x86_64_v3`) | `asahi_abi`, `cdm`, `agxbin`, `hsaco`, `qmd`, `ane_templates` SHA-256, `packAffine8H13` layouts, `umax.8h` saturation/NaN bounds, `OutConvHelper`, `PrefixCache`, `ThinkingBudget`, Tekken/Tiktoken, AVX2/MXFP4 SIMD parity, CLI parsers |
+| **Offline Unit Test Suite** | **74/74 PASS** (`ReleaseSafe`, native + `x86_64_v3`) | `asahi_abi`, `cdm`, `agxbin`, `hsaco`, `qmd`, `ane_templates` SHA-256, `packAffine8H13` layouts, `umax.8h` saturation/NaN bounds, `OutConvHelper`, `PrefixCache` (coexistence + eviction telemetry), `ThinkingBudget`, `Qwen4Nv` prefill deadline scaling, Tekken/Tiktoken, AVX2/MXFP4 SIMD parity, CLI parsers |
 | **Static ELF Invariant** | **`0` dynamic libraries** (`x86_64_v3` & `aarch64-linux-none`) | `readelf -d zig-out/bin/tako` prints `There is no dynamic section in this file.` |
 | **Zero-Spill Kernel Invariant** | **`0` stack spills** across all NVIDIA, AMD & Apple kernels | Exact IEEE CUDA (`-O3`, no `--use_fast_math`, `local_mem_high_bytes=0`), RDNA 4 `.hsaco`, and all **44** Qwen4 + **40** Mistral 5 G13X `.agxbin` shaders |
 | **Greedy `S=1 == S=2` MTP Parity** | **0 mismatches** on all 3 vendors | RTX 5090: `128/128` Qwen4 & `0-ULP` Mistral 5; RX 9060 XT: `32/32`; M1 Ultra: `0/64` short, `0/10` @ `28K`, identical 400-tok HTTP MD5 (`MTP == S=1`) |
-| **Long-Context Needle Retrieval** | **100% exact** up to `56K` (`Qwen4`) & `51K` (`Mistral 5`) | Exact secret codes (`2468-SAMMAL`, `4821-KORPPI`, `9157-LAAKSO`) with decoy codes present; `3/3` pass on M1 Ultra |
+| **Long-Context Needle Retrieval** | **100% exact** up to `56K` (`Qwen4`) & `84K` (`Mistral 5`) | Exact secret codes (`2468-SAMMAL`, `4821-KORPPI`, `9157-LAAKSO`, `8429-KUUSI`) with decoy codes present; verified at `84.1K` tokens on M1 Ultra (`742.6 tok/s` Dual-ANE cold prefill, `167 ms` `N-1` cache repeat, `77.1 tok/s` MTP decode) |
 | **ANE Numerical & Fault Safety** | **`nf=0`** across `109` consecutive `S=512` chunks (`56K`) + `105` `S=1024` M5 chunks | Branchless `umax.8h` catches `|x| >= 32768`, `Inf`, `NaN`; CLI `--ane-fault-at` / `--ane-fault-stage` verified `0`-mismatch lazy GPU recovery across every stage (`gdn_qkv`, `gdn_z`, `se`, `attn_q`, `gdp`, `w1`, `wo`, `sh`) |
 | **Real-World Agent Coding (`Pi`)** | **15/15 unit tests PASS** (tests untouched) | Multi-file debugging & refactoring over LAN SSE with XML/OpenAI tool calls, multi-turn prefix reuse (`cached == prev_prompt - 1`), and Finnish/English morphology, logic, arithmetic & medical translation checks |
 | **Hardware Teardown & Desktop Safety** | **`active_allocs=0, live_binds=0, 0 MiB leak, 0 dmesg faults`** | `DRM_ASAHI_PRIORITY_LOW` on Apple desktop, hard `2 GiB` VRAM cushion on RDNA 4 desktop, `--gpu <pci_dbdf>` multi-GPU isolation, `0.00%` idle worker CPU (`futex_do_wait`) |
@@ -102,7 +102,7 @@ Every release is gated by offline unit tests, bit-exact greedy parity checks, lo
 Requires **Zig 0.16.0** on Linux (`x86_64` or `aarch64`):
 
 ```bash
-# Run full offline unit test suite (72/72, no GPU required)
+# Run full offline unit test suite (74/74, no GPU required)
 zig build test -Doptimize=ReleaseSafe
 
 # Build 100% static x86_64_v3 (AVX2/FMA) ReleaseFast binary
@@ -136,10 +136,10 @@ openssl rand -hex 32 > ~/.config/tako/api-keys && chmod 600 ~/.config/tako/api-k
   --max-ctx 98304 --uma-mb 54000 --ane-prefill \
   --api-keys-file ~/.config/tako/api-keys
 
-# Serve Mistral 5 Nano 95B-A7B on Apple M1 Ultra (AGX + Dual-ANE Hybrid A+, 64K ctx)
+# Serve Mistral 5 Nano 95B-A7B on Apple M1 Ultra (AGX + Dual-ANE Hybrid A+, 96K ctx)
 ./zig-out/bin/tako serve /path/to/mistral5-nano-95b-a7b \
   --backend agx --host :: --port 8098 \
-  --max-ctx 65536 --uma-mb 58500 --ane-prefill \
+  --max-ctx 98304 --prefix-cache-mb 3072 --uma-mb 58500 --ane-prefill \
   --api-keys-file ~/.config/tako/api-keys
 
 # Serve Qwen4-35B-A3B on NVIDIA RTX 5090 (128K ctx, 4-slot VRAM KV archive, MTP)
@@ -171,6 +171,7 @@ openssl rand -hex 32 > ~/.config/tako/api-keys && chmod 600 ~/.config/tako/api-k
 | `--max-ctx <N>` | `32768` | Maximum context window (e.g. `65536`, `98304`, `131072`) |
 | `--kv-q8` / `--kv-bf16` | `--kv-q8` | KV cache precision (`Q8_0` uses ~715 MiB @ 64K, ~1.4 GiB @ 128K) |
 | `--kv-archive-slots <N>` | `4` | Multi-slot KV+GDN archive slots (`0` disables, max `8`) |
+| `--prefix-cache-mb <N>` | `2048` | Host RAM cap (MiB, `>= 64`) for self-contained multi-slot `PrefixCache` snapshots |
 | `--vram-mb <N>` / `--uma-mb <N>` | `0` (auto) | Explicit VRAM/UMA cap in MiB (tiered MoE on NV, GTT spill on AMD, UMA guard on AGX) |
 | `--ane-prefill` | off | Enable weightless resident-BO Dual-ANE prefill acceleration on Apple Silicon |
 | `--cache <path.tako>` | none | Load pre-packed `.tako` v1 binary weight cache |

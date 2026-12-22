@@ -1033,6 +1033,7 @@ pub fn handleInferenceRequest(st: anytype, fd: i32, req_body: []const u8, mode: 
     const use_mtp = observe_mtp and !params.s_cfg.hasPenalties();
 
     const t_req0 = nowNs();
+    const evicts0 = st.prefix_cache.evictions;
     const cache_res = resolvePrefixCache(st, fd, allocator, prompt_ids, rendered.sys_end, observe_mtp, params.session_tag) orelse return;
     const reported_cached_tokens = cache_res.cached_tokens;
     const ane_chunks0 = st.engine.aneChunksExecuted();
@@ -1185,17 +1186,28 @@ pub fn handleInferenceRequest(st: anytype, fd: i32, req_body: []const u8, mode: 
             break :blk_note std.fmt.bufPrint(&ane_note_buf, " mtp_acc={d}%", .{pct}) catch "";
         } else break :blk_note "";
     };
+    const req_evicts = st.prefix_cache.evictions -| evicts0;
+    var ev_note_buf: [64]u8 = undefined;
+    const ev_note: []const u8 = if (req_evicts > 0)
+        (std.fmt.bufPrint(&ev_note_buf, " cache_evicts={d} (cache={d}/{d}MiB)", .{
+            req_evicts,
+            st.prefix_cache.totalBytes() / (1024 * 1024),
+            st.prefix_cache.max_cache_bytes / (1024 * 1024),
+        }) catch "")
+    else
+        "";
     if (cache_res.arch_restore.backend != .none) {
-        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}, arch={s} {d:.1}ms) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}{s}{s}\n", .{
+        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}, arch={s} {d:.1}ms) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}{s}{s}{s}\n", .{
             st.req_counter,                           @tagName(mode),                                                   prompt_ids.len,                            reported_cached_tokens,
             @tagName(cache_res.arch_restore.backend), @as(f64, @floatFromInt(cache_res.arch_restore.elapsed_ns)) / 1e6, @as(f64, @floatFromInt(prefill_ns)) / 1e6, em.completion_tokens,
             dec_tps,                                  em.finish_reason,                                                 tc_note,                                   ane_note,
+            ev_note,
         });
     } else {
-        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}{s}{s}\n", .{
+        std.debug.print("[req #{d}] {s} prompt={d} (cached={d}) prefill={d:.1}ms gen={d}tok ({d:.1} tok/s) finish={s}{s}{s}{s}\n", .{
             st.req_counter,                            @tagName(mode),       prompt_ids.len, reported_cached_tokens,
             @as(f64, @floatFromInt(prefill_ns)) / 1e6, em.completion_tokens, dec_tps,        em.finish_reason,
-            tc_note,                                   ane_note,
+            tc_note,                                   ane_note,             ev_note,
         });
     }
 

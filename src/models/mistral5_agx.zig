@@ -24,6 +24,7 @@ const m5_graphs = @import("agx/m5_graphs.zig");
 pub const DIM = mw.DIM;
 pub const NUM_STREAMS = mw.NUM_STREAMS;
 pub const VOCAB = mw.VOCAB;
+pub const MAX_SUPPORTED_CTX: u32 = 131072;
 pub const EOS_TOKEN_ID = mw.EOS_TOKEN_ID;
 pub const NORM_EPS = mw.NORM_EPS;
 pub const MAX_FORGET = mw.MAX_FORGET;
@@ -1672,4 +1673,15 @@ test "Mistral5Agx ScratchLayout and IoLayout alignment invariants" {
     try std.testing.expect(sl_disj.ffn_mid >= @max(a1_end, a2_end));
     try std.testing.expect(sl_disj.sh_out >= sl_disj.ffn_mid + @as(u64, MAX_BATCH) * DENSE_FFN_INTER * 2);
     try std.testing.expect(sl_disj.total_bytes < 360 * 1024 * 1024);
+
+    // 128K context scratch alignment & budget invariant (zero shader changes required)
+    const sl_128k = ScratchLayout.compute(MAX_SUPPORTED_CTX, false);
+    const sl_128k_disj = ScratchLayout.compute(MAX_SUPPORTED_CTX, true);
+    try std.testing.expect((sl_128k.total_bytes & 255) == 0 and (sl_128k_disj.total_bytes & 255) == 0);
+    try std.testing.expect((sl_128k.dsa_scores & 255) == 0 and (sl_128k_disj.dsa_scores & 255) == 0);
+    try std.testing.expect(sl_128k_disj.ffn_mid >= @max(
+        sl_128k_disj.gdp_yg + @as(u64, MAX_BATCH) * GDP_O_DIM * 4,
+        sl_128k_disj.sdpa_split + 4 * @as(u64, MQA_NQ) * SDPA_SPLITS * 258 * 4,
+    ));
+    try std.testing.expect(sl_128k_disj.total_bytes < 400 * 1024 * 1024);
 }

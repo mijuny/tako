@@ -540,6 +540,7 @@ test {
     _ = cpu_moe;
     _ = @import("kernels/cpu/moe_mxfp4_simd.zig");
     _ = @import("models/mistral5_nv.zig");
+    _ = @import("models/qwen4_nv.zig");
     _ = @import("kernels/nv/registry.zig");
     _ = @import("models/nv_expert_tier.zig");
     _ = @import("models/kv_archive.zig");

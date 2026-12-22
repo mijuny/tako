@@ -560,6 +560,21 @@ pub const Qwen4Nv = struct {
 
     const STEP_TIMEOUT_NS: u64 = 10_000_000_000;
 
+    pub fn prefillTimeoutNs(S: u32) u64 {
+        return STEP_TIMEOUT_NS + @as(u64, S) * 100_000_000;
+    }
+
+    fn waitPrefillChunk(self: *Qwen4Nv, comp: hal.completion.Completion, S: u32) !void {
+        const deadline_ns = prefillTimeoutNs(S);
+        self.dev.nv.compute.chan.wait(comp, deadline_ns) catch |err| {
+            std.debug.print(
+                "Qwen4Nv prefill wait failed: S={d} pos={d} deadline_ms={d} err={s}\n",
+                .{ S, self.pos, deadline_ns / 1_000_000, @errorName(err) },
+            );
+            return err;
+        };
+    }
+
     const loadQuantChecked = q4c.loadQuantChecked;
     const loadFoldedNormChecked = q4c.loadFoldedNormChecked;
     const requireBf16Checked = q4c.requireBf16ShapeChecked;
@@ -2580,7 +2595,7 @@ pub const Qwen4Nv = struct {
                     }
                     const g = &self.prefill512_graphs[bank][sp_idx][lidx].?;
                     const comp = try g.submitAsync(&self.dev.nv.rm, &self.dev.nv.compute);
-                    try self.dev.nv.compute.chan.wait(comp, STEP_TIMEOUT_NS);
+                    try self.waitPrefillChunk(comp, S);
                     g.in_flight = hal.completion.Completion.none;
                     if (is_last) res.dispatches = @intCast(g.nodes.items.len);
                 } else {
@@ -2596,7 +2611,7 @@ pub const Qwen4Nv = struct {
                     }
                     const g = &self.prefill512_mtp_graphs[bank][sp_idx][fidx][lidx].?;
                     const comp = try g.submitAsync(&self.dev.nv.rm, &self.dev.nv.compute);
-                    try self.dev.nv.compute.chan.wait(comp, STEP_TIMEOUT_NS);
+                    try self.waitPrefillChunk(comp, S);
                     g.in_flight = hal.completion.Completion.none;
                     if (is_last) res.dispatches = @intCast(g.nodes.items.len);
                 }
@@ -2610,7 +2625,7 @@ pub const Qwen4Nv = struct {
                 }
                 try g.compile(&self.dev.nv.rm, &self.dev.nv.uvm, &self.dev.nv.mem, .flat);
                 const comp = try g.submitAsync(&self.dev.nv.rm, &self.dev.nv.compute);
-                try self.dev.nv.compute.chan.wait(comp, STEP_TIMEOUT_NS);
+                try self.waitPrefillChunk(comp, S);
                 g.in_flight = hal.completion.Completion.none;
                 if (is_last) res.dispatches = @intCast(g.nodes.items.len);
             }
@@ -3493,3 +3508,10 @@ pub const Qwen4Nv = struct {
         return .{ .snap = c, .session_tag = entry.session_tag };
     }
 };
+
+test "Qwen4Nv.prefillTimeoutNs scales linearly per chunk with 10s base" {
+    try std.testing.expectEqual(@as(u64, 10_000_000_000), Qwen4Nv.prefillTimeoutNs(0));
+    try std.testing.expectEqual(@as(u64, 10_100_000_000), Qwen4Nv.prefillTimeoutNs(1));
+    try std.testing.expectEqual(@as(u64, 22_800_000_000), Qwen4Nv.prefillTimeoutNs(128));
+    try std.testing.expectEqual(@as(u64, 61_200_000_000), Qwen4Nv.prefillTimeoutNs(512));
+}
