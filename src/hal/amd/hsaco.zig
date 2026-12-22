@@ -300,7 +300,7 @@ pub fn findKernel(elf: []const u8, img: ParsedImage, loaded_image: []const u8, n
             const str_soff = @as(usize, @intCast(ehdr.e_shoff)) + @as(usize, sh.sh_link) * @as(usize, ehdr.e_shentsize);
             const str_sh = try readStruct(Elf64Shdr, elf, str_soff);
             if (str_sh.sh_offset > elf.len or str_sh.sh_size > elf.len - str_sh.sh_offset) continue;
-            const strtab = elf[@intCast(str_sh.sh_offset) .. @intCast(str_sh.sh_offset + str_sh.sh_size)];
+            const strtab = elf[@intCast(str_sh.sh_offset)..@intCast(str_sh.sh_offset + str_sh.sh_size)];
 
             if (sh.sh_offset > elf.len or sh.sh_size > elf.len - sh.sh_offset) continue;
             const nsym = sh.sh_size / sh.sh_entsize;
@@ -318,7 +318,7 @@ pub fn findKernel(elf: []const u8, img: ParsedImage, loaded_image: []const u8, n
                 if (rel > loaded_image.len or loaded_image.len - rel < 64) return HsacoError.InvalidKernelDescriptor;
                 if (!vaRangeInFileBackedLoadSegment(elf, ehdr, sym.st_value, 64)) return HsacoError.InvalidKernelDescriptor;
                 var desc: abi.AmdHsaKernelDescriptor = undefined;
-                @memcpy(std.mem.asBytes(&desc), loaded_image[@intCast(rel) .. @intCast(rel + 64)]);
+                @memcpy(std.mem.asBytes(&desc), loaded_image[@intCast(rel)..@intCast(rel + 64)]);
 
                 // Validate signed descriptor-relative entry address is 256-byte aligned and falls
                 // inside file-backed bytes of an executable PT_LOAD segment (AMDGPU ISA requirement)!

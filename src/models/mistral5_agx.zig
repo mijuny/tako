@@ -355,6 +355,7 @@ fn takeChunkSize(max_take: usize) usize {
 
 pub const Mistral5Agx = struct {
     pub const AneFaultStage = enum { gdp, w1, wo, sh };
+    pub const S4NextAction = enum { finish, observe, draft1 };
 
     allocator: std.mem.Allocator,
     dev: *agx_dev.AgxDevice,
@@ -383,6 +384,8 @@ pub const Mistral5Agx = struct {
     s2_verify_graphs: [4][2][2]?agx_replay.AgxReplayGraph = .{.{.{ null, null }} ** 2} ** 4,
     s4_verify_graphs: [4][2]?agx_replay.AgxReplayGraph = .{.{ null, null }} ** 4,
     mtp_draft3_graphs: [4][2][2]?agx_replay.AgxReplayGraph = .{.{.{ null, null }} ** 2} ** 4,
+    mtp_s4_obs_graphs: [4]?agx_replay.AgxReplayGraph = .{null} ** 4, // obs_n = 1..4 (observe-only, no draft head)
+    mtp_s4_draft1_graphs: [4][2]?agx_replay.AgxReplayGraph = .{.{ null, null }} ** 4, // obs_cnt = 0..3 x need_sparse (fused observe + draft1)
     mtp_draft_graphs: [2][2]?agx_replay.AgxReplayGraph = .{.{ null, null }} ** 2,
     mtp_observe_graphs: [11][2]?agx_replay.AgxReplayGraph = .{.{ null, null }} ** 11,
     mtp_observe_tail_graph: ?agx_replay.AgxReplayGraph = null,
@@ -430,6 +433,7 @@ pub const Mistral5Agx = struct {
     lm_2stage_fallbacks: u64 = 0,
     mtp_redraft_ready: bool = false,
     mtp_expect_tok: ?u32 = null,
+    s4_uma_disabled: bool = false,
     mtp_swap_eh: bool = false,
     fp8_dense: bool = true,
     all_barriers: bool = false,
@@ -631,6 +635,8 @@ pub const Mistral5Agx = struct {
         cc(self.dev, &self.mtp_observe_graphs);
         cc(self.dev, &self.mtp_draft_graphs);
         cc(self.dev, &self.mtp_draft3_graphs);
+        cc(self.dev, &self.mtp_s4_obs_graphs);
+        cc(self.dev, &self.mtp_s4_draft1_graphs);
         cc(self.dev, &self.exact_graphs);
         cc(self.dev, &self.exact_mtp_graphs);
         cc(self.dev, &self.mtp_observe_tail_graph);
@@ -1056,6 +1062,50 @@ pub const Mistral5Agx = struct {
         return &slot.*.?;
     }
 
+    fn getOrCompileMtpS4ObsGraph(self: *Mistral5Agx, obs_n: u32) !*agx_replay.AgxReplayGraph {
+        std.debug.assert(obs_n >= 1 and obs_n <= 4);
+        const mtp = &(self.mtp orelse return error.MtpNotLoaded);
+        const slot = &self.mtp_s4_obs_graphs[obs_n - 1];
+        if (slot.* == null) {
+            var g = agx_replay.AgxReplayGraph.init(self.allocator);
+            errdefer g.deinit(self.dev);
+            g.leading_barrier = .g13x;
+            try self.emitMtpMix(&g, mtp, obs_n, self.ioAddr(self.io_layout.mtp_obs_toks), self.dAddr(self.sl.mtp_h_slots), self.dAddr(self.sl.mtp_eh), 0, 1, true);
+            try self.recordMtpCoreAt(&g, mtp, obs_n, self.ioAddr(self.io_layout.mtp_pos_arr), false, false, self.ioAddr(self.io_layout.mtp_draft_toks), self.ioAddr(self.io_layout.mtp_draft_vals));
+            try g.compile(self.dev, &self.mod, true);
+            slot.* = g;
+        }
+        return &slot.*.?;
+    }
+
+    fn getOrCompileMtpS4Draft1Graph(self: *Mistral5Agx, obs_cnt: u32, need_sparse: bool) !*agx_replay.AgxReplayGraph {
+        std.debug.assert(obs_cnt <= 3);
+        const mtp = &(self.mtp orelse return error.MtpNotLoaded);
+        const slot = &self.mtp_s4_draft1_graphs[obs_cnt][@intFromBool(need_sparse)];
+        if (slot.* == null) {
+            var g = agx_replay.AgxReplayGraph.init(self.allocator);
+            errdefer g.deinit(self.dev);
+            g.leading_barrier = .g13x;
+            const pos_arr_va = self.ioAddr(self.io_layout.mtp_pos_arr);
+            const draft_toks_va = self.ioAddr(self.io_layout.mtp_draft_toks);
+            const draft_vals_va = self.ioAddr(self.io_layout.mtp_draft_vals);
+            if (obs_cnt > 0) {
+                try self.emitMtpMix(&g, mtp, obs_cnt, self.ioAddr(self.io_layout.mtp_obs_toks), self.dAddr(self.sl.mtp_h_slots), self.dAddr(self.sl.mtp_eh), 0, 1, true);
+                try self.recordMtpCoreAt(&g, mtp, obs_cnt, pos_arr_va, false, false, draft_toks_va, draft_vals_va);
+            }
+            try self.emitMtpMix(&g, mtp, 1, self.ioAddr(self.io_layout.mtp_tok_id), self.dAddr(self.sl.mtp_h_tail), self.dAddr(self.sl.mtp_eh), 0, 1, true);
+            try self.recordMtpCoreAt(&g, mtp, 1, pos_arr_va + 4, need_sparse, true, draft_toks_va, draft_vals_va);
+            try g.compile(self.dev, &self.mod, true);
+            slot.* = g;
+        }
+        return &slot.*.?;
+    }
+
+    fn ensureS4CommitGraphsReady(self: *Mistral5Agx, need_sparse: bool) !void {
+        for (1..5) |n| _ = try self.getOrCompileMtpS4ObsGraph(@intCast(n));
+        for (0..4) |c| _ = try self.getOrCompileMtpS4Draft1Graph(@intCast(c), need_sparse);
+    }
+
     fn getOrCompileMtpDraft3Graph(self: *Mistral5Agx, obs_cnt: u32, need_sparse: bool, do_draft: bool) !*agx_replay.AgxReplayGraph {
         const mtp = &(self.mtp orelse return error.MtpNotLoaded);
         const slot = &self.mtp_draft3_graphs[obs_cnt][@intFromBool(need_sparse)][@intFromBool(do_draft)];
@@ -1407,7 +1457,45 @@ pub const Mistral5Agx = struct {
         errdefer self.poisoned = true;
         const draft = try self.runSingleMtpDraft(false, anchor, self.mtp_pos);
         self.mtp_pos += 1;
+        self.mtp_expect_tok = anchor;
         return draft;
+    }
+
+    /// Transition cleanly from State P (primed: mtp_pos == pos, mtp_ready == false) back to
+    /// State R (tail: mtp_pos == pos - 1, mtp_ready == true, h_tail == h[pos - 1]) so a
+    /// turn-end snapshot can be captured or a fresh anchor can be re-observed.
+    pub fn rewindToTail(self: *Mistral5Agx) void {
+        if (self.mtp_pending_mode == .none and !self.mtp_ready and self.pos > 0 and self.mtp_pos == self.pos) {
+            self.mtp_pos -= 1;
+            self.mtp_ready = true;
+            self.mtp_redraft_ready = false;
+            self.mtp_expect_tok = null;
+        }
+    }
+
+    /// True when S=4 multi-token verify is available and has not tripped UMA budget limits.
+    pub fn canVerifyS4(self: *const Mistral5Agx) bool {
+        return self.mtp != null and !self.s4_uma_disabled and !self.poisoned and !self.isDeviceFaulted();
+    }
+
+    /// Ensure State P primed with `anchor` before calling `stepVerifyS4`.
+    pub fn ensurePrimedForS4(self: *Mistral5Agx, anchor: u32) !void {
+        if (self.isDeviceFaulted()) return error.DeviceFaulted;
+        if (self.poisoned) return error.ModelPoisoned;
+        if (self.mtp == null) return error.MtpNotLoaded;
+        if (self.mtp_pending_mode != .none) return error.MtpVerifyPending;
+        if (anchor >= VOCAB) return error.TokenOutOfRange;
+        if (!self.mtp_ready and self.mtp_pos == self.pos) {
+            if (self.mtp_expect_tok == anchor) return;
+            self.rewindToTail();
+        }
+        if (!self.mtp_ready or self.pos == 0 or self.mtp_pos + 1 != self.pos) return error.MtpStateDesync;
+        if (self.mtp_pos >= self.max_ctx) return error.ContextOverflow;
+        errdefer self.poisoned = true;
+        try self.observeMtpTailToken(anchor);
+        self.mtp_ready = false;
+        self.mtp_redraft_ready = false;
+        self.mtp_expect_tok = anchor;
     }
 
     pub fn stepVerifyAndDraft(self: *Mistral5Agx, anchor: u32, draft: u32) !VerifyDraftResult {
@@ -1416,6 +1504,9 @@ pub const Mistral5Agx = struct {
         if (self.mtp == null) return error.MtpNotLoaded;
         if (self.mtp_pending_mode != .none) return error.MtpVerifyAlreadyPending;
         if (self.mtp_pos != self.pos) return error.MtpPositionDesync;
+        if (self.mtp_expect_tok) |exp| {
+            if (exp != anchor) return error.MtpTokenDesync;
+        }
         if (self.pos + 2 > self.max_ctx or self.mtp_pos + 2 > self.max_ctx) return error.ContextOverflow;
         if (anchor >= VOCAB or draft >= VOCAB) return error.TokenOutOfRange;
 
@@ -1462,12 +1553,21 @@ pub const Mistral5Agx = struct {
             self.poisoned = true;
             return;
         }
+        // Keep h_tail == h[pos - 1] invariant in State P so rewindToTail() / saveTurnEnd() always succeed!
+        const sc_raw = self.scratch_buf.hostSlice().?;
+        const h_bytes: usize = DIM * 2;
+        const src_off: usize = @intCast(self.sl.mtp_h_slot1);
+        const dst_off: usize = @intCast(self.sl.mtp_h_tail);
+        @memcpy(sc_raw[dst_off .. dst_off + h_bytes], sc_raw[src_off .. src_off + h_bytes]);
+        capabilities.cpuStoreFence();
+
         self.mtp_pending_mode = .none;
         self.gdp_bank_idx = self.gdp_bank_idx +% 2;
         self.pos = pos0 + 2;
         self.mtp_pos = pos0 + 2;
         self.total_tokens += 2;
         self.mtp_redraft_ready = true;
+        self.mtp_expect_tok = self.ioPtr([4]u32, self.io_layout.out_tok)[1];
     }
 
     pub fn mtpRollbackAndDraft(self: *Mistral5Agx, pos0: u32, bonus_tok: u32, draft_next: bool) !u32 {
@@ -1491,10 +1591,12 @@ pub const Mistral5Agx = struct {
 
         if (!draft_next) {
             self.mtp_ready = true;
+            self.mtp_expect_tok = null;
             return 0;
         }
         const draft = try self.runSingleMtpDraft(false, bonus_tok, self.mtp_pos);
         self.mtp_pos = pos0 + 1;
+        self.mtp_expect_tok = bonus_tok;
         return draft;
     }
 
@@ -1509,7 +1611,9 @@ pub const Mistral5Agx = struct {
         self.mtp_redraft_ready = false;
         self.valid_logit_slots = 0;
         errdefer self.poisoned = true;
-        return self.runSingleMtpDraft(true, sampled_tok1, mtp_pos_target);
+        const draft = try self.runSingleMtpDraft(true, sampled_tok1, mtp_pos_target);
+        self.mtp_expect_tok = sampled_tok1;
+        return draft;
     }
 
     pub fn mtpDraft3Initial(self: *Mistral5Agx, anchor: u32) !Draft3Result {
@@ -1539,6 +1643,7 @@ pub const Mistral5Agx = struct {
         const dtoks = self.ioPtr([4]u32, self.io_layout.mtp_draft_toks);
         if (dtoks[0] >= VOCAB or dtoks[1] >= VOCAB or dtoks[2] >= VOCAB) return error.InvalidModelOutput;
         self.mtp_pos = mpos + 1;
+        self.mtp_expect_tok = anchor;
         return .{ .drafts = .{ dtoks[0], dtoks[1], dtoks[2] }, .dispatches = @intCast(dg.ops.items.len) };
     }
 
@@ -1546,14 +1651,33 @@ pub const Mistral5Agx = struct {
         if (self.isDeviceFaulted()) return error.DeviceFaulted;
         if (self.poisoned) return error.ModelPoisoned;
         if (self.mtp == null) return error.MtpNotLoaded;
+        if (self.s4_uma_disabled) return error.S4UmaUnavailable;
         if (self.mtp_pending_mode != .none) return error.MtpVerifyAlreadyPending;
         if (self.mtp_pos != self.pos) return error.MtpPositionDesync;
+        if (self.mtp_expect_tok) |exp| {
+            if (exp != anchor) return error.MtpTokenDesync;
+        }
         if (self.pos + 4 > self.max_ctx) return error.ContextOverflow;
         if (anchor >= VOCAB or drafts[0] >= VOCAB or drafts[1] >= VOCAB or drafts[2] >= VOCAB) return error.TokenOutOfRange;
 
-        self.mtp_redraft_ready = false;
         const pos0 = self.pos;
         const bank = self.gdp_bank_idx;
+        const need_sparse = (pos0 + 4 > DSA_TOPK);
+
+        // Compile verify + commit graphs BEFORE submitting anything so any non-fault
+        // resource/allocation failure falls back cleanly to S=2 without poisoning live state!
+        const g = self.getOrCompileS4VerifyGraph(bank, need_sparse) catch |err| {
+            if (err == error.DeviceFaulted or err == error.DeviceQuarantined) return err;
+            self.s4_uma_disabled = true;
+            return error.S4UmaUnavailable;
+        };
+        self.ensureS4CommitGraphsReady(need_sparse) catch |err| {
+            if (err == error.DeviceFaulted or err == error.DeviceQuarantined) return err;
+            self.s4_uma_disabled = true;
+            return error.S4UmaUnavailable;
+        };
+
+        self.mtp_redraft_ready = false;
         const tok_dst = self.ioPtr([MAX_BATCH]u32, self.io_layout.tok_ids);
         tok_dst[0] = anchor;
         tok_dst[1] = drafts[0];
@@ -1564,7 +1688,6 @@ pub const Mistral5Agx = struct {
         capabilities.cpuStoreFence();
 
         errdefer self.poisoned = true;
-        const g = try self.getOrCompileS4VerifyGraph(bank, pos0 + 4 > DSA_TOPK);
         _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
         capabilities.cpuLoadFence();
 
@@ -1580,6 +1703,101 @@ pub const Mistral5Agx = struct {
         self.lm_last_width = 4;
         self.lm_full_logits_valid = .{ true, true, true, true };
         return .{ .toks = out_tok.*, .logits = out_val.*, .dispatches = @intCast(g.ops.items.len) };
+    }
+
+    /// Commit an in-flight `stepVerifyS4` with `accepted_k` in 1..4:
+    ///   - `.finish`  -> ends in State R (`mtp_ready=true`, snapshot-safe)
+    ///   - `.observe` -> observes `obs_toks ++ {bonus_tok}`, ends in State P ready for immediate next S=4
+    ///   - `.draft1`  -> observes `obs_toks` and runs 1 MTP draft for `bonus_tok`, ends in State P ready for S=2
+    pub fn commitS4(self: *Mistral5Agx, pos0: u32, accepted_k: u32, obs_toks: []const u32, bonus_tok: u32, next: S4NextAction) !u32 {
+        if (self.isDeviceFaulted()) return error.DeviceFaulted;
+        if (self.poisoned) return error.ModelPoisoned;
+        if (self.mtp == null) return error.MtpNotLoaded;
+        if (self.mtp_pending_mode != .s4 or pos0 != self.mtp_pending_pos0 or self.gdp_bank_idx != self.mtp_pending_bank) {
+            self.poisoned = true;
+            return error.MtpVerifyNotPending;
+        }
+        if (accepted_k < 1 or accepted_k > 4) return error.InvalidBatchSize;
+        const obs_cnt: u32 = accepted_k - 1;
+        if (obs_toks.len != obs_cnt) return error.InvalidBatchSize;
+        for (obs_toks, 0..) |t, i| {
+            if (t != self.mtp_pending_drafts[i]) {
+                self.poisoned = true;
+                return error.MtpDraftMismatch;
+            }
+        }
+        if (next != .finish and bonus_tok >= VOCAB) return error.TokenOutOfRange;
+
+        errdefer self.poisoned = true;
+        self.mtp_pending_mode = .none;
+        self.mtp_redraft_ready = false;
+        self.valid_logit_slots = 0;
+        self.gdp_bank_idx = self.gdp_bank_idx +% @as(u2, @truncate(accepted_k));
+        self.pos = pos0 + accepted_k;
+        self.total_tokens += accepted_k;
+
+        const sc_raw = self.scratch_buf.hostSlice().?;
+        const h_bytes: usize = DIM * 2;
+        const src_off: usize = @intCast(self.sl.mtp_h_slots + @as(u64, obs_cnt) * h_bytes);
+        const dst_off: usize = @intCast(self.sl.mtp_h_tail);
+        @memcpy(sc_raw[dst_off .. dst_off + h_bytes], sc_raw[src_off .. src_off + h_bytes]);
+
+        switch (next) {
+            .finish => {
+                if (obs_cnt == 0) {
+                    capabilities.cpuStoreFence();
+                    self.mtp_pos = pos0;
+                    self.mtp_ready = true;
+                    self.mtp_expect_tok = null;
+                    return 0;
+                }
+                const pos_arr = self.ioPtr([4]u32, self.io_layout.mtp_pos_arr);
+                pos_arr[0] = pos0;
+                const obs_dst = self.ioPtr([4]u32, self.io_layout.mtp_obs_toks);
+                for (obs_toks, 0..) |t, i| obs_dst[i] = t;
+                capabilities.cpuStoreFence();
+                const og = try self.getOrCompileMtpS4ObsGraph(obs_cnt);
+                _ = try og.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+                capabilities.cpuLoadFence();
+                self.mtp_pos = pos0 + obs_cnt;
+                self.mtp_ready = true;
+                self.mtp_expect_tok = null;
+                return 0;
+            },
+            .observe => {
+                const pos_arr = self.ioPtr([4]u32, self.io_layout.mtp_pos_arr);
+                pos_arr[0] = pos0;
+                const obs_dst = self.ioPtr([4]u32, self.io_layout.mtp_obs_toks);
+                for (obs_toks, 0..) |t, i| obs_dst[i] = t;
+                obs_dst[obs_cnt] = bonus_tok;
+                capabilities.cpuStoreFence();
+                const og = try self.getOrCompileMtpS4ObsGraph(accepted_k);
+                _ = try og.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+                capabilities.cpuLoadFence();
+                self.mtp_pos = pos0 + accepted_k;
+                self.mtp_ready = false;
+                self.mtp_expect_tok = bonus_tok;
+                return 0;
+            },
+            .draft1 => {
+                const pos_arr = self.ioPtr([4]u32, self.io_layout.mtp_pos_arr);
+                pos_arr[0] = pos0;
+                pos_arr[1] = pos0 + obs_cnt;
+                const obs_dst = self.ioPtr([4]u32, self.io_layout.mtp_obs_toks);
+                for (obs_toks, 0..) |t, i| obs_dst[i] = t;
+                self.ioPtr(u32, self.io_layout.mtp_tok_id).* = bonus_tok;
+                capabilities.cpuStoreFence();
+                const dg = try self.getOrCompileMtpS4Draft1Graph(obs_cnt, pos0 + accepted_k > DSA_TOPK);
+                _ = try dg.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+                capabilities.cpuLoadFence();
+                const d0 = self.ioPtr([4]u32, self.io_layout.mtp_draft_toks)[0];
+                if (d0 >= VOCAB) return error.InvalidModelOutput;
+                self.mtp_pos = pos0 + accepted_k;
+                self.mtp_ready = false;
+                self.mtp_expect_tok = bonus_tok;
+                return d0;
+            },
+        }
     }
 
     pub fn commitS4AndDraft3(self: *Mistral5Agx, pos0: u32, accepted_k: u32, obs_toks: []const u32, bonus_tok: u32, want_more: bool) !Draft3Result {
@@ -1638,12 +1856,14 @@ pub const Mistral5Agx = struct {
         if (!want_more) {
             self.mtp_pos = pos0 + obs_cnt;
             self.mtp_ready = true;
+            self.mtp_expect_tok = null;
             return .{ .drafts = .{ 0, 0, 0 }, .dispatches = @intCast(dg.ops.items.len) };
         }
         const dtoks = self.ioPtr([4]u32, self.io_layout.mtp_draft_toks);
         if (dtoks[0] >= VOCAB or dtoks[1] >= VOCAB or dtoks[2] >= VOCAB) return error.InvalidModelOutput;
         self.mtp_pos = pos0 + accepted_k;
         self.mtp_ready = false;
+        self.mtp_expect_tok = bonus_tok;
         return .{ .drafts = .{ dtoks[0], dtoks[1], dtoks[2] }, .dispatches = @intCast(dg.ops.items.len) };
     }
 };

@@ -161,7 +161,7 @@ pub fn pickVictimSlot(
     var best_hits: u32 = std.math.maxInt(u32);
     var best_last: u32 = std.math.maxInt(u32);
 
-    for (slot_start .. slot_start + slot_count) |si| {
+    for (slot_start..slot_start + slot_count) |si| {
         const sl = &slots[si];
         if (sl.state == .cold) {
             return .{ .slot = @intCast(si), .is_cold = true, .hits = 0, .last_step = 0 };

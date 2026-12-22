@@ -14,6 +14,20 @@ const cache = @import("cache.zig");
 
 pub const ModelFamily = cache.ModelFamily;
 pub const AnyPrefixSnapshot = cache.AnyPrefixSnapshot;
+pub const S4NextAction = mistral5_agx.Mistral5Agx.S4NextAction;
+
+pub const CandDeltaPlan = struct {
+    use_gpu_cands: bool = false,
+    delta: f32 = 0.0,
+    force_full_lm: bool = false,
+};
+
+pub const SelfCommitMtpResult = struct {
+    tok0: u32,
+    tok1: u32,
+    accepted: bool,
+    next_draft: u32,
+};
 
 fn toStepResult(r: anytype) qwen4.StepResult {
     return .{ .next_tok = r.next_tok, .max_logit = r.max_logit, .dispatches = r.dispatches };
@@ -70,6 +84,66 @@ pub const ServeEngine = union(enum) {
 
     pub fn hasMtpChunkPrefill(self: ServeEngine) bool {
         return self == .m5_agx or self == .q4_agx;
+    }
+
+    pub fn hasPlainChunkPrefill(self: ServeEngine) bool {
+        return self == .m5_nv;
+    }
+
+    /// True when the backend samples/commits acceptance internally inside `stepVerifyAndDraft`
+    /// (Mistral5Nv) rather than exposing provisional logits for server-managed commit/rollback.
+    pub fn hasSelfCommitMtp(self: ServeEngine) bool {
+        return self == .m5_nv;
+    }
+
+    pub fn canSelfCommitMtpDraft(self: ServeEngine) bool {
+        return switch (self) {
+            .m5_nv => |m| m.canMtpDraft(),
+            else => false,
+        };
+    }
+
+    pub fn supportsMultiVerifyS4(self: ServeEngine) bool {
+        return switch (self) {
+            .m5_agx => |m| m.canVerifyS4(),
+            else => false,
+        };
+    }
+
+    /// Context position where sparse-attention mode flips (0 if no transition).
+    pub fn s4BoundaryPos(self: ServeEngine) u32 {
+        return switch (self) {
+            .m5_agx => mistral5_agx.DSA_TOPK,
+            else => 0,
+        };
+    }
+
+    /// Compute backend-appropriate GPU candidate-compaction delta and full-LM fallback flag.
+    pub fn planCandDelta(self: ServeEngine, s_cfg: sampler.SampleConfig) CandDeltaPlan {
+        var use_gpu_cands = !s_cfg.isGreedy() and !s_cfg.hasPenalties() and s_cfg.top_k >= 1 and s_cfg.top_k <= sampler.FilteredDist.MAX_CANDS;
+        var delta: f32 = 0.0;
+        const is_agx = (self == .m5_agx or self == .q4_agx);
+        if (use_gpu_cands) {
+            if (is_agx) {
+                delta = @max(3.5, 11.5 * s_cfg.temperature);
+                if (s_cfg.min_p > 0.0 and s_cfg.min_p < 1.0 and s_cfg.top_p >= 1.0) {
+                    delta = @min(delta, -@log(s_cfg.min_p) * s_cfg.temperature + 0.5);
+                }
+                if (delta > 10.5) {
+                    use_gpu_cands = false;
+                    delta = 0.0;
+                }
+            } else if (self == .m5_nv) {
+                delta = @max(3.5, 11.5 * s_cfg.temperature);
+            } else {
+                delta = @max(10.0, 14.0 * s_cfg.temperature);
+            }
+        }
+        return .{
+            .use_gpu_cands = use_gpu_cands,
+            .delta = delta,
+            .force_full_lm = is_agx and !s_cfg.isGreedy() and !use_gpu_cands,
+        };
     }
 
     pub fn vocabSize(self: ServeEngine) u32 {
@@ -314,6 +388,58 @@ pub const ServeEngine = union(enum) {
         return switch (self) {
             .m5_nv => error.UnsupportedOperation,
             inline else => |m| m.mtpRedraftSlot1(mtp_pos_target, sampled_tok1),
+        };
+    }
+
+    pub fn ensurePrimedForS4(self: ServeEngine, anchor: u32) !void {
+        return switch (self) {
+            .m5_agx => |m| m.ensurePrimedForS4(anchor),
+            else => error.UnsupportedOperation,
+        };
+    }
+
+    pub fn stepVerifyS4(self: ServeEngine, anchor: u32, drafts: [3]u32) !mistral5_agx.VerifyS4Result {
+        return switch (self) {
+            .m5_agx => |m| m.stepVerifyS4(anchor, drafts),
+            else => error.UnsupportedOperation,
+        };
+    }
+
+    pub fn commitS4(self: ServeEngine, pos0: u32, accepted_k: u32, obs_toks: []const u32, bonus_tok: u32, next: S4NextAction) !u32 {
+        return switch (self) {
+            .m5_agx => |m| m.commitS4(pos0, accepted_k, obs_toks, bonus_tok, next),
+            else => error.UnsupportedOperation,
+        };
+    }
+
+    pub fn rewindMtpToTail(self: ServeEngine) void {
+        switch (self) {
+            .m5_agx => |m| m.rewindToTail(),
+            else => {},
+        }
+    }
+
+    pub fn stepOneTrackedMtp(self: ServeEngine, anchor: u32) !qwen4.StepResult {
+        return switch (self) {
+            .m5_agx => |m| toStepResult(try m.prefillForMtpChunk(&.{anchor}, true, null)),
+            else => self.stepOnePlain(anchor),
+        };
+    }
+
+    pub fn stepSelfCommitS1(self: ServeEngine, anchor: u32, samp: ?sampler.SampleConfig, rng: ?*std.Random.Xoshiro256) !u32 {
+        return switch (self) {
+            .m5_nv => |m| (try m.decodeOne(anchor, samp, rng, null)).token_id,
+            else => error.UnsupportedOperation,
+        };
+    }
+
+    pub fn stepSelfCommitMtp(self: ServeEngine, anchor: u32, draft: u32, samp: ?sampler.SampleConfig, rng: ?*std.Random.Xoshiro256, want_next: bool) !SelfCommitMtpResult {
+        return switch (self) {
+            .m5_nv => |m| blk: {
+                const vr = try m.stepVerifyAndDraft(anchor, draft, samp, rng, null, want_next);
+                break :blk .{ .tok0 = vr.tok0, .tok1 = vr.tok1, .accepted = vr.accepted, .next_draft = vr.next_draft };
+            },
+            else => error.UnsupportedOperation,
         };
     }
 

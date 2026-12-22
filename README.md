@@ -158,6 +158,16 @@ Use `/model` to switch models or `/tako` to view live speed, context size, and c
 
 ---
 
+## Acknowledgements & Prior Art
+
+`tako` is a standalone, pure-Zig, zero-dependency engine that builds upon ideas and Linux kernel interfaces pioneered by open-source projects:
+
+- **[neuralsplice](https://github.com/joshuaswarren/neuralsplice)** (Apache-2.0, Joshua Warren) — Inspiration for `tako`'s adaptive speculative depth controller (`ReflexController`) and zero-weight history/n-gram prompt-lookup drafting (`NgramLookup`, `S=4`) in [`src/server/speculate.zig`](src/server/speculate.zig).
+- **[omarchy-ane](https://github.com/joshuaswarren/omarchy-ane)** (Joshua Warren) — Linux Dual-ANE kernel driver (`ane.ko`, ABI 1.1) and Apple H13 Neural Engine hardware/template interface targeted by [`src/hal/apple/ane_device.zig`](src/hal/apple/ane_device.zig) and [`src/hal/apple/ane_templates.zig`](src/hal/apple/ane_templates.zig).
+- **Asahi Linux (`drm_asahi`)**, **NVIDIA `open-gpu-kernel-modules`**, and **Linux AMD KFD (`amdkfd`)** — Direct kernel UAPI interfaces spoken via raw Linux `ioctl`/`mmap` syscalls with zero user-space runtime libraries.
+
+---
+
 ## Documentation
 
 | Guide | What You Will Find There |

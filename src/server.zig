@@ -830,4 +830,5 @@ test {
     _ = engine_mod;
     _ = response;
     _ = inference;
+    _ = @import("server/speculate.zig");
 }

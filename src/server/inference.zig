@@ -19,6 +19,7 @@ const http = @import("http.zig");
 const cache = @import("cache.zig");
 const engine_mod = @import("engine.zig");
 const response = @import("response.zig");
+const speculate = @import("speculate.zig");
 
 const OwnerId = http.OwnerId;
 const g_stop_requested = &http.g_stop_requested;
@@ -458,7 +459,7 @@ fn runPrefillWithCheckpoints(
                 const res = if (observe_mtp and st.engine.hasMtpChunkPrefill()) blk_sm: {
                     const hint: ?u32 = if (seg_off + take < seg.len) seg[seg_off + take] else null;
                     break :blk_sm st.engine.prefillForMtpChunk(sub, false, hint);
-                } else if (st.engine == .m5_nv)
+                } else if (st.engine.hasPlainChunkPrefill())
                     st.engine.prefillChunkPlain(sub, false)
                 else if (observe_mtp)
                     st.engine.prefillForMtp(sub)
@@ -632,7 +633,7 @@ const TokenEmitter = struct {
         return true;
     }
 
-    fn emit(self: *TokenEmitter, tok_id: u32, track_penalties: bool) bool {
+    pub fn emit(self: *TokenEmitter, tok_id: u32, track_penalties: bool) bool {
         self.all_tokens.append(self.allocator, tok_id) catch {};
         if (track_penalties) {
             const gop = self.seen_counts.getOrPut(self.allocator, tok_id) catch null;
@@ -735,198 +736,6 @@ const TokenEmitter = struct {
     }
 };
 
-const DecodeStats = struct {
-    decode_failed: bool = false,
-    mtp_verify_steps: u64 = 0,
-    mtp_accepted_drafts: u64 = 0,
-};
-
-fn runDecodeLoop(
-    st: anytype,
-    fd: i32,
-    p: *const ParsedParams,
-    first_tok: u32,
-    use_mtp: bool,
-    think_end_tok: u32,
-    em: *TokenEmitter,
-    rng: *std.Random.Xoshiro256,
-) DecodeStats {
-    var stats: DecodeStats = .{};
-    if (em.stop_hit or em.completion_tokens >= p.max_tokens) return stats;
-
-    if (use_mtp and st.engine == .m5_nv and st.engine.m5_nv.canMtpDraft()) {
-        const m5 = st.engine.m5_nv;
-        const m5_samp: ?sampler.SampleConfig = if (p.s_cfg.isGreedy()) null else p.s_cfg;
-        var anchor = first_tok;
-        var cur_draft: u32 = m5.mtpDraftInitial(anchor) catch {
-            stats.decode_failed = true;
-            return stats;
-        };
-        var fallback_s1 = false;
-        while (!stats.decode_failed and !em.stop_hit and !em.client_disconnected and em.completion_tokens < p.max_tokens and !g_stop_requested.load(.acquire)) {
-            if (clientSocketClosed(fd)) {
-                em.client_disconnected = true;
-                break;
-            }
-            const force_think_end = em.think_budget.shouldForceClose(em.parser.curState());
-            if (fallback_s1 or force_think_end or m5.pos + 2 > m5.max_ctx or m5.mtp_pos + 2 > m5.max_ctx) {
-                if (m5.pos >= m5.max_ctx) break;
-                const r = m5.decodeOne(anchor, if (force_think_end) null else m5_samp, if (force_think_end) null else rng, null) catch {
-                    stats.decode_failed = true;
-                    break;
-                };
-                const next_t: u32 = if (force_think_end) blk_ft: {
-                    em.think_budget.forced_closed = true;
-                    fallback_s1 = true;
-                    break :blk_ft think_end_tok;
-                } else r.token_id;
-                anchor = next_t;
-                _ = em.emit(next_t, false);
-                continue;
-            }
-            const want_next = (em.completion_tokens + 1 < p.max_tokens);
-            const vr = m5.stepVerifyAndDraft(anchor, cur_draft, m5_samp, rng, null, want_next) catch {
-                stats.decode_failed = true;
-                break;
-            };
-            _ = em.emit(vr.tok0, false);
-            if (vr.accepted) {
-                if (!em.stop_hit and em.completion_tokens < p.max_tokens) {
-                    _ = em.emit(vr.tok1, false);
-                }
-                anchor = vr.tok1;
-            } else {
-                anchor = vr.tok0;
-            }
-            cur_draft = vr.next_draft;
-        }
-        return stats;
-    }
-
-    if (use_mtp and st.engine != .m5_nv) {
-        var anchor = first_tok;
-        var cur_draft: u32 = st.engine.mtpDraftInitial(anchor) catch {
-            stats.decode_failed = true;
-            return stats;
-        };
-        while (!stats.decode_failed and !em.stop_hit and !em.client_disconnected and em.completion_tokens < p.max_tokens and !g_stop_requested.load(.acquire)) {
-            if (clientSocketClosed(fd)) {
-                em.client_disconnected = true;
-                break;
-            }
-            const force_think_end = em.think_budget.shouldForceClose(em.parser.curState());
-            if (st.engine.curPos() + 2 > st.engine.maxCtx() or st.engine.curMtpPos() + 2 > st.engine.maxCtx()) {
-                if (st.engine.curPos() >= st.engine.maxCtx()) break;
-                const r = st.engine.stepOnePlain(anchor) catch {
-                    stats.decode_failed = true;
-                    break;
-                };
-                const next_t: u32 = if (force_think_end) blk_ft: {
-                    em.think_budget.forced_closed = true;
-                    break :blk_ft think_end_tok;
-                } else if (p.s_cfg.isGreedy()) r.next_tok else blk: {
-                    const d = st.engine.buildDistForSlot(0, p.s_cfg, null) catch {
-                        stats.decode_failed = true;
-                        break;
-                    };
-                    break :blk d.sample(rng);
-                };
-                _ = em.emit(next_t, false);
-                break;
-            }
-
-            const pos0 = st.engine.curPos();
-            const vr = st.engine.stepVerifyAndDraft(anchor, cur_draft) catch {
-                stats.decode_failed = true;
-                break;
-            };
-            stats.mtp_verify_steps += 1;
-
-            var accepted = false;
-            var bonus_tok: u32 = vr.tok0;
-            if (force_think_end) {
-                em.think_budget.forced_closed = true;
-                accepted = (cur_draft == think_end_tok);
-                bonus_tok = think_end_tok;
-            } else if (p.s_cfg.isGreedy()) {
-                accepted = (vr.tok0 == cur_draft);
-                bonus_tok = vr.tok0;
-            } else {
-                const p0 = st.engine.buildDistForSlot(0, p.s_cfg, null) catch {
-                    st.engine.markPoisoned();
-                    stats.decode_failed = true;
-                    break;
-                };
-                const p_acc = p0.probOf(cur_draft);
-                accepted = (p_acc >= 1.0) or (p_acc > 0.0 and rng.random().float(f32) < p_acc);
-                if (!accepted) bonus_tok = sampler.sampleExcluding(&p0, cur_draft, rng);
-            }
-
-            if (accepted) {
-                stats.mtp_accepted_drafts += 1;
-                st.engine.commitFastAccept(pos0);
-                _ = em.emit(cur_draft, false);
-                if (!em.stop_hit and em.completion_tokens < p.max_tokens) {
-                    const tok1: u32 = if (p.s_cfg.isGreedy()) vr.tok1 else blk_t1: {
-                        const p1 = st.engine.buildDistForSlot(1, p.s_cfg, null) catch {
-                            stats.decode_failed = true;
-                            break;
-                        };
-                        break :blk_t1 p1.sample(rng);
-                    };
-                    _ = em.emit(tok1, false);
-                    anchor = tok1;
-                    if (!em.stop_hit and em.completion_tokens < p.max_tokens) {
-                        cur_draft = if (tok1 == vr.tok1)
-                            vr.spec_next_draft
-                        else
-                            (st.engine.mtpRedraftSlot1(pos0 + 1, tok1) catch {
-                                stats.decode_failed = true;
-                                break;
-                            });
-                    }
-                }
-            } else {
-                _ = em.emit(bonus_tok, false);
-                const want_more = !em.stop_hit and em.completion_tokens < p.max_tokens;
-                cur_draft = st.engine.mtpRollbackAndDraft(pos0, bonus_tok, want_more) catch {
-                    stats.decode_failed = true;
-                    break;
-                };
-                anchor = bonus_tok;
-            }
-        }
-        return stats;
-    }
-
-    var cur_tok = first_tok;
-    while (!stats.decode_failed and !em.stop_hit and !em.client_disconnected and em.completion_tokens < p.max_tokens and !g_stop_requested.load(.acquire)) {
-        if (clientSocketClosed(fd)) {
-            em.client_disconnected = true;
-            break;
-        }
-        if (st.engine.curPos() >= st.engine.maxCtx()) break;
-        const force_think_end = em.think_budget.shouldForceClose(em.parser.curState());
-        const r = st.engine.stepOnePlain(cur_tok) catch {
-            stats.decode_failed = true;
-            break;
-        };
-        const next_t: u32 = if (force_think_end) blk_ft: {
-            em.think_budget.forced_closed = true;
-            break :blk_ft think_end_tok;
-        } else if (p.s_cfg.isGreedy()) r.next_tok else blk: {
-            const d = st.engine.buildDistForSlot(0, p.s_cfg, if (p.s_cfg.hasPenalties()) em.seen_counts else null) catch {
-                stats.decode_failed = true;
-                break;
-            };
-            break :blk d.sample(rng);
-        };
-        cur_tok = next_t;
-        _ = em.emit(cur_tok, p.s_cfg.hasPenalties());
-    }
-    return stats;
-}
-
 fn sendStreamOrJsonError(fd: i32, allocator: std.mem.Allocator, stream: bool, is_ollama: bool, status: []const u8, msg: []const u8, cors: ?[]const u8) void {
     if (stream) {
         if (is_ollama) {
@@ -1006,27 +815,10 @@ pub fn handleInferenceRequest(st: anytype, fd: i32, req_body: []const u8, mode: 
         };
     };
 
-    var use_gpu_cands = !params.s_cfg.isGreedy() and !params.s_cfg.hasPenalties() and params.s_cfg.top_k >= 1 and params.s_cfg.top_k <= sampler.FilteredDist.MAX_CANDS;
-    var req_cand_delta: f32 = 0.0;
-    if (use_gpu_cands) {
-        if (st.engine == .m5_agx or st.engine == .q4_agx) {
-            req_cand_delta = @max(3.5, 11.5 * params.s_cfg.temperature);
-            if (params.s_cfg.min_p > 0.0 and params.s_cfg.min_p < 1.0 and params.s_cfg.top_p >= 1.0) {
-                req_cand_delta = @min(req_cand_delta, -@log(params.s_cfg.min_p) * params.s_cfg.temperature + 0.5);
-            }
-            if (req_cand_delta > 10.5) {
-                use_gpu_cands = false;
-                req_cand_delta = 0.0;
-            }
-        } else if (st.engine == .m5_nv) {
-            req_cand_delta = @max(3.5, 11.5 * params.s_cfg.temperature);
-        } else {
-            req_cand_delta = @max(10.0, 14.0 * params.s_cfg.temperature);
-        }
-    }
-    st.engine.setCandDelta(req_cand_delta);
+    const cand_plan = st.engine.planCandDelta(params.s_cfg);
+    st.engine.setCandDelta(cand_plan.delta);
     defer st.engine.setCandDelta(0.0);
-    st.engine.setLmForceFull((st.engine == .m5_agx or st.engine == .q4_agx) and !params.s_cfg.isGreedy() and !use_gpu_cands);
+    st.engine.setLmForceFull(cand_plan.force_full_lm);
     defer st.engine.setLmForceFull(false);
 
     const observe_mtp = st.cfg.use_mtp and st.engine.hasMtp();
@@ -1116,7 +908,7 @@ pub fn handleInferenceRequest(st: anytype, fd: i32, req_body: []const u8, mode: 
     if (params.max_tokens > 0) {
         _ = em.emit(first_tok, params.s_cfg.hasPenalties());
     }
-    const dec = runDecodeLoop(st, fd, &params, first_tok, use_mtp, think_end_tok, &em, &rng);
+    const dec = speculate.runDecodeLoop(st, fd, &params, first_tok, use_mtp, think_end_tok, &em, &rng);
     const t_done = nowNs();
     const gen_ns = t_done - t_gen0;
     const total_ns = t_done - t_req0;
@@ -1174,18 +966,20 @@ pub fn handleInferenceRequest(st: anytype, fd: i32, req_body: []const u8, mode: 
     else
         "";
     const req_ane_chunks = st.engine.aneChunksExecuted() -| ane_chunks0;
-    var ane_note_buf: [64]u8 = undefined;
-    const ane_note: []const u8 = blk_note: {
-        if (req_ane_chunks > 0 and dec.mtp_verify_steps > 0) {
-            const pct = (dec.mtp_accepted_drafts * 100 + dec.mtp_verify_steps / 2) / dec.mtp_verify_steps;
-            break :blk_note std.fmt.bufPrint(&ane_note_buf, " ane_chunks={d} mtp_acc={d}%", .{ req_ane_chunks, pct }) catch "";
-        } else if (req_ane_chunks > 0) {
-            break :blk_note std.fmt.bufPrint(&ane_note_buf, " ane_chunks={d}", .{req_ane_chunks}) catch "";
-        } else if (dec.mtp_verify_steps > 0) {
-            const pct = (dec.mtp_accepted_drafts * 100 + dec.mtp_verify_steps / 2) / dec.mtp_verify_steps;
-            break :blk_note std.fmt.bufPrint(&ane_note_buf, " mtp_acc={d}%", .{pct}) catch "";
-        } else break :blk_note "";
-    };
+    var ane_note_buf: [96]u8 = undefined;
+    var ane_len: usize = 0;
+    if (req_ane_chunks > 0) {
+        if (std.fmt.bufPrint(ane_note_buf[ane_len..], " ane_chunks={d}", .{req_ane_chunks})) |s| ane_len += s.len else |_| {}
+    }
+    if (dec.mtp_verify_steps > 0) {
+        const pct = (dec.mtp_accepted_drafts * 100 + dec.mtp_verify_steps / 2) / dec.mtp_verify_steps;
+        if (std.fmt.bufPrint(ane_note_buf[ane_len..], " mtp_acc={d}%", .{pct})) |s| ane_len += s.len else |_| {}
+    }
+    if (dec.s4_verify_steps > 0) {
+        const pct4 = (dec.s4_accepted_drafts * 100 + (dec.s4_verify_steps * 3) / 2) / (dec.s4_verify_steps * 3);
+        if (std.fmt.bufPrint(ane_note_buf[ane_len..], " lookup_s4={d}({d}%)", .{ dec.s4_verify_steps, pct4 })) |s| ane_len += s.len else |_| {}
+    }
+    const ane_note: []const u8 = ane_note_buf[0..ane_len];
     const req_evicts = st.prefix_cache.evictions -| evicts0;
     var ev_note_buf: [64]u8 = undefined;
     const ev_note: []const u8 = if (req_evicts > 0)

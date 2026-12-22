@@ -618,7 +618,7 @@ pub const WeightStore = struct {
         }
 
         const slab = &self.host_slabs.items[sidx];
-        const dst_slice = slab.hostSlice().?[@intCast(off) .. @intCast(off + src.len)];
+        const dst_slice = slab.hostSlice().?[@intCast(off)..@intCast(off + src.len)];
         if (fold_one) {
             if ((src.len & 1) != 0) return error.InvalidBf16Length;
             const dst_u16: [*]u16 = @ptrCast(@alignCast(dst_slice.ptr));

@@ -72,7 +72,7 @@ pub const SafetensorsFile = struct {
                 _ = linux.munmap(@constCast(mapped.ptr), mapped.len);
                 _ = linux.close(fd);
             } else {
-                _ = c.munmap(@constCast(@ptrCast(mapped.ptr)), mapped.len);
+                _ = c.munmap(@ptrCast(@constCast(mapped.ptr)), mapped.len);
                 _ = c.close(fd);
             }
         }
@@ -242,7 +242,7 @@ pub const SafetensorsFile = struct {
             _ = linux.munmap(@constCast(self.mapped.ptr), self.mapped.len);
             _ = linux.close(self.fd);
         } else {
-            _ = c.munmap(@constCast(@ptrCast(self.mapped.ptr)), self.mapped.len);
+            _ = c.munmap(@ptrCast(@constCast(self.mapped.ptr)), self.mapped.len);
             _ = c.close(self.fd);
         }
     }

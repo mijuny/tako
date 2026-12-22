@@ -685,7 +685,7 @@ pub const M5ExpertTierManager = struct {
             var victim_idx: ?u32 = null;
             var best_hits: u32 = std.math.maxInt(u32);
             var best_last: u64 = std.math.maxInt(u64);
-            for (slot_start .. slot_start + slot_count) |si| {
+            for (slot_start..slot_start + slot_count) |si| {
                 const sl = &self.slots[si];
                 if (sl.state == .cold) {
                     victim_idx = @intCast(si);
