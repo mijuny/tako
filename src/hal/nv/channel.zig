@@ -124,7 +124,7 @@ pub const NvChannel = struct {
         self.sem_buf = try mem.allocBuffer(rm_sess, uvm_sess, 4096, .host_coherent, .control_low40, true);
         @memset(self.sem_buf.hostSlice().?, 0);
 
-        // 2. Allocate KEPLER_CHANNEL_GROUP_A (TSG) using the exact driver ABI profile (595=20B vs 615=28B).
+        // 2. Allocate KEPLER_CHANNEL_GROUP_A (TSG) using the exact driver ABI profile (595=20B, 615=28B, 620=32B).
         self.h_tsg = switch (rm_sess.profile) {
             .v595 => blk: {
                 var p: abi.NvChannelGroupAllocParams595 = .{
@@ -140,16 +140,34 @@ pub const NvChannel = struct {
                 };
                 break :blk try rm_sess.rmAlloc(rm_sess.h_client, rm_sess.h_device, abi.KEPLER_CHANNEL_GROUP_A, &p);
             },
+            .v620 => blk: {
+                var p: abi.NvChannelGroupAllocParams620 = .{
+                    .h_va_space = rm_sess.h_vaspace,
+                    .engine_type = cfg.engine_type,
+                };
+                break :blk try rm_sess.rmAlloc(rm_sess.h_client, rm_sess.h_device, abi.KEPLER_CHANNEL_GROUP_A, &p);
+            },
         };
 
-        // 3. Allocate FERMI_CONTEXT_SHARE_A as a child of the TSG.
-        var ctx_p: abi.NvCtxshareAllocationParameters = .{
-            .h_va_space = rm_sess.h_vaspace,
-            .flags = 0,
+        // 3. Allocate FERMI_CONTEXT_SHARE_A as a child of the TSG (595/615=12B, 620=16B).
+        self.h_ctxshare = switch (rm_sess.profile) {
+            .v595, .v615 => blk: {
+                var ctx_p: abi.NvCtxshareAllocationParameters = .{
+                    .h_va_space = rm_sess.h_vaspace,
+                    .flags = 0,
+                };
+                break :blk try rm_sess.rmAlloc(rm_sess.h_client, self.h_tsg, abi.FERMI_CONTEXT_SHARE_A, &ctx_p);
+            },
+            .v620 => blk: {
+                var ctx_p: abi.NvCtxshareAllocationParameters620 = .{
+                    .h_va_space = rm_sess.h_vaspace,
+                    .flags = 0,
+                };
+                break :blk try rm_sess.rmAlloc(rm_sess.h_client, self.h_tsg, abi.FERMI_CONTEXT_SHARE_A, &ctx_p);
+            },
         };
-        self.h_ctxshare = try rm_sess.rmAlloc(rm_sess.h_client, self.h_tsg, abi.FERMI_CONTEXT_SHARE_A, &ctx_p);
 
-        // 4. Allocate GPFIFO channel under the TSG using the exact driver ABI profile (595=368B vs 615=376B).
+        // 4. Allocate GPFIFO channel under the TSG using the exact driver ABI profile (595=368B, 615/620=376B).
         const h_notifier = self.notifier_buf.handle.nv.h_memory;
         const h_userd = self.userd_buf.handle.nv.h_memory;
         const gp_va = self.gpfifo_buf.gpu_va;
@@ -169,7 +187,7 @@ pub const NvChannel = struct {
                 p.userd_offset[0] = 0;
                 break :blk try rm_sess.rmAlloc(rm_sess.h_client, self.h_tsg, rm_sess.classes.gpfifo, &p);
             },
-            .v615 => blk: {
+            .v615, .v620 => blk: {
                 var p: abi.NvChannelAllocParams615 = .{
                     .h_object_error = h_notifier,
                     .h_object_buffer = 0,

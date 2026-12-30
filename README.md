@@ -15,7 +15,7 @@ Running an AI model on your own computer, instead of using an online service, ke
 Why that matters to you:
 
 - **Private:** Everything runs on your own computer and works fully offline, and `tako` collects no usage data. If several people share it over a local network, each can have their own access key, and `tako` wipes conversation data from graphics and system memory when it switches between users and when it shuts down.
-- **Nothing to break:** There are no add-on libraries or toolkit versions to keep in sync. If Linux recognizes your supported graphics card, `tako` runs.
+- **Little to break:** There are no add-on libraries or toolkit versions to keep in sync. On NVIDIA cards, `tako` works with the driver versions it has been checked against (595, 615 and 620). With any other version it stops with a clear message instead of guessing.
 - **Fast:** With fewer layers in the way, `tako` ran **10–49% faster** in most of our measurements than an engine built on Vulkan (a common graphics layer) on the same hardware. It also remembers the conversation so far, so a follow-up starts in a fraction of a second instead of re-reading tens of thousands of words.
 - **Small enough to check:** The program itself is about 62,000 lines of Zig code and uses no third-party packages, so its security can be checked by reading it.
 - **Safe on the computer you work on:** It is designed not to freeze your screen or leave memory behind: it runs at low priority on Apple Silicon, keeps part of the card's memory free for the display on AMD desktops, and checks on every exit that all memory was released.

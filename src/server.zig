@@ -234,7 +234,7 @@ fn handleClient(st: *ServerState, fd: i32) void {
             return;
         }
         if (std.mem.eql(u8, req.path, "/api/version")) {
-            sendHttpResponse(fd, "200 OK", "application/json", "{\"version\":\"0.7.0-tako\"}", st.cfg.cors_origin);
+            sendHttpResponse(fd, "200 OK", "application/json", "{\"version\":\"0.7.1-tako\"}", st.cfg.cors_origin);
             return;
         }
     } else if (std.mem.eql(u8, req.method, "POST")) {

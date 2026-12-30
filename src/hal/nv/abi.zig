@@ -1,8 +1,8 @@
 //! Compiler-verified Linux NVIDIA Open Kernel Module RM & UVM ABI definitions.
 //!
-//! Supports explicit versioned RM driver ABI profiles (595.xx and 615.xx) so
-//! struct layout changes across kernel module branches (TSG 20 B vs 28 B,
-//! channel alloc 368 B vs 376 B, GR info 496 B vs 528 B) are selected
+//! Supports explicit versioned RM driver ABI profiles (595.xx, 615.xx, and 620.xx) so
+//! struct layout changes across kernel module branches (TSG 20/28/32 B, CtxShare
+//! 12/16 B, channel alloc 368/376 B, GR info 496/528 B) are selected
 //! explicitly from the queried kernel driver version and verified by unit tests.
 
 const std = @import("std");
@@ -18,8 +18,9 @@ pub const UVM_MAX_GPUS: usize = NV_MAX_DEVICES * UVM_PARENT_ID_MAX_SUB_PROCESSOR
 /// Explicit RM ABI profile selected from the running kernel module version.
 /// Unverified driver branches are rejected before issuing version-sensitive RM ioctls.
 pub const RmDriverProfile = enum {
-    v595, // 595.xx series (TSG=20B, Channel=368B, GR_INFO_V2=496B)
-    v615, // 615.xx series (TSG=28B, Channel=376B, GR_INFO_V2=528B)
+    v595, // 595.xx series (TSG=20B, CtxShare=12B, Channel=368B, GR_INFO_V2=496B)
+    v615, // 615.xx series (TSG=28B, CtxShare=12B, Channel=376B, GR_INFO_V2=528B)
+    v620, // 620.xx series (TSG=32B, CtxShare=16B, Channel=376B, GR_INFO_V2=528B)
 
     pub fn fromVersionString(ver: []const u8) ?RmDriverProfile {
         const dot = std.mem.indexOfScalar(u8, ver, '.') orelse return null;
@@ -27,6 +28,7 @@ pub const RmDriverProfile = enum {
         return switch (major) {
             595 => .v595,
             615 => .v615,
+            620 => .v620,
             else => null,
         };
     }
@@ -422,10 +424,18 @@ pub const NvVaspaceAllocationParameters = extern struct {
     _pad1: u32 = 0,
 };
 
+// Versioned CtxShare allocation structs: 12 B on 595/615 vs 16 B on 620 (trailing NvHandle reserved).
 pub const NvCtxshareAllocationParameters = extern struct {
     h_va_space: u32 = 0,
     flags: u32 = 0,
     subctx_id: u32 = 0,
+};
+
+pub const NvCtxshareAllocationParameters620 = extern struct {
+    h_va_space: u32 = 0,
+    flags: u32 = 0,
+    subctx_id: u32 = 0,
+    reserved: u32 = 0,
 };
 
 pub const NvMemoryDescParams = extern struct {
@@ -435,7 +445,7 @@ pub const NvMemoryDescParams = extern struct {
     cache_attrib: u32 = 0,
 };
 
-// Versioned TSG allocation structs: 20 B on driver 595 vs 28 B on driver 615!
+// Versioned TSG allocation structs: 20 B on 595, 28 B on 615, 32 B on 620 (NvHandle reserved2 before internalFlags).
 pub const NvChannelGroupAllocParams595 = extern struct {
     h_object_error: u32 = 0,
     h_object_ecc_error: u32 = 0,
@@ -453,6 +463,18 @@ pub const NvChannelGroupAllocParams615 = extern struct {
     is_vgpu_plugin: u8 = 0,
     _pad0: [3]u8 = .{0} ** 3,
     extra_reserved: [2]u32 = .{ 0, 0 },
+};
+
+pub const NvChannelGroupAllocParams620 = extern struct {
+    h_object_error: u32 = 0,
+    h_object_ecc_error: u32 = 0,
+    h_va_space: u32 = 0,
+    engine_type: u32 = 0,
+    is_vgpu_plugin: u8 = 0,
+    _pad0: [3]u8 = .{0} ** 3,
+    reserved: u32 = 0,
+    reserved2: u32 = 0,
+    internal_flags: u32 = 0,
 };
 
 // Versioned GPFIFO Channel allocation structs: 368 B on 595 vs 376 B on 615!
@@ -756,13 +778,15 @@ pub fn statusName(status: u32) []const u8 {
 }
 
 // -----------------------------------------------------------------------------
-// Compile-time & unit-test ABI assertions matching 595.112.07 & 615.78.08 headers
+// Compile-time & unit-test ABI assertions matching 595.112.07, 615.78.08 & 620.85.02 headers
 // -----------------------------------------------------------------------------
 
-test "NVIDIA RM & UVM ABI struct sizes and offsets (595 & 615 profiles)" {
+test "NVIDIA RM & UVM ABI struct sizes and offsets (595, 615 & 620 profiles)" {
     try std.testing.expectEqual(@as(?RmDriverProfile, .v595), RmDriverProfile.fromVersionString("595.112.07"));
     try std.testing.expectEqual(@as(?RmDriverProfile, .v615), RmDriverProfile.fromVersionString("615.78.08"));
+    try std.testing.expectEqual(@as(?RmDriverProfile, .v620), RmDriverProfile.fromVersionString("620.85.02"));
     try std.testing.expectEqual(@as(?RmDriverProfile, null), RmDriverProfile.fromVersionString("550.90.07"));
+    try std.testing.expectEqual(@as(?RmDriverProfile, null), RmDriverProfile.fromVersionString("625.00.00"));
 
     // Core RM structs
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(NvIoctlCardInfo));
@@ -778,10 +802,17 @@ test "NVIDIA RM & UVM ABI struct sizes and offsets (595 & 615 profiles)" {
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(NvVaspaceAllocationParameters));
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(NvVaspaceAllocationParameters, "pasid"));
 
-    // Versioned TSG structs (20 B on 595 vs 28 B on 615)
+    // Versioned TSG & CtxShare structs (TSG: 20/28/32 B; CtxShare: 12/16 B)
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(NvChannelGroupAllocParams595));
     try std.testing.expectEqual(@as(usize, 28), @sizeOf(NvChannelGroupAllocParams615));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(NvChannelGroupAllocParams620));
+    try std.testing.expectEqual(@as(usize, 20), @offsetOf(NvChannelGroupAllocParams620, "reserved"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(NvChannelGroupAllocParams620, "reserved2"));
+    try std.testing.expectEqual(@as(usize, 28), @offsetOf(NvChannelGroupAllocParams620, "internal_flags"));
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(NvCtxshareAllocationParameters));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(NvCtxshareAllocationParameters620));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(NvCtxshareAllocationParameters620, "subctx_id"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(NvCtxshareAllocationParameters620, "reserved"));
 
     // Versioned Channel structs (368 B on 595 vs 376 B on 615)
     try std.testing.expectEqual(@as(usize, 368), @sizeOf(NvChannelAllocParams595));

@@ -55,7 +55,7 @@ src/
     capabilities.zig    # Required core vs optional backend extensions (separate caps from tuning policy)
 
     nv/                 # Phase 1: Bare-Metal NVIDIA RTX (SM 86 + SM 120)
-      abi.zig           # Linux RM/UVM ABI definitions for 595.xx and 615.xx
+      abi.zig           # Linux RM/UVM ABI definitions for 595.xx, 615.xx and 620.xx
       discovery.zig     # NVIDIA device enumeration and GPU selection
       rm.zig            # RM session, class discovery, GPU identity and VRAM budget
       uvm.zig           # /dev/nvidia-uvm GPU/VASpace/channel/external-allocation registration

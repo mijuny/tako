@@ -103,7 +103,7 @@ pub const RmSession = struct {
         self.ctl_fd = try discovery.openDeviceRw("/dev/nvidiactl");
         self.driver_version_len = try discovery.queryDriverVersion(self.ctl_fd, &self.driver_version_buf);
         self.profile = abi.RmDriverProfile.fromVersionString(self.driverVersion()) orelse {
-            std.debug.print("Unsupported NVIDIA kernel RM driver profile: {s} (supported: 595.xx, 615.xx)\n", .{self.driverVersion()});
+            std.debug.print("Unsupported NVIDIA kernel RM driver profile: {s} (supported: 595.xx, 615.xx, 620.xx)\n", .{self.driverVersion()});
             return RmError.UnsupportedDriverProfile;
         };
 
@@ -222,7 +222,7 @@ pub const RmSession = struct {
                 try self.rmControl(self.h_subdevice, abi.NV2080_CTRL_CMD_GR_GET_INFO_V2, &gr);
                 return gr.gr_info_list[0].data;
             },
-            .v615 => {
+            .v615, .v620 => {
                 var gr: abi.Nv2080CtrlGrGetInfoV2Params615 = .{ .gr_info_list_size = 1 };
                 gr.gr_info_list[0] = .{ .index = abi.NV2080_CTRL_GR_INFO_INDEX_SM_VERSION };
                 try self.rmControl(self.h_subdevice, abi.NV2080_CTRL_CMD_GR_GET_INFO_V2, &gr);
