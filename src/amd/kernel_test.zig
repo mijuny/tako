@@ -110,7 +110,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
     const k_gdn = try dev.getKernel(&mod, QWEN4_HSACO_GFX1200, "amd_gdn_delta");
     const k_wmma = try dev.getKernel(&mod, QWEN4_HSACO_GFX1200, "amd_wmma_bf16_probe");
 
-    std.debug.print("tako amd-kernel-test on {s} (isa={s}, KFD={d}.{d}, 20 bare-metal Qwen4 kernels + AQL replay)\n", .{
+    std.debug.print("tako amd-kernel-test on {s} (isa={s}, KFD={d}.{d}, bare-metal Qwen4 kernels + AQL replay)\n", .{
         dev.node.name(),
         @tagName(dev.node.isa),
         dev.kfd_major,
@@ -1055,7 +1055,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
     std.debug.print("PASS: AMD-2 bare-metal gfx1200 Qwen4 inference kernels + RDNA4 WMMA verified!\n", .{});
 }
 
-test "parse embedded qwen4_gfx1200.hsaco and verify all 24 inference kernel ABIs + zero stack" {
+test "parse embedded qwen4_gfx1200.hsaco and verify 24 inference kernel ABIs + zero stack" {
     const img = try amd_hsaco.inspectImage(QWEN4_HSACO_GFX1200);
     const buf = try std.testing.allocator.alloc(u8, @intCast(img.load_span));
     defer std.testing.allocator.free(buf);

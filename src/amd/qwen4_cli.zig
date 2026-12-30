@@ -50,7 +50,7 @@ fn assertCandDistMatchesFull(
 
 pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (args.len < 1) {
-        std.debug.print("Usage: tako amd-qwen4-layer-test <model_dir> [--gpu <idx|pci>] [--vram-mb N]\n", .{});
+        std.debug.print("Usage: tako amd-qwen4-layer-test <model_dir> [--gpu <idx|pci>] [--vram-mb N] [--cache <path.tako>]\n", .{});
         return error.InvalidArguments;
     }
     const model_dir: []const u8 = args[0];
@@ -433,7 +433,7 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
 
 pub fn cmdAmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (args.len < 1) {
-        std.debug.print("Usage: tako amd-qwen4-gen <model_dir> [--gpu <idx|pci>] [--prompt <text>] [--max-tokens N] [--max-ctx N] [--vram-mb N] [--mtp|--no-mtp] [--no-think]\n", .{});
+        std.debug.print("Usage: tako amd-qwen4-gen <model_dir> [--gpu <idx|pci>] [--prompt <text>] [--max-tokens N] [--max-ctx N] [--vram-mb N] [--mtp|--no-mtp] [--think]\n", .{});
         return error.InvalidArguments;
     }
     const model_dir: []const u8 = args[0];

@@ -1,5 +1,5 @@
 // Bare-metal NVIDIA CUDA C Qwen4 35B-A3B Kernel Suite (compiled AOT via nvcc --cubin to sm_86 & sm_120).
-// Loaded directly through nano's strict ELF64 cubin loader and executed over QMDv3/QMDv5 + MMIO doorbell
+// Loaded directly through tako's strict ELF64 cubin loader and executed over QMDv3/QMDv5 + MMIO doorbell
 // with ZERO libcuda.so / libcudart.so runtime dependency.
 
 #include <stdint.h>

@@ -1271,7 +1271,7 @@ pub const Qwen4Nv = struct {
 
     /// 1-Submit Fused Speculative Verify (`[anchor, draft]`) + Next-Round MTP Draft 1!
     /// Uses cached VRAM-resident `.flat` replay graphs (`s2_mtp_graphs[gdn_buf_idx][bk]`)!
-    /// Caller MUST call either `commitFastAccept(pos0)` (when `tok0 == draft`) OR `mtpRollbackAndDraft(pos0, tok0)`!
+    /// Caller MUST call either `commitFastAccept(pos0)` (when `tok0 == draft`) OR `mtpRollbackAndDraft(pos0, tok0, draft_next)`!
     pub fn stepVerifyAndDraft(self: *Qwen4Nv, anchor: u32, draft: u32) !VerifyDraftResult {
         return self.stepVerifyAndDraftMode(anchor, draft, false);
     }

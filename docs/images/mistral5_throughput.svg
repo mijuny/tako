@@ -19,7 +19,7 @@
 </style></defs>
 <rect class="bg" x="1" y="1" width="1078" height="468" rx="12" ry="12"/>
 <text class="title" x="28" y="34">Mistral 5 Nano 95B-A7B — Bare-Metal NVIDIA RTX 5090 &amp; Apple M1 Ultra</text>
-<text class="subtitle" x="28" y="54">36-Layer Hybrid GDP-H3 + Sparse MQA/DSA + 512-Expert MXFP4 MoE + Block-32 FP8 + Native S=2 MTP (64K Context)</text>
+<text class="subtitle" x="28" y="54">36-Layer Hybrid GDP-H3 + Sparse MQA/DSA + 512-Expert MXFP4 MoE + Block-32 FP8 + Native S=2 MTP (up to 128K Context)</text>
 <rect x="28" y="68" width="12" height="12" rx="3" fill="#3fb950"/>
 <text class="leg" x="46" y="78.5">NVIDIA RTX 5090 32 GB (Hybrid VRAM + 16t AVX2 CPU + S=2 MTP)</text>
 <rect x="468" y="68" width="12" height="12" rx="3" fill="#d2a8ff"/>

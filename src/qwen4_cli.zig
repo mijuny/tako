@@ -2,7 +2,7 @@
 //!
 //! Supports:
 //!   - `--prompt <text>`: formatted via `chat_template.renderChatPrompt` (exact Qwen4 template)
-//!   - `--ids <csv>`: exact token-ID list for 1:1 parity against `tako`
+//!   - `--ids <csv>`: exact token-ID list for reproducible 1:1 parity checks
 //!   - `--kv-q8` (default) / `--kv-bf16`
 //!   - `--mode flat|chained|immediate|compare` (`qwen4-gen`)
 //!   - `--verify-parity` (`qwen4-mtp`: proves bit-exact `qwen4-mtp == qwen4-gen`!)
@@ -136,6 +136,7 @@ pub fn cmdQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
             \\usage: tako qwen4-gen <model_dir> [--gpu <idx|dbdf>] [--ids <csv> | --prompt <text>]
             \\                      [--tokens N] [--max-ctx N] [--mode flat|chained|immediate|compare]
             \\                      [--kv-q8 | --kv-bf16] [--no-think]
+            \\                      [--cache <path.tako>] [--vram-mb N] [--hybrid-moe] [--cpu-threads N] [--no-dma-promote]
             \\
         , .{});
         return error.MissingArgs;
@@ -602,7 +603,7 @@ pub fn cmdQwen4Mtp(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
         std.debug.print(
             \\usage: tako qwen4-mtp <model_dir> [--gpu <idx|dbdf>] [--ids <csv> | --prompt <text>]
             \\                      [--tokens N] [--max-ctx N] [--kv-q8 | --kv-bf16]
-            \\                      [--no-think] [--verify-parity]
+            \\                      [--no-think] [--verify-parity] [--trace-imm]
             \\
         , .{});
         return error.MissingArgs;

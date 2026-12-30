@@ -2,7 +2,7 @@
 .target sm_86
 .address_size 64
 
-// Bare-metal 8-bit Affine Quantized MatVec matching src/backend/shaders/qmm_affine8.comp.
+// Bare-metal 8-bit Affine Quantized MatVec (gs=64/128, BF16/F32).
 // Grid: (ceil(M / 4), S, 1), Block: (128, 1, 1) = 4 warps/block, 1 row/warp.
 // Uses 128-bit ld.global.nc.v4.u32 loads for packed uint8 weights (16 weights/vec4)
 // and bf16 activations (8 bf16/vec4), with per-group bf16 scales & biases (group_size = 64 or 128).

@@ -5,7 +5,7 @@
 //!   2. `renderRequestPrompt`   — render Qwen4 / Mistral 5 / raw completion prompt IDs
 //!   3. `resolvePrefixCache`    — multi-slot PrefixCache + KV archive lookup & restore
 //!   4. `runPrefillWithCheckpoints` — system/LCP/penultimate chunked prefill + snapshots
-//!   5. `runDecodeLoop`         — 1-submit fused MTP S=2 (greedy or lossless temp) or S=1
+//!   5. `speculate.runDecodeLoop` — S=4 Prompt-Lookup + Reflex (Mistral 5 AGX), S=2 MTP, or S=1
 //!   6. `finishInferenceRequest` — fault/shutdown handling, holdback flush, turn-end save & reply
 
 const std = @import("std");

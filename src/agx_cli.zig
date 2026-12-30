@@ -288,7 +288,7 @@ pub fn cmdAgxQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
     }
 
     const dir = model_dir orelse {
-        std.debug.print("Usage: tako agx-qwen4-gen --model <dir> [--prompt <text>] [--max-tokens N] [--max-ctx N] [--uma-mb N] [--mtp] [--parity] [--repeat N]\n", .{});
+        std.debug.print("Usage: tako agx-qwen4-gen --model <dir> [--render <node>] [--prompt <text>] [--max-tokens N] [--max-ctx N] [--uma-mb N] [--mtp] [--parity] [--profile] [--repeat N] [--ane-prefill] [--ane-fault-at N]\n", .{});
         return error.InvalidArg;
     };
 

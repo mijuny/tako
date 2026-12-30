@@ -2,7 +2,7 @@
 .target sm_86
 .address_size 64
 
-// Bare-metal RMSNorm matching src/backend/shaders/rms_norm.comp.
+// Bare-metal Weighted & Weightless BF16/F32 RMSNorm.
 // Grid: (num_rows, 1, 1), Block: (256, 1, 1).
 // flags bit 0: 0=bf16 in, 1=f32 in; bit 1: 0=bf16 out, 1=f32 out; w_addr == 0 -> weightless.
 .visible .entry nano_rmsnorm(

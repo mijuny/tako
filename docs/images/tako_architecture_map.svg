@@ -31,7 +31,7 @@
 </defs>
 
 <rect class="bg" x="1" y="1" width="1078" height="608" rx="12" ry="12"/>
-<text class="title" x="28" y="36">How tako Is Built (Post-v0.6.0 Modular Architecture)</text>
+<text class="title" x="28" y="36">How tako Is Built (Modular Architecture)</text>
 <text class="subtitle" x="28" y="56">One shared core handles networking, security, caching, and text — while isolated modules talk directly to each model and GPU vendor.</text>
 
 <!-- BAND 1: SHARED CORE -->
@@ -79,12 +79,12 @@
 <rect class="card" x="42" y="282" width="490" height="68" rx="7"/>
 <text class="clbl" x="58" y="302">Qwen4-35B-A3B  (NVIDIA · AMD · Apple Silicon)</text>
 <text class="csub" x="58" y="320">Hybrid attention + recurrent layers, 256-expert MoE, speculative multi-token decoding (MTP)</text>
-<text class="cpath-y" x="58" y="338">src/models/qwen4_common.zig · qwen4_{nv,amd,agx}.zig · agx/qwen4_*.zig</text>
+<text class="cpath-y" x="58" y="338">src/models/qwen4_{common,nv,amd,agx}.zig · {nv,amd,agx}/qwen4_*.zig</text>
 
 <rect class="card" x="548" y="282" width="490" height="68" rx="7"/>
 <text class="clbl" x="564" y="302">Mistral 5 Nano 95B-A7B  (NVIDIA · Apple Silicon)</text>
 <text class="csub" x="564" y="320">Up to 128K context, sparse attention, 512-expert MXFP4 MoE, native speculative MTP</text>
-<text class="cpath-y" x="564" y="338">src/models/mistral5_{nv,agx}.zig · agx/m5_*.zig · m5_ane_prefill.zig</text>
+<text class="cpath-y" x="564" y="338">src/models/mistral5_{nv,agx}.zig · {nv,agx}/m5_*.zig · m5_ane_prefill.zig</text>
 
 <!-- Connector arrows Models -> 3 Hardware Backends -->
 <line class="conn" x1="190" y1="364" x2="190" y2="386" marker-end="url(#arr)"/>
@@ -95,7 +95,7 @@
 <!-- NVIDIA -->
 <rect class="band-nv" x="24" y="388" width="332" height="184" rx="10"/>
 <text class="btitle-g" x="42" y="412">NVIDIA RTX Backend</text>
-<text class="btag" x="42" y="429">RTX 30/40/50 Series (sm_86, sm_120)</text>
+<text class="btag" x="42" y="429">RTX 30 &amp; 50 Series (sm_86, sm_120)</text>
 <rect class="card" x="40" y="440" width="300" height="118" rx="7"/>
 <text class="csub" x="54" y="460">• Talks directly to Linux NVIDIA kernel</text>
 <text class="csub" x="54" y="478">• Pre-built exact-IEEE CUDA programs</text>

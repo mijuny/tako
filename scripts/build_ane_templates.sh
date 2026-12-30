@@ -2,10 +2,10 @@
 # Host-only reproducible generator for weightless Apple H13 ANE matmul templates (.anect).
 #
 # Uses MIT-licensed `mil-hwxc` (never linked into `tako`) to emit H13 `.anec` task streams
-# for the 7 Mistral 5 Nano S=1024 (M=256/die) FP16 matmul geometries, then strips the zero
-# constant payload to store only `[168-byte AnecHeader | tsk_size bytes task stream]`
-# (~76.2 KiB total across all 7 templates). At runtime, `tako` streams real Block-32 FP8
-# weights directly into the pre-mapped `map_mode=3` ANE BOs in-place.
+# for the 11 Mistral 5 Nano & Qwen4-35B-A3B (M=256/die & M=128/die) FP16 matmul geometries,
+# then strips the zero constant payload to store only `[168-byte AnecHeader | tsk_size bytes task stream]`
+# (~84.3 KiB total across all 11 templates). At runtime, `tako` streams Block-32 FP8 (Mistral 5)
+# or pre-dequantized affine-8 (Qwen4) weights into pre-mapped `map_mode=3` ANE BOs.
 #
 # Usage:
 #   MIL_HWXC=/path/to/mil-hwxc ./scripts/build_ane_templates.sh

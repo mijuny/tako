@@ -1,6 +1,6 @@
 # Bare-Metal Apple AGX G13D + Dual-ANE Backend (`tako` — Qwen4-35B-A3B)
 
-Standalone, pure-Zig, zero-libc bare-metal inference backend for **Apple Silicon AGX G13D + Dual-ANE** (tested on Apple M1 Ultra, 48 GPU cores @ `1.296 GHz`, Dual-ANE `/dev/ane0` + `/dev/ane1`, `62 GiB` UMA, Asahi Linux DRM `/dev/dri/renderD128`) running **Qwen4-35B-A3B** (`oQ4e-mtp`) at up to **98,304 context** 100% resident in unified memory with zero external `.anec` bundles, zero `libane.so`, zero `libvulkan`, and zero `libc`.
+Standalone, pure-Zig, zero-libc bare-metal inference backend for **Apple Silicon AGX G13D + Dual-ANE** (tested on Apple M1 Ultra, 48 GPU cores @ `1.296 GHz`, Dual-ANE `/dev/accel/accel0` + `/dev/accel/accel1`, `62 GiB` UMA, Asahi Linux DRM `/dev/dri/renderD128`) running **Qwen4-35B-A3B** (`oQ4e-mtp`) with a server limit of **131,072 tokens** subject to available UMA, benchmarked at **98,304 tokens** in unified memory with zero external `.anec` bundles, zero `libane.so`, zero `libvulkan`, and zero `libc`.
 
 ---
 
@@ -8,13 +8,13 @@ Standalone, pure-Zig, zero-libc bare-metal inference backend for **Apple Silicon
 
 ### Zero-Libc Bare-Metal AGX + Dual-ANE HAL (`src/hal/apple/`)
 - **Direct Linux Asahi DRM (`asahi_abi.zig`, `agx_device.zig`, `cdm.zig`, `replay.zig`):** Talks directly to `/dev/dri/renderD*` with `16 KiB` UAT pages, 40-bit GPU VA space, hardcoded `DRM_ASAHI_PRIORITY_LOW` for desktop compositor safety, `--uma-mb` admission guard, `1 GHz` GPU timestamps, fault quarantine, and strict teardown (`active_allocs=0, active_syncobjs=0, live_binds=0`). Full 40-layer S=1 and fused S=2 MTP decode passes execute in **one** `DRM_IOCTL_ASAHI_SUBMIT`.
-- **Weightless Resident-BO Dual-ANE Prefill (`src/hal/apple/ane_*.zig`, `src/models/qwen4_ane_prefill.zig`):** Zero-libc Linux `ANE_IOCTL_*` driver (`omarchy-ane` ABI 1.1.0, Level-5 DVFS on both dies with sysfs `areBothDiesHealthyDvfs()` guard) with embedded weightless H13 `.anect` templates and 8-thread parallel init-time `packAffine8H13` dequantization (`~6.5 s` cold server load). In `.full_dense` mode (`~2.04 GiB/die` resident BOs), Dual-ANE overlaps `shared_expert` (40L), GDN `in_proj_z` (30L), 50/50 GDN `in_proj_qkv` (30L), and 50/50 FullAttn `q_proj` (10L) with GPU stages, guarded by branchless `umax.8h` NEON saturation/NaN checks (`|x| >= 32768`, `Inf`, `NaN`), 2-thread-per-die `OutConvHelper` output conversion, and automatic lazy GPU fallback on fault or DVFS degradation (`.se_only` / GPU-only). Zero external `.anec` files or `libane.so` dependencies.
+- **Weightless Resident-BO Dual-ANE Prefill (`src/hal/apple/ane_*.zig`, `src/models/qwen4_ane_prefill.zig`):** Zero-libc Linux `IOCTL_ANE_*` interface (`omarchy-ane`, driver name `ane`, ABI major 1, with `areBothDiesHealthyDvfs()` checking both dies at initialization) with embedded weightless H13 `.anect` templates and 8-thread parallel init-time `packAffine8H13` dequantization (`~6.5 s` cold server load). In `.full_dense` mode (`~2.04 GiB/die` resident BOs), Dual-ANE overlaps `shared_expert` (40L), GDN `in_proj_z` (30L), 50/50 GDN `in_proj_qkv` (30L), and 50/50 FullAttn `q_proj` (10L) with GPU stages, guarded by branchless `umax.8h` NEON saturation/NaN checks (`|x| >= 32768`, `Inf`, `NaN`), 2-thread-per-die `OutConvHelper` output conversion, and startup selection of `.full_dense`, `.se_only` or GPU-only according to DVFS health, memory and initialization success, plus lazy GPU fallback on runtime ANE failure. Zero external `.anec` files or `libane.so` dependencies.
 - **44 Zero-Spill Native G13X Shaders (`src/kernels/apple/qwen4/`, `qwen4_g13x.agxbin`):** Host-only AOT GLSL → SPIR-V → G13X compilation (`scripts/build_agx_bins.sh`) with offline unit-test verification (`src/kernels/apple/qwen4_abi.zig`): **`spills == 0`, `scratch_size == 0`, `preamble_scratch_size == 0`**, and explicit std430 push-constant offset assertions.
 
 ### Qwen4-35B-A3B Engine (`src/models/qwen4_agx.zig`)
 - **Weights & UMA Footprint (`--max-ctx 98304`, MTP on, `.full_dense` Dual-ANE on):**
   - `20,560 MiB` quantized `oQ4e-mtp` weights (first-fit 256 MiB UMA slabs, zero-copy mmap PLE 128-shard n-gram table)
-  - Total resident UMA footprint: **`26,118 MiB` (`25.5 GiB`)** at `98K` context (`22,475 MiB` in `.se_only`) — **~36 GiB free** on a 62 GiB UMA host
+  - Measured AGX and ANE allocations of **`26,118 MiB` (`25.5 GiB`)** at `--max-ctx 98304` (`22,475 MiB` in `.se_only`), leaving ~36 GiB nominally before resident PLE pages, host allocations and OS use
   - Cold startup + 8-thread ANE pack + full `warmupGraphs()` time: **`6.49 s`**
 - **Prefill Architecture (`S = 512` chunks, `.full_dense` Dual-ANE overlap):**
   - **SLC-Tiled 3-Pass Exact-FP32 Prefill Attention (`K_SUPER = 1024`, 32 MiB SLC resident) + Fused `pos0 == 0` Tail:** For `pos0 > 0`, splits `q4_attn_qk_gemm` (12 KiB SMEM, 104 GPRs) + `q4_attn_softmax` (exact FP32 online max/sum → FP16 `P * v_scale * 64`, 48 GPRs) + `q4_attn_pv_gemm` (12 KiB SMEM, 104 GPRs), cutting 51K attention across 10 layers **2.21×** (`1,296 ms → 589 ms`). For `pos0 == 0`, pre-compiled `attn_pos0_tail_gpu` fuses `qk_rope + attn_flash_q8 + o_proj + hc_inject + mlp_hc` into a single GPU submit (`0 ms` compile).
@@ -30,11 +30,11 @@ Standalone, pure-Zig, zero-libc bare-metal inference backend for **Apple Silicon
     - `q4_attn_softmax_dec` (1-pass Split-K `sm_splits=16` → 256/512 WGs saturating all 48 cores, 48 GPRs, dedicated `s_max_wg` publication → `attn_ml` `l_part`).
     - `q4_attn_pv_dec` (full-256-dim `BK_K=16` tile, 8.75 KiB SMEM, 92 GPRs, padded stride `264`, 100% coalesced 256B/key V loads, 48-core wave-aligned `48`/`72` splits → `attn_split` + reduce & sigmoid gate).
     - Cuts `SDPA@51K` (S=2, 10 layers) from **`26.5 ms` (scalar) / `6.14 ms` (208-GPR coopmat) → `4.57 ms`**, reducing `21K → 56K` decode drop to just **-13%**.
-  - **Zero-SMEM High-Occupancy Decode Kernels:** 48-GPR S=1 `q4_qmm_affine6`, single-unpack `q4_qmm_affine6_s2`, 50-GPR 0-SMEM `q4_moe_down_fused`, 64-GPR `q4_sh_gate_up` with `sh_down` overlapped alongside `moe_router(phase=1)`, 16 KiB 2-WG/core `q4_hc_norm_down`, and `cand_compact` overlapped concurrently with MTP draft.
+  - **High-Occupancy Decode Kernels:** 48-GPR S=1 `q4_qmm_affine6`, single-unpack `q4_qmm_affine6_s2`, 50-GPR 0-SMEM `q4_moe_down_fused`, 64-GPR `q4_sh_gate_up` with `sh_down` overlapped alongside `moe_router(phase=1)`, 16 KiB 2-WG/core `q4_hc_norm_down`, and `cand_compact` overlapped concurrently with MTP draft.
   - **Startup `warmupGraphs()`:** Pre-compiles ANE chunk graphs (both GDN banks), S=1 decode graphs (even without MTP), S=2 MTP graphs, `mtp_init`/`mtp_redraft`, and both `rollback_graphs[bank][bk][0..1]` (`draft_next=false/true`) with graceful UMA-budget fallback — eliminating cold ANE compile stalls (`+2.3 s`) and mid-decode `think_cap` graph-compile dips.
-- **Server & Multi-Slot Prefix Cache (`src/server.zig`):**
+- **Server & Multi-Slot Prefix Cache (`src/server/cache.zig`, `src/server/inference.zig`):**
   - Self-contained `AgxQwen4PrefixSnapshot` (Q8_0 KV + GDN recurrent states + PLE conv state + MTP tail/KV) under the multi-tier LRU `PrefixCache` (system/LCP + prompt-end + turn-end slots) — `21K + 34K + 56K` prompts coexist simultaneously with **`0.07–0.12 s`** repeat TTFT.
-  - Dual-stack HTTP/1.1 + SSE (`--host ::`), `ThinkingBudget` answer-reserve protection (`min(512, effective_max / 4)`), and `min_p` sampling aligned across GPU candidate compaction and CPU fallback.
+  - Dual-stack HTTP/1.1 + SSE (`--host ::`), `ThinkingBudget` answer protection (positive caps reserve `max(3, min(512, effective_max / 4))` when possible, while uncapped reasoning uses effort-specific limits), and `min_p` sampling aligned across GPU candidate compaction and CPU fallback.
 
 ---
 
@@ -102,7 +102,7 @@ Measured end-to-end over LAN HTTP/SSE using the identical benchmark suite (same 
 ## 4. Build, Verification & Serving Commands
 
 ```bash
-# 1. Offline unit tests (65/65, including 44 zero-spill kernel, std430 ABI, & branchless umax.8h checks)
+# 1. Run the offline suite, including 44 zero-spill Qwen4 shaders, std430 ABI and branchless umax.8h checks
 zig build test -Doptimize=ReleaseSafe
 
 # 2. Verify 100% static zero-libc ELFs on both x86-64 and ARM64
@@ -112,7 +112,7 @@ readelf -d zig-out-x86_64/bin/tako
 zig build -Doptimize=ReleaseFast -Dtarget=aarch64-linux-none
 readelf -d zig-out/bin/tako
 
-# 3. Rebuild embedded G13X shader bundles (host-only Mesa compiler tool)
+# 3. Optional shader regeneration. After running this script, repeat steps 1 and 2 before testing.
 ./scripts/build_agx_bins.sh
 
 # 4. Direct silicon profile, MTP parity & ANE fault-injection checks (stop any resident server first!)
@@ -120,7 +120,7 @@ readelf -d zig-out/bin/tako
   --max-ctx 65536 --profile --ane-prefill
 ./zig-out/bin/tako agx-qwen4-gen /path/to/qwen4-35b-a3b-oq4e-mtp \
   --max-ctx 4096 --max-tokens 64 --parity --mtp
-# Note: --ane-fault-at exercises Dual-ANE lazy GPU fallback on >= 512-token prompts (--prompt-file)
+./zig-out/bin/tako agx-qwen4-gen /path/to/qwen4-35b-a3b-oq4e-mtp --max-ctx 4096 --max-tokens 64 --parity --ane-fault-at 1 --prompt "Test the fallback path." --repeat 128
 
 # 5. Serve Qwen4-35B-A3B on Apple AGX + Dual-ANE (non-loopback bind requires --api-key / --api-keys-file)
 ./zig-out/bin/tako serve /path/to/qwen4-35b-a3b-oq4e-mtp \
@@ -134,11 +134,11 @@ readelf -d zig-out/bin/tako
 ## 5. Next Steps Roadmap
 
 ### Qwen4-35B-A3B (Future Polish Levers)
-1. **High-Temperature Sampling (`T ≥ 1.2`) Fast Path (`src/server.zig`, `q4_cand_compact.comp`):** Add per-request `dist_fb=N/M` fallback telemetry; if flat high-temperature distributions trigger CPU 248K BF16 scans, dynamically widen `cand_delta` / candidate capacity for `T > 1.0` to close the remaining `-9%` gap at `T=1.2`.
+1. **High-temperature sampling.** Measure how often `ServeEngine.planCandDelta` disables AGX compaction above 10.5 versus how often `q4_cand_compact.comp` overflows. Evaluate changes in `src/server/engine.zig` and `src/kernels/apple/qwen4/q4_cand_compact.comp`.
 2. **Optional Startup Request Pre-Warm (`--warmup-request <file.json>`):** Replay a single recorded agent prompt through the normal request path at server startup so even Session 1 after a service restart gets instant system-prompt prefix cache hits (`~0.35 s` instead of `3.08 s`), with zero on-disk KV persistence.
 3. **Sub-16 ms `S=2` Short Decode:** Fuse `q4_gdn_conv` into `q4_gdn_delta` (`-30` barriers ≈ `-0.4–0.5 ms`), evaluate a hot-vocab MTP draft head (`~32K` frequent tokens, `-0.8–1.0 ms` per draft with zero quality impact since every draft is verified against the full 248K head), and explore `S=4` speculative depth (`depth=3`) for high-acceptance coding/tool-call turns.
 4. **Long-Context Decode Roofline (`SDPA@51K` `4.57 → ~2.6 ms`):** Evaluate a dim-blocked K layout (`[head][32-dim block][key]`) written by `q4_attn_qk_rope_q8` to eliminate the 4× cache-line stride in `q4_attn_qk_dec` (also benefits prefill QK!).
 5. **Concurrent Request Batching:** Multi-slot `S=2..4` interleaved decode graphs for parallel multi-agent workloads (single-user FIFO streams already sustain `86–95 tok/s`).
 
 ### Mistral 5 Nano 95B-A7B
-- Mistral 5 Nano on Apple AGX + Dual-ANE (`v21`, `722 tok/s` cold prefill, `78–98 tok/s` decode) is shipped alongside Qwen4 in `v0.5.0` and documented in [`docs/APPLE_AGX_MISTRAL5.md`](APPLE_AGX_MISTRAL5.md) and [`docs/APPLE_ANE_HYBRID_PREFILL.md`](APPLE_ANE_HYBRID_PREFILL.md).
+- Mistral 5 Nano on Apple AGX + Dual-ANE (`v21`, `722 tok/s` cold prefill, `78–98 tok/s` decode) has shipped alongside Qwen4 since `v0.5.0`. See [`docs/APPLE_AGX_MISTRAL5.md`](APPLE_AGX_MISTRAL5.md) and [`docs/APPLE_ANE_HYBRID_PREFILL.md`](APPLE_ANE_HYBRID_PREFILL.md).

@@ -234,7 +234,7 @@ fn handleClient(st: *ServerState, fd: i32) void {
             return;
         }
         if (std.mem.eql(u8, req.path, "/api/version")) {
-            sendHttpResponse(fd, "200 OK", "application/json", "{\"version\":\"0.6.1-tako\"}", st.cfg.cors_origin);
+            sendHttpResponse(fd, "200 OK", "application/json", "{\"version\":\"0.7.0-tako\"}", st.cfg.cors_origin);
             return;
         }
     } else if (std.mem.eql(u8, req.method, "POST")) {
@@ -727,11 +727,14 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
 pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (args.len < 1) {
         std.debug.print(
-            \\usage: tako serve <model_dir> [--backend auto|nv|amd|agx] [--gpu <pci|index>] [--vram-mb N | --uma-mb N]
+            \\usage: tako serve <model_dir> [--backend auto|nv|amd|agx] [--gpu <pci|index|render-node>] [--vram-mb N | --uma-mb N]
             \\                  [--host 127.0.0.1] [--port 8098] [--max-ctx 32768]
             \\                  [--model-name <name>] [--model-alias <alias>]
-            \\                  [--kv-q8 | --kv-bf16] [--no-mtp] [--no-prefix-cache] [--prefix-cache-mb 2048] [--ane-prefill]
-            \\                  [--api-key <key>] [--api-keys-file <path>] [--cors-origin <origin>]
+            \\                  [--kv-q8 | --kv-bf16] [--kv-archive-slots 4] [--no-mtp] [--no-prefix-cache] [--prefix-cache-mb 2048]
+            \\                  [--cache <path.tako>] [--hybrid-moe] [--cpu-threads N] [--no-dma-promote] [--no-fp8-dense] [--ane-prefill]
+            \\                  [--temp 0.6] [--thinking-budget N]
+            \\                  [--api-key <key>] [--api-keys-file <path>] [--allow-unauthenticated] [--cors-origin <origin>]
+            \\                  [--no-exit-on-fault] [--amd-layer-slice]
             \\
         , .{});
         return error.MissingArgs;

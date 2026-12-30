@@ -2,7 +2,7 @@
 //!
 //! Links ZERO GPU user-space libraries (no libvulkan.so, no libcuda.so, no ROCm).
 //! Talks directly to Linux kernel device interfaces (/dev/nvidiactl, /dev/nvidiaN,
-//! /dev/nvidia-uvm, and future /dev/kfd, Asahi DRM, Intel xe DRM).
+//! /dev/nvidia-uvm, /dev/kfd, Asahi DRM /dev/dri/renderD*, and Dual-ANE /dev/accel/accel*).
 
 const std = @import("std");
 const hal = @import("hal/device.zig");
@@ -360,8 +360,10 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len < 2) {
         std.debug.print(
-            \\usage: tako <command> [--gpu <index|pci_dbdf>]
+            \\usage: tako <command> [options]
             \\commands:
+            \\  serve        Start zero-libc OpenAI + Ollama HTTP/SSE/NDJSON inference server (NVIDIA, AMD, Apple AGX)
+            \\  pack         Pack a Qwen4 model directory into a .tako v1 binary weight cache
             \\  probe        Discover GPUs, dynamic RM classes, SM version, QMD format, VRAM & UVM
             \\  memory-test  Verify RM+UVM low-40b & bulk VA allocs, BAR/host R/W, VA recycle & teardown
             \\  copy-test    Verify NV-2 hardware DMA_COPY (H->D->D->H), wraparound & 2^32 sem rollover
@@ -372,12 +374,24 @@ pub fn main(init: std.process.Init) !void {
             \\  qwen4-gen    (NV-5) Run bare-metal Qwen4 35B-A3B inference (flat/chained/immediate/compare)
             \\  qwen4-mtp    (NV-6) Run bare-metal Qwen4 35B-A3B 1-submit fused MTP S=2 speculative decode
             \\  qwen4-prefill-bench (NV-8) Benchmark & verify Tensor-Core S=512 batched prefill
-            \\  serve        (NV-7) Start zero-libc OpenAI + Ollama HTTP/SSE/NDJSON inference server
+            \\  mistral5-gen Run bare-metal Mistral 5 Nano 95B-A7B inference on NVIDIA
+            \\  cpu-moe-bench Benchmark the AVX2/FMA Q4 CPU MoE worker pool
             \\  amd-probe    (AMD-1) Discover AMD KFD GPUs, ReBAR VRAM, GPUVM apertures & gfx target
             \\  amd-launch-test (AMD-1) Verify bare-metal /dev/kfd AQL queue + gfx1200 HSACO execution
             \\  amd-chain-bench (AMD-1) Measure bare-metal AQL barrier-bit stage latency on gfx1200
             \\  amd-membw    (AMD-1) Measure bare-metal gfx1200 VRAM & GTT PCIe streaming bandwidth
-            \\  amd-kernel-test (AMD-2) Verify all 8 bare-metal gfx1200 Qwen4 inference kernels + RDNA4 WMMA
+            \\  amd-kernel-test (AMD-2) Verify bare-metal gfx1200 Qwen4 inference kernels + RDNA4 WMMA
+            \\  amd-qwen4-layer-test (AMD-3) Verify bare-metal gfx1200 Qwen4 tiered VRAM+GTT inference
+            \\  amd-qwen4-gen Run bare-metal Qwen4 35B-A3B inference on AMD gfx1200
+            \\  agx-probe    Query-only Apple AGX (Asahi DRM) hardware probe + offline .agxbin check
+            \\  agx-launch-test Verify bare-metal AGX compute launch (add_f32 CPU oracle)
+            \\  agx-membw    Measure Apple UMA streaming bandwidth (membw_read XOR oracle)
+            \\  agx-chain-bench Benchmark single-submit AgxReplayGraph dependent chains
+            \\  agx-m5-kernel-test Verify all 40 Mistral 5 Nano AGX kernels
+            \\  agx-m5-bench Mistral 5 Nano AGX kernel benchmark (--dvfs: DVFS probe)
+            \\  agx-m5-mtp-test Verify Mistral 5 Nano native MTP parity, acceptance rate & throughput on AGX
+            \\  agx-mistral5-gen Run bare-metal Mistral 5 Nano 95B-A7B inference on Apple AGX
+            \\  agx-qwen4-gen Run bare-metal Qwen4 35B-A3B inference, S=2 MTP & snapshot parity on Apple AGX
             \\
         , .{});
         return;

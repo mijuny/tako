@@ -2,7 +2,7 @@
 //!
 //! Zero ROCm, zero libhsa-runtime64, zero Vulkan, zero libc.
 //! Talks directly to Linux `/dev/kfd` + `/dev/dri/renderD*` with:
-//!   - 22 native `gfx1200` kernels embedded from `qwen4_gfx1200.hsaco`
+//!   - 28 native `gfx1200` kernels bound from `qwen4_gfx1200.hsaco`
 //!   - Tiered ReBAR VRAM (274 GB/s) + Pinned GTT (28 GB/s) expert pointer tables
 //!     (`AmdExpertTierEntry[256]` per layer) for zero-host-roundtrip hybrid execution
 //!   - 1-doorbell full-model `AmdReplayGraph` per attention split bucket

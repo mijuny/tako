@@ -7,21 +7,21 @@
  *
  * Configuration (checked in order):
  *   1. Environment variables:
- *        TAKO_ENDPOINTS  Comma-separated list: "local=http://127.0.0.1:8108,gpu=http://127.0.0.1:8109"
+ *        TAKO_ENDPOINTS  Comma-separated list: "local=http://127.0.0.1:8098,gpu=http://127.0.0.1:8099"
  *                        (optional per-endpoint key via TAKO_API_KEY_<NAME_UPPER>)
- *        TAKO_BASE_URL   Single server URL (default: http://127.0.0.1:8108)
+ *        TAKO_BASE_URL   Single server URL (default: http://127.0.0.1:8098)
  *        TAKO_API_KEY    Bearer token / API key (default: "tako")
  *   2. Optional user config file: `~/.pi/agent/tako.json`
  *        {
  *          "endpoints": [
- *            { "tag": "gpu", "name": "Qwen4 (GPU)", "url": "http://127.0.0.1:8109", "apiKey": "tako", "contextWindow": 65536 },
- *            { "tag": "local", "name": "Qwen4 (local)", "url": "http://127.0.0.1:8108", "apiKey": "tako", "contextWindow": 32768 }
+ *            { "tag": "gpu", "name": "Mistral 5 Nano (GPU)", "url": "http://127.0.0.1:8099", "apiKey": "tako", "contextWindow": 65536 },
+ *            { "tag": "local", "name": "Qwen4 (local)", "url": "http://127.0.0.1:8098", "apiKey": "tako", "contextWindow": 32768 }
  *          ]
  *        }
  *
  * Features:
  *   - Auto-discovers real `max_ctx`, model family (qwen4 | mistral5), device, backend, MTP, and hybrid_moe mode from `/health`
- *   - Injects `X-Tako-Session` on every request so `tako serve` pins the active session's KV+GDN prefix slot
+ *   - Injects `X-Tako-Session` on every request so `tako serve` pins the active session's prefix-cache slot
  *   - Moves Pi's trailing `<cwd>` system-prompt block into the first user message so system + tools
  *     stay byte-identical across directories and share one cached prefix (opt out: TAKO_KEEP_CWD_IN_SYSTEM=1)
  *   - Displays live decode tok/s and prompt cache hit % in Pi's footer status bar
@@ -52,7 +52,7 @@ interface TakoHealth {
 
 interface EndpointSpec {
   tag: string;
-  baseRoot: string; // e.g. http://127.0.0.1:8108
+  baseRoot: string; // e.g. http://127.0.0.1:8098
   apiKey: string;
   displayName?: string;
   fallbackContextWindow?: number;
@@ -83,7 +83,7 @@ const QWEN4_COMPAT = {
   thinkingFormat: "openai" as const,
 };
 
-// Qwen4 template effort levels: none/off, low (minimal = low + 1024-token soft cap), high
+// Qwen4 template effort levels: none/off, low (= minimal; both get a 1024-token soft cap), high
 // (medium = high effort + 2048-token soft cap via tako's ThinkingBudget), xhigh.
 const QWEN4_THINKING_MAP = {
   off: "none",
@@ -105,7 +105,7 @@ const MISTRAL5_THINKING_MAP = {
 
 type TakoFamily = "qwen4" | "mistral5";
 
-/** Prefer the server-reported `family` (tako >= Qwen4 AGX refactor); fall back to the model id for older servers. */
+/** Prefer the server-reported `family` (tako >= v0.5.0); fall back to the model id for older servers. */
 function resolveFamily(h: TakoHealth | null, modelId: string): TakoFamily {
   const f = h?.family?.trim().toLowerCase();
   if (f === "qwen4" || f === "mistral5") return f;
@@ -221,7 +221,7 @@ function parseEndpoints(): EndpointSpec[] {
   const fromFile = loadConfigFileEndpoints(defaultKey);
   if (fromFile.length > 0) return fromFile;
 
-  return [{ tag: "local", baseRoot: "http://127.0.0.1:8108", apiKey: defaultKey }];
+  return [{ tag: "local", baseRoot: "http://127.0.0.1:8098", apiKey: defaultKey }];
 }
 
 async function fetchTakoHealth(ep: EndpointSpec, signal?: AbortSignal): Promise<TakoHealth | null> {

@@ -1,4 +1,4 @@
-# Technical Reference, Benchmarks & Verification Gates (`v0.6.1`)
+# Technical Reference, Benchmarks & Verification Gates
 
 This page contains the full hardware benchmark tables, verification gates, low-level backend architecture notes, and complete CLI flag reference for `tako`. For a high-level plain-English overview, see [README.md](../README.md).
 
@@ -44,11 +44,11 @@ Measured end-to-end on identical hardware (**Apple M1 Ultra, 48 GPU cores @ 1.29
 
 ---
 
-## 2. Quality, Parity & Hardware Safety Metrics (`v0.6.1`)
+## 2. Quality, Parity & Hardware Safety Metrics
 
 Every release is gated by offline unit tests, bit-exact greedy parity checks, long-context needle retrieval, real-world agent coding tasks, and strict zero-leak hardware teardown:
 
-| Verification Gate | Verified Result (`v0.6.1`) | Scope & Invariant |
+| Verification Gate | Verified Result | Scope & Invariant |
 |---|---|---|
 | **Offline Unit Test Suite** | **82/82 PASS** (`ReleaseSafe`, native + `x86_64_v3`) | `asahi_abi`, `cdm`, `agxbin`, `hsaco`, `qmd`, `ane_templates` SHA-256, `packAffine8H13`, `umax.8h` bounds, `PrefixCache`, `ThinkingBudget`, `NgramLookup` & `ReflexController`, offline dispatch-stream digest locks (`Qwen4Amd`, `Qwen4Nv`, `Mistral5Nv`), Tekken/Tiktoken, AVX2/MXFP4 SIMD parity, CLI parsers |
 | **Static ELF Invariant** | **`0` dynamic libraries** (`x86_64_v3` & `aarch64-linux-none`) | `readelf -d zig-out/bin/tako` prints `There is no dynamic section in this file.` |
@@ -64,7 +64,7 @@ Every release is gated by offline unit tests, bit-exact greedy parity checks, lo
 ## 3. Low-Level Backend & Server Architecture
 
 ### Shared Core (`src/server/`, `src/kernels/cpu/`, `src/pack/`, `src/models/`)
-- **Unified Zero-Libc HTTP/SSE Server (`src/server.zig` & `src/server/`):** Direct Linux syscalls serving OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) and Ollama (`/api/tags`, `/api/ps`, `/api/chat`, `/api/generate`, `/api/show`, `/api/version`) APIs. Dual-stack IPv4/IPv6 (`--host ::`), per-key owner isolation (`AuthStore`), `ZeroingAllocator` + GPU session scrub on tenant switch and shutdown, backend-agnostic speculative decode engine (`speculate.zig`: zero-weight SIMD N-gram Prompt-Lookup `S=4` + deterministic `ReflexController` inspired by `joshuaswarren/neuralsplice` + native `S=2` MTP), 10-slot tiered `PrefixCache` (Dynamic LCP + `sys_msg_end` + `EvictLimit` coexistence + eviction telemetry), `X-Tako-Session` pinning, `ThinkingBudget` soft-close with answer-token reserve, fast client-abort, and clean `SIGTERM` handling.
+- **Unified Zero-Libc HTTP/SSE Server (`src/server.zig` & `src/server/`):** Direct Linux syscalls serving OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) and Ollama (`/api/tags`, `/api/ps`, `/api/chat`, `/api/generate`, `/api/show`, `/api/version`) APIs. Dual-stack IPv4/IPv6 (`--host ::`), per-key owner isolation (`AuthStore`), `ZeroingAllocator` + GPU session scrub on tenant switch and shutdown, backend-agnostic speculative decode engine (`speculate.zig`: native `S=2` MTP, plus zero-weight SIMD N-gram Prompt-Lookup `S=4` + deterministic `ReflexController` inspired by `joshuaswarren/neuralsplice`; `S=4` is currently wired for Mistral 5 Nano on Apple AGX only), 10-slot tiered `PrefixCache` (Dynamic LCP + `sys_msg_end` + `EvictLimit` coexistence + eviction telemetry), `X-Tako-Session` pinning, `ThinkingBudget` soft-close with answer-token reserve, fast client-abort, and clean `SIGTERM` handling.
 - **CPU Helper & Tiering (`src/kernels/cpu/`, `src/models/expert_tier_common.zig`, `src/models/kv_archive.zig`):** Zero-libc persistent `TwoPhasePool` (`futex_do_wait`, `0.00%` idle CPU), AVX2/FMA Q4 & MXFP4 SIMD MoE kernels, shared VRAM+RAM tiered expert pool manager, and 4-slot VRAM/host `KV+GDN Archive`.
 - **Tokenization & Weight Storage (`src/tokenizer.zig`, `src/chat_template.zig`, `src/mistral_chat_template.zig`, `src/safetensors.zig`, `src/pack/tako_cache.zig`):** Zero-allocation-tail tokenization, Qwen4 & Tekken v15 chat/tool templates, and `.tako` v1 binary weight cache (`TAKO0001`, `FastCrc32`, `TAKO_FP_V2`).
 
@@ -82,21 +82,26 @@ Every release is gated by offline unit tests, bit-exact greedy parity checks, lo
 | Flag | Default | Description |
 |---|---|---|
 | `--backend auto\|nv\|amd\|agx` | `auto` | Force NVIDIA RM/UVM, AMD KFD, or Apple AGX (`drm_asahi`) backend |
-| `--gpu <pci\|index>` | auto | Select GPU by PCI DBDF (e.g. `0000:02:00.0`) or index |
+| `--gpu <pci\|index\|render-node>` | auto | Select GPU by PCI DBDF (e.g. `0000:02:00.0`) or index; on Apple AGX pass the DRM render node (e.g. `/dev/dri/renderD128`) |
 | `--host`, `--port` | `127.0.0.1`, `8098` | Bind address (IPv4 or IPv6 dual-stack `::`) and port |
 | `--max-ctx <N>` | `32768` | Maximum context window (e.g. `65536`, `98304`, `131072`) |
-| `--kv-q8` / `--kv-bf16` | `--kv-q8` | KV cache precision (`Q8_0` uses ~715 MiB @ 64K, ~1.4 GiB @ 128K) |
-| `--kv-archive-slots <N>` | `4` | Multi-slot KV+GDN archive slots (`0` disables, max `8`) |
+| `--kv-q8` / `--kv-bf16` | `--kv-q8` | Qwen4 KV cache precision on NVIDIA (`Q8_0` uses ~715 MiB @ 64K, ~1.4 GiB @ 128K). AMD and Apple Qwen4 are always `Q8_0` (AMD rejects `--kv-bf16`); Mistral 5 Nano always uses BF16 KV and ignores the flag |
+| `--kv-archive-slots <N>` | `4` | Qwen4 on NVIDIA/AMD: multi-slot KV+GDN archive slots (`0` disables, max `8`). Not used by Mistral 5 Nano or Apple AGX, where `PrefixCache` holds the session snapshots |
 | `--prefix-cache-mb <N>` | `2048` | Host RAM cap (MiB, `>= 64`) for self-contained multi-slot `PrefixCache` snapshots |
 | `--vram-mb <N>` / `--uma-mb <N>` | `0` (auto) | Explicit VRAM/UMA cap in MiB (tiered MoE on NV, GTT spill on AMD, UMA guard on AGX) |
 | `--ane-prefill` | off | Enable weightless resident-BO Dual-ANE prefill acceleration on Apple Silicon |
-| `--cache <path.tako>` | none | Load pre-packed `.tako` v1 binary weight cache |
-| `--hybrid-moe`, `--cpu-threads <N>` | off, auto | Enable AVX2/FMA CPU+GPU Hybrid MoE on NVIDIA (Qwen4 runs `S=1` decode with MTP disabled; Mistral 5 Nano keeps `S=2` MTP) |
+| `--cache <path.tako>` | none | Load a pre-packed `.tako` v1 binary weight cache (Qwen4 on NVIDIA and AMD; build it with `tako pack`) |
+| `--hybrid-moe`, `--cpu-threads <N>` | off, auto | NVIDIA only: AVX2/FMA CPU+GPU Hybrid MoE (Qwen4 runs `S=1` decode with MTP disabled; Mistral 5 Nano keeps `S=2` MTP and enables hybrid automatically when free VRAM is below 56 GiB) |
 | `--no-mtp`, `--no-prefix-cache` | off | Disable MTP speculation or prefix caching (enables per-request zero-retention scrub) |
-| `--thinking-budget <N>` | auto | Explicit reasoning token cap before automatic `</think>` close |
+| `--thinking-budget <N>` | auto | Explicit reasoning token cap before the automatic end-of-thinking close (`</think>` on Qwen4, `[/THINK]` on Mistral 5) |
 | `--model-name <name>`, `--model-alias <alias>` | auto | Primary served model ID and optional extra alias(es) |
-| `--api-keys-file <path>` / `--api-key <k>` | required | Bearer / `X-API-Key` authentication (use `--allow-unauthenticated` for open loopback) |
+| `--api-keys-file <path>` / `--api-key <k>` | none (loopback is open) | Bearer / `X-API-Key` authentication. Required when `--host` is not loopback (`127.0.0.1`, `localhost`, `::1`) unless `--allow-unauthenticated` is passed |
 | `--cors-origin <origin>` | none | Explicit allowed CORS origin (never wildcard unless explicitly set) |
+| `--temp <T>` | `0.6` | Default sampling temperature when a request does not set one |
+| `--no-dma-promote` | off | NVIDIA only: disable live promotion of hot MoE experts from host RAM into VRAM |
+| `--no-fp8-dense` | off | Mistral 5 Nano: use BF16 dense projections instead of FP8-E4M3 |
+| `--no-exit-on-fault` | off | Keep the process alive after a GPU fault (default: the server stops and exits non-zero); `/health` then reports `unhealthy` |
+| `--amd-layer-slice` | off | AMD debug: load only decoder layers 0 and 3 (rejected on NVIDIA) |
 
 ### Additional Deep-Dive Reports
 

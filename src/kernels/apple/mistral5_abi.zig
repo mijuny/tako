@@ -1,6 +1,6 @@
 //! Apple AGX (G13X/G13D) Mistral 5 Nano Kernel ABI & Embedded `.agxbin` Loader.
 //!
-//! All 23 kernels are compiled AOT from `src/kernels/apple/mistral5/*.comp` via
+//! All 40 kernels are compiled AOT from `src/kernels/apple/mistral5/*.comp` via
 //! `./scripts/build_agx_bins.sh` and embedded statically into `tako` (zero libc,
 //! zero libvulkan, zero libdrm, zero runtime shader compiler).
 

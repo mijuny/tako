@@ -96,7 +96,7 @@
 <rect class="pill-g" x="572" y="398" width="464" height="66" rx="7"/>
 <text class="pill-txt-g" x="588" y="418">• 10–49% faster than Vulkan stacks; near-instant repeat prompts</text>
 <text class="pill-txt-g" x="588" y="436">• Copy one file and run — immune to library and OS dependency drift</text>
-<text class="pill-txt-g" x="588" y="454">• Tiny auditable codebase (~60K lines) · Offline · Wipes memory on exit</text>
+<text class="pill-txt-g" x="588" y="454">• Tiny auditable codebase (~62K lines) · Offline · Wipes memory on exit</text>
 
 <text class="foot" x="28" y="502">Verified on every build: readelf -d zig-out/bin/tako → "There is no dynamic section in this file." (both x86_64 and aarch64)</text>
 </svg>

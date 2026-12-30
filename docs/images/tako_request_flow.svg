@@ -139,5 +139,5 @@
 <text class="lbl-g" x="570" y="618">6b. Zero-Leak Cleanup &amp; Privacy</text>
 <text class="sub" x="570" y="635">On exit or user switch: wipes memory and verifies 0 leaked allocations</text>
 
-<text class="foot" x="28" y="666">One complete loop: typical follow-up agent turns hit cache in ~0.1–0.2 s, stream at 70–425 tok/s, and never send data off your machine.</text>
+<text class="foot" x="28" y="666">One complete loop: typical follow-up agent turns hit cache in ~0.1–0.2 s, stream at 40–425 tok/s, and never send data off your machine.</text>
 </svg>

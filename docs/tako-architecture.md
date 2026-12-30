@@ -1,12 +1,14 @@
-# `tako` Architecture & Status: Bare-Metal Multi-Vendor Qwen4 Inference Engine
+# `tako` Architecture & Status for Qwen4-35B-A3B and Mistral 5 Nano 95B-A7B
 
 > **Repository:** `tako` (evolved from the bare-metal `feat/nano` worktree)
-> **Status:** Active (`v0.2.0`: `Phase 1 NVIDIA` + `Phase 2 AMD RDNA 4 WMMA MoE & LFU Pool` + `PACK-1 .tako` + `NV-7B Hybrid MoE` + `Pi tako-provider.ts` complete and live-verified)
-> **Scope:** A zero-GPU-user-runtime, zero-libc bare-metal Qwen4 inference engine talking directly to Linux kernel device interfaces (no Vulkan, no `libcuda.so`/`libcudart.so`, no ROCm user-space runtime, no Metal/CoreML), supporting **NVIDIA RTX (Blackwell SM 120 & Ampere SM 86)** and **AMD RDNA 4 (GFX1200)** today, with clean multi-vendor HAL foundations for **Apple Silicon + Dual-ANE** and **Intel Arc Xe3 & Xe-LPG**.
+> **v0.7.0** includes modular model backends and a shared speculative decode loop.
+> **Scope** covers Qwen4-35B-A3B on NVIDIA RTX (`sm_86`, `sm_120`), AMD RDNA 4 (`gfx1200`) and Apple AGX (`G13X`), plus Mistral 5 Nano 95B-A7B on NVIDIA and Apple. Both Apple engines support optional Dual-ANE prefill.
 
 ---
 
-## 1. Motivation & Honest Performance Framing
+## 1. Historical `nanovk` baselines and early `nano` proposals
+
+The paths, shader counts, measurements and proposed features below describe the predecessor and the initial design. Section 9 describes the shipping implementation.
 
 `nanovk` already uses only the thinnest compute slice of Vulkan:
 - `src/backend/vk_ctx.zig` is ~1,460 lines with zero descriptor sets and zero graphics pipeline state; all kernels already operate on 64-bit `VK_KHR_buffer_device_address` (BDA) device pointers.
@@ -32,16 +34,9 @@ A real bare-metal engine (`nano`) opens direct control over **code generation, m
 
 ---
 
-## 2. Definition of "Zero-Dependency" & Build Profiles
+## 2. Static Linux builds
 
-To enforce bare-metal discipline from commit 1 without losing our Vulkan parity oracle, `build.zig` exposes two explicit profiles:
-
-| Build Profile | Linked Libraries | Embedded Code | Purpose |
-|---|---|---|---|
-| **`nano`** (native) | `libc` only (**zero** `libvulkan.so`, `libcuda.so`, `libcudart.so`, `libnvrtc.so`, `libamdhip64.so`) | Native GPU code objects (`cubin`, `hsaco`, etc.) | Production bare-metal deployment; verified via `readelf -d` / `ldd` and runtime tracing |
-| **`nano-ref`** (reference) | `libc` + `libvulkan.so` (conditional) | Native code objects + SPIR-V shaders | Development & CI bit-exact differential validation (`--backend vulkan` vs `--backend nv-bare`, etc.) |
-
-*Note on `libc` and Apple `libane.so`:* Keeping `libc` is intentional for POSIX filesystem, networking, `mmap`, and signal handling. For Apple Silicon (Phase 3), whether `libane.so` remains an optional dynamic accelerator library or is replaced by direct kernel ANE ioctls is an explicit Phase 3 architectural gate.
+`zig build` produces `tako` for the selected target. Both x86_64 and aarch64 Linux builds are static and use direct kernel interfaces. Verify each with `readelf -d zig-out/bin/tako` and expect `There is no dynamic section in this file.` Apple ANE access uses DRM accelerator ioctls.
 
 ---
 
@@ -56,75 +51,59 @@ src/
     buffer.zig          # Allocation identity, GPU VA, memory class, host mapping, generation, retirement
     command.zig         # CommandList, typed barriers, ReplayPlan / ReplayInstance / ReplayArguments
     completion.zig      # First-class Completion { queue, value }, submit/poll/wait with bounded timeouts
-    kernel.zig          # Kernel handle, code-object metadata, resolved KernelSet policy
+    kernel.zig          # LaunchDims, KernelMeta and KernelHandle
     capabilities.zig    # Required core vs optional backend extensions (separate caps from tuning policy)
-    vulkan.zig          # Existing vk_ctx.zig wrapped behind HAL for nano-ref oracle
 
     nv/                 # Phase 1: Bare-Metal NVIDIA RTX (SM 86 + SM 120)
-      abi.zig           # C-compiler-verified versioned RM/UVM/QMD structs & ioctl definitions
-      discovery.zig     # /dev/nvidiactl + /dev/nvidiaN, PCI DBDF + UUID matching, dynamic class list
-      rm.zig            # Client/Device/Subdevice/TSG/Usermode/ContextShare lifecycle & reverse cleanup
+      abi.zig           # Linux RM/UVM ABI definitions for 595.xx and 615.xx
+      discovery.zig     # NVIDIA device enumeration and GPU selection
+      rm.zig            # RM session, class discovery, GPU identity and VRAM budget
       uvm.zig           # /dev/nvidia-uvm GPU/VASpace/channel/external-allocation registration
-      memory.zig        # Low-VA control arena (<40-bit for SEND_PCAS_A) + bulk VA arena + VirtualArena
+      memory.zig        # VaAllocator with control_low40 and bulk VA domains
       channel.zig       # GPFIFO, USERD, pushbuffer ring, monotonic sequence tracking, error notifier
+      compute.zig       # NvComputeEngine kernel loading and QMD dispatch
       qmd.zig           # QMDv3 (256 B, SM 86) & QMDv5 (384 B payload / 512 B slot, SM 120) + CB0 layout
       copy.zig          # Dedicated DMA_COPY channel & hardware timeline semaphore chaining
-      cubin.zig         # Full ELF cubin loader (entry, relocs, constant banks, regs/barriers/local mem)
+      cubin.zig         # ELF cubin validation, entry selection, CB0 and launch metadata
+      replay.zig        # Flat and chained NvReplayGraph submissions
 
-    amd/                # Phase 2: Bare-Metal AMD RDNA 4 (/dev/kfd + DRM + HSACO loader + SDMA)
-    apple/              # Phase 3: Asahi DRM AGX + Dual-ANE + ARM64 NEON/AMX unified scheduler
-    intel/              # Phase 4: Linux xe DRM (VM_BIND + EXEC) + i915 fallback detection
+    amd/                # KFD, DRM topology, AQL replay and HSACO loading
+    apple/              # Asahi DRM, CDM/USC replay, AGX bundles, ANE and NEON
 
   kernels/
     abi.zig             # Logical kernel argument structs shared by host & device
-    nv/                 # PTX bring-up kernels + validated Zig nvptx64 kernels + sm_120a intrinsics
-    amd/                # LLVM/Zig amdgcn kernels
-  models/               # Backend-agnostic qwen4.zig, inkling2.zig (consuming resolved KernelSet)
-  pack/                 # Optional .nano pre-packed cache (contiguous experts, pre-folded norms, checksums)
-  server/               # Multi-user server with explicit slot lifecycle (Free->Active->Retiring->Scrubbing->Free)
+    nv/                 # PTX tests, CUDA C model kernels and embedded cubins
+    amd/                # Clang AMDGPU C kernels and embedded gfx1200 HSACO files
+    apple/              # GLSL, G13X AGX bundles, ABI checks and H13 ANE templates
+    cpu/                # Persistent workers and AVX2/FMA Q4 and MXFP4 kernels
+  models/               # qwen4_{nv,amd,agx}.zig and mistral5_{nv,agx}.zig
+    nv/                 # Layouts, graphs, archive and snapshots
+    amd/                # Qwen4 weights, graphs and cache
+    agx/                # Weights, graphs, snapshots and ANE scheduling
+  pack/                 # Qwen4 .tako v1 weight cache
+  server.zig            # Startup, routing and backend selection
+  server/               # HTTP, engine, cache, inference, speculation and responses
+  amd/                  # AMD CLI and tests, re-exported by amd_cli.zig
+  agx/                  # Apple bring-up, tests and benchmarks
 ```
 
 ### 3.2 Mandatory HAL Contracts (Learned from Codebase Audit)
 
-1. **Stable, uniquely owned `Device` lifetime (fixes `server.zig:4387-4425`):**
-   - `server.zig` currently initializes `ctx` on the stack, passes `&ctx` to `Qwen4Model` / `WeightStore`, and then value-copies `ctx` into `ServerState`. In a bare-metal backend with mutable producer indices, sequence counters, VA allocators, and channel ownership, value-copying `Device` causes state divergence.
-   - `Device` must be heap/in-place initialized once at its final address, visibly mutable (`*Device`) for allocation and submission, and referenced uniformly by `WeightStore`, models, and `ServerState`.
+1. **Device lifetime.** NVIDIA startup calls `Device.initNvidiaInPlace` at the final address. The model borrows the device and `ServerState` holds a `ServeEngine` pointing to the model. AMD and AGX use `KfdDevice` and `AgxDevice`.
 
-2. **First-class `Completion` & explicit memory dependencies:**
-   - Replace single-fence implicit sync with:
-     ```zig
-     pub const Completion = struct { queue: QueueId, value: u64 };
-     pub fn submit(queue: *Queue, cmds: *const CommandList, waits: []const Completion) !Completion;
-     pub fn poll(device: *Device, c: Completion) !bool;
-     pub fn wait(device: *Device, c: Completion, timeout_ns: u64) !void;
-     ```
-   - Separate **command consumption** (queue read pointer advancing) from **execution completion** (GPU finished reading referenced buffers/QMDs). Never overwrite replay arguments or free/unmap buffers until their `Completion` retires.
-   - Replace ambiguous `memBarrier()` with typed dependencies:
-     - `compute_to_compute`, `compute_to_indirect`, `compute_to_transfer`, `transfer_to_compute`, `gpu_to_cpu`, `cpu_to_gpu`, and cross-queue `Completion` waits.
+2. **Execution completion.** NVIDIA uses `Completion` with `NvChannel.poll` and `wait`, AMD uses AQL completion signals, and Apple uses DRM sync objects. Command consumption alone cannot establish that a buffer is safe to reuse. Wait for execution to finish before overwriting arguments or freeing resources.
 
 3. **Explicit memory classes & safe host access:**
    - Distinguish `vram_local`, `host_upload_wc` (write-combined, CPU-write-only!), `host_readback_cached` (CPU-cached for fast readbacks like logits/counters/MTP state), `host_coherent`, and `imported`.
    - Never assume mapped pinned host memory supports universal CPU/GPU atomic RMW across all platforms; model CPU-GPU handoffs as explicit single-producer/single-consumer publication with visibility barriers and a completion fallback.
 
-4. **Preserve & cleanly layer existing replay (`qwen4.zig:4736-4776`, `2838-2878`):**
-   - Split replay into:
-     - `ReplayPlan`: immutable command topology (preserving existing `S=1`, `S=2` MTP, GDN ping-pong, attention split buckets, multi-slot buckets)
-     - `ReplayInstance`: device-specific compiled command buffers/QMDs + resource bindings
-     - `ReplayArguments`: per-submission dynamic control block (copied at record time for stack-local args; double/ring-buffered across in-flight submissions)
-   - Support indirect MoE dispatch (`qwen4.zig:3685-3750`) from day one (starting with bounded-dispatch early-exit fallback if hardware indirect launch isn't wired yet, avoiding any CPU readback between expert grouping and GEMM).
+4. **Replay.** `src/hal/{nv,amd,apple}/replay.zig` implements `NvReplayGraph`, `AmdReplayGraph` and `AgxReplayGraph`, respectively. The model graph builders live under `src/models/{nv,amd,agx}/`.
 
-5. **Decouple model placement policy & hardware selection (`KernelSet`):**
-   - Extract `WeightStore`'s 3-pass VRAM priority policy (`weights.zig:315-460`) into model placement plans; HAL owns only allocation and transfer.
-   - Replace scattered vendor/coopmat checks (`qwen4.zig:1120-1329`, `inkling2.zig:365`) with a resolved `KernelSet` that separates immutable device capabilities from measured tuning policies.
+5. **Placement and kernel selection.** Each model selects storage and kernels for its backend. NVIDIA uses the cubin registry, AMD binds kernels from HSACO, and Apple binds typed kernels from AGX bundles.
 
-6. **Multi-user server isolation & safe scrub error propagation (`qwen4.zig:2628-2670`):**
-   - Introduce explicit slot states: `Free -> Active -> Retiring -> Scrubbing -> Free`, tagging every compute, DMA, and CPU expert job with the slot generation.
-   - Fix `scrubSlot()` so a failed GPU scrub **never** silently clears host bookkeeping or returns a slot to `Free`.
+6. **Session isolation.** The server handles one client at a time. On an API-key owner change it clears the prefix cache and checks the session scrub before continuing.
 
-7. **Required Core vs Optional Extensions (Multi-Vendor Safety):**
-   - **Required core:** device discovery/identity, allocation & GPU VA lookup, host transfer/mapping, kernel loading, dispatch, copy/fill, typed memory dependencies, `Completion` tracking, resource retirement, bounded waits + device-lost error reporting.
-   - **Optional extensions:** sparse `VirtualArena` mapping, large physical pages, dedicated async copy queue, hardware timeline waits, direct user-mode MMIO doorbell, hardware indirect launch, cooperative grid execution, external memory import, hardware timestamps, CPU/GPU coherent atomics.
-   - *Rule:* Every model must work correctly using only the required core; optional extensions accelerate throughput or memory flexibility without breaking platforms like Intel `xe` DRM (kernel-mediated submission) or Apple unified memory.
+7. **Backend boundary.** `ServeEngine` dispatches model operations across five engines. Each vendor HAL owns device discovery, allocation, submission and retirement.
 
 ---
 
@@ -134,19 +113,13 @@ src/
 
 Do **not** treat a raw `.text` byte slice as a loadable GPU kernel, and do **not** assume a Zig `extern struct` pointer automatically matches compiler-generated constant-bank parameter layouts (e.g., CUDA CB0 reserves architectural/driver header fields before user parameters, and Blackwell's layout differs from Ampere's). Separate three explicit layers:
 
-1. **Kernel ABI (`src/kernels/abi.zig`):** Logical argument structs shared with host code.
-2. **Code-Object ABI (`src/hal/nv/cubin.zig`, `amd/hsaco.zig`):** Full ELF code-object loader handling entry offsets, architecture/ISA feature flags, section placement & alignment, constant sections, relocations/symbols, compiler-assigned parameter offsets in CB0/kernarg, register & barrier counts, static/dynamic shared memory, stack/local memory backing, and instruction prefetch padding. Start by embedding complete `cubin` / `hsaco` ELFs with a strict loader that rejects unsupported relocations/features explicitly; add compact `.nisa` stripping only after the loader is rock-solid.
-3. **Launch ABI (`qmd.zig`, `aql.zig`):** Hardware packet encoding (QMDv3/QMDv5, AQL, Xe compute state).
+1. **Arguments.** See `src/kernels/abi.zig` and `src/kernels/apple/{qwen4,mistral5}_abi.zig`.
+2. **Code objects.** `src/hal/nv/cubin.zig`, `src/hal/amd/hsaco.zig` and `src/hal/apple/agxbin.zig` validate the embedded artifacts.
+3. **Launch.** NVIDIA encodes QMDv3/v5 in `nv/qmd.zig`, AMD builds AQL packets in `amd/kfd.zig` using `amd/kfd_abi.zig`, and Apple builds CDM/USC streams in `apple/cdm.zig`.
 
-### 4.2 Decoupling RM Bring-Up from Zig GPU Compiler Maturity
+### 4.2 Ahead-of-time kernel builds
 
-Zig `0.16.0` recognizes `nvptx64`, `amdgcn`, `sm_86`, `sm_120`/`sm_120a`/`sm_120f`, `gfx1200`, and `.nvptx_kernel`/`.amdgcn_kernel` calling conventions, **but target recognition does not prove production codegen** (address spaces, shared memory, warp/wave intrinsics, register spilling, inline asm constraints, barrier lowering, MMA legalization).
-
-Therefore, **decouple RM bring-up from Zig GPU codegen**:
-- **Stage 1 (Bring-up):** Small, crystal-clear handwritten PTX kernels compiled at build time with `ptxas` -> `cubin` (no runtime dependency!).
-- **Stage 2 (Compiler acceptance suite):** Validate Zig `0.16.0` `nvptx64` / `amdgcn` independently across 8 acceptance kernels (vector add, subgroup reduction, shared-memory transpose, BF16 RMSNorm, affine Q4 GEMV, affine Q8 GEMV, Tensor Core BF16 GEMM, dynamic shared mem + register-heavy spill test), comparing generated ISA, register count, local memory, accuracy, and throughput against PTX/LLVM baselines. Promote Zig to default kernel language once it passes all 8 gates.
-- **Stage 3 (Avoid 4x shader explosion):** Organize kernels by **~20-25 logical operation families** (shared semantics & reference math), parameterized execution schedules (tile size, subgroup width, vector width, quant layout), and thin architecture-specific primitives (NVIDIA `mma.sync`/TMA, AMD WMMA/LDS, Apple `simd_matrix`, Intel DPAS). Expect more than 25 physical compiled variants across families, generated cleanly rather than copy-pasted.
-- **Mesa NAK:** Treat Mesa NAK (NIR -> SASS) as an independent time-boxed open-toolchain experiment (e.g., SPIR-V -> NIR -> NAK), not a drop-in PTX assembler and not on the critical path.
+`scripts/build_nv_cubins.sh` compiles both model suites with NVCC `--cubin -O3` for `sm_86` and `sm_120` without fast math. `scripts/build_amd_hsaco.sh` uses Clang for `gfx1200`. `scripts/build_agx_bins.sh` uses glslang and the host-only Mesa compiler tool for `g13x`. Rebuild `tako` after regenerating embedded artifacts.
 
 ---
 
@@ -165,57 +138,47 @@ Therefore, **decouple RM bring-up from Zig GPU codegen**:
 | Candidate Copy Class | `AMPERE_DMA_COPY_B` (`0xC7B5`) | `BLACKWELL_DMA_COPY_B` (`0xCAB5`) | `0xCAB5` |
 | QMD Format & Payload | QMD V03.00 (`256 B`, `clc7c0qmd.h`) | QMD V05.00 (**`384 B` payload** / `512 B` aligned slot, `clcec0qmd.h`) | QMD V05.00 |
 
-**TMA hidden zero-runtime dependency:** In CUDA, TMA tensor-map descriptors are built by opaque `cuTensorMapEncodeTiled` in `libcuda.so`. Without `libcuda.so`, TMA gets its own explicit validation sub-milestone:
-1. Build BF16/FP4 prefill first with standard `cp.async` (zero opaque descriptor risk).
-2. In a dev-only harness, capture reference tensor-map descriptors, implement independent descriptor encoding in Zig, validate strides/shapes/swizzles/boundary OOB bytes against exact transferred data, and keep `cp.async` as a clean fallback.
+**Prefill today.** Qwen4 uses BF16 `mma.sync.aligned.m16n8k16` on both targets. The tensor-map experiment was an early proposal.
 
 ### 5.2 Kernel Interfaces, Class Discovery & Bring-Up Checklist
 
 - **Kernel device nodes (100% Option 1, zero user-space CUDA libraries):**
   - Open `/dev/nvidiactl`, `/dev/nvidia<N>`, and **`/dev/nvidia-uvm`** initially (matching `tinygrad`'s proven Linux `NV=1` path for GPU, VASpace, channel, and external allocation registration!). Pure-RM-only mapping without UVM stays an optional later experiment, never a bring-up blocker.
 - **Dynamic discovery (never hardcode GPU model -> class ID):**
-  - Query supported classes via `NV0080_CTRL_CMD_GPU_GET_CLASSLIST` and independently resolve compute, copy, GPFIFO, and usermode classes.
-  - Keep three compatibility axes orthogonal: (1) kernel driver RM ABI profile, (2) channel/compute/copy class & QMD version, (3) SASS machine-code target (`sm_86` vs `sm_120a`).
-  - Generate `src/hal/nv/abi.zig` using a **C-compiler-assisted generator** against pinned revisions of both `open-gpu-kernel-modules` (RM/UVM ioctls) and `open-gpu-doc` (`clc7c0qmd.h`, `clcec0qmd.h`, `clcec0.h`, `clcab5.h`), asserting `sizeof`, `alignof`, `offsetof`, ioctl numbers, and bitfield shifts at compile time.
+  - Query `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` and resolve compute, copy, GPFIFO and usermode classes independently. Select the RM ABI profile in `src/hal/nv/abi.zig` and the `sm_86` or `sm_120` cubin in `src/kernels/nv/registry.zig`.
 - **Explicit RM bring-up requirements:**
   - Device-file registration against control FD; full PCI DBDF + GPU UUID + RM device instance matching.
   - `FERMI_VASPACE_A` + `FERMI_CONTEXT_SHARE_A` ownership; **separate low-VA control arena (< 40-bit VA)** because `SEND_PCAS_A` packs a 32-bit address shifted by 8 bits!
-  - GPFIFO + USERD allocation & mapping, channel engine selection & binding, error notifier & fault reporting, work-submit token retrieval, local-memory backing (register spills/stack), instruction & CB0 alignment/invalidation/prefetch.
+  - GPFIFO + USERD allocation & mapping, channel engine selection & binding, error notifier & fault reporting, work-submit token retrieval, zero-byte kernel stack frames (`local_mem_high_bytes = 0`), instruction & CB0 alignment/invalidation/prefetch.
   - Strict CPU memory ordering & write-combining fences before updating `USERD.GP_PUT` and writing the doorbell token; benchmark pinned-RAM QMD/CB0 storage vs GPU-local QMD storage with small host-visible dynamic control blocks.
 - **Desktop & multi-GPU coexistence invariants:**
   - Kernel-scheduled RM channels only; no exclusive ownership, no PCI unbind/reset, no initializing unrelated GPUs, no automatic P2P, no global clock/power changes, bounded waits with device-lost propagation.
-  - Query live free VRAM via `NV2080_CTRL_CMD_FB_GET_INFO_V2` (KB heap-free counter) and enforce desktop compositor headroom in the **budget policy** outside the allocator's usable pool. Test both dual-GPU isolation (GPU 0 `nano`, GPU 1 unrelated workload) and single-GPU desktop sharing (8 GB RTX 3070 Ti + Wayland compositor + another compute app).
+  - Query live free VRAM via `NV2080_CTRL_CMD_FB_GET_INFO_V2` (KB heap-free counter) and enforce desktop compositor headroom in the **budget policy** outside the allocator's usable pool. Test both dual-GPU isolation (`tako` on the device selected by `--gpu <pci_dbdf>`, unrelated workload on the other GPU) and single-GPU desktop sharing (8 GB RTX 3070 Ti + Wayland compositor + another compute app).
 
 ---
 
 ## 6. Model Execution Breakthroughs (Prioritized by Measured ROI & Risk)
 
-### 6.1 Native Prefill & Quantization Semantics (Qwen4 vs Inkling-2-Mini)
-- **Qwen4-35B-A3B:** Uses affine INT8 dense projections, affine INT4 routed experts (with scales + biases), and affine INT6 LM head (`qwen4.zig:5142-5167`). Affine INT4 with zero-point/bias does **not** map directly to NVFP4 E2M1; optimize Qwen4 prefill first via coalesced dequant + SMEM staging + `sm_120a`/`sm_86` BF16 `mma.sync` (and later validated TMA).
-- **Inkling-2-Mini:** Uses BF16 activations with NVFP4 weights (16-elem groups, FP8 group scale + per-expert global scale) and MXFP8 weights (32-elem groups, E8M0 scale). Using hardware FP4xFP4 `mma.sync.aligned.m16n8k64.kind::mxf4nvf4.block_scale` requires quantizing activations, which changes numerical semantics. Therefore maintain **two explicit modes**:
-  1. `reference-compatible` (preserves BF16 activation precision & bit/numerical parity), and
-  2. `native-lowp` (hardware FP4/FP8 MMA validated by quality/perplexity/logit regression tests, focused on grouped prefill & larger batches where compute dominates).
+### 6.1 Quantization and prefill
+
+Qwen4 uses affine Q8 dense projections, Q4 routed experts and a Q6 LM head. Mistral 5 Nano uses MXFP4 routed experts and defaults to Block-32 FP8 for selected dense projections, retaining BF16 weights for the full LM head.
 
 ### 6.2 Async Expert Promotion & CPU+GPU Hybrid MoE (Top Priority for 8-16 GB GPUs)
-- Each Qwen4 affine Q4 routed expert is `1.6875 MiB` (`qwen4.zig:1598`). On an 8 GB GPU (e.g., RTX 3070 Ti, `20.6 ms` plain decode), a 40% cold miss rate across 40 layers x 8 experts = ~128 cold selections/token = **~216 MiB/token (~9 ms of PCIe traffic at 25 GB/s)**!
-- **Step 1 (Contiguous Packed Experts + Async DMA):** Replace the current 9-slice `submitAndWait()` promotion (`qwen4.zig:1948-1970`) with a single contiguous host expert block transferred asynchronously on `DMA_COPY` under explicit lifecycle `Cold -> Loading -> Resident -> Retiring -> Cold`. Because layer `L+1`'s exact router output depends on layer `L`'s output activation, use DMA for: history/draft-predicted prefetch, async hot-expert promotion, overlapping routed expert loads with shared-expert compute, cross-request overlap, and double-buffered prefill streaming. Track useful vs wasted prefetch bytes and demand-miss latency separately.
-- **Step 2 (CPU+GPU Hybrid MoE):** Execute cold experts directly in host RAM on a persistent SIMD CPU thread pool (vectorized Q4 gate/up/down, NUMA-local allocation) in parallel with GPU hot-expert execution, transferring activations (4 KiB BF16 in + 4-8 KiB out) + routing indices/weights/sync metadata instead of 1.69 MiB weight blocks per expert. Calibrate the crossover threshold (direct PCIe read vs async promotion vs CPU execution) per host.
+- Each Qwen4 affine Q4 routed expert is `1.6875 MiB` (`src/pack/tako_cache.zig`, `EXP_TOTAL_BYTES`). On an 8 GB GPU (e.g., RTX 3070 Ti, `20.6 ms` plain decode), a 40% cold miss rate across 40 layers x 8 experts = ~128 cold selections/token = **~216 MiB/token (~9 ms of PCIe traffic at 25 GB/s)**!
+- **NVIDIA Qwen4 promotion.** Once compute is idle, the tier manager uses one synchronous `DMA_COPY` transfer per contiguous expert, then publishes the new pointer.
+- **Hybrid decode.** `CpuMoePool` computes cold experts in RAM while the GPU runs hot experts. Qwen4 uses `S=1` in this mode.
 
-### 6.3 Virtual Memory Paging (`VirtualArena`) Without Internal Fragmentation
-- Current expert sizes do **not** divide 2 MiB cleanly (`1.6875 MiB` Qwen4 Q4 -> `320 KiB` wasted/expert = `312.5 MiB` wasted across 1,000 experts; Inkling NVFP4 `~4.27 MiB` -> `1.73 MiB` wasted/expert!).
-- Therefore, decouple three concepts via `VirtualArena` (`reserve`, `commit`, `decommit`, `queryGranularity`):
-  1. Physical GPU page granularity (backend-selected: 64 KiB / 2 MiB / etc.)
-  2. Allocator extent & eviction granularity (sub-allocating experts tightly inside mapped extents)
-  3. Logical KV token-block granularity
-- Never unmap/remap physical backing before all referencing `Completion`s retire.
+### 6.3 NVIDIA virtual addresses and expert storage
 
-### 6.4 `.nano` Pre-Packed Weight Cache (Earlier Introduction)
-- Keep `safetensors` as canonical source; introduce an optional `.nano` cache earlier (especially for contiguous CPU-resident experts + pre-folded norms!).
-- Must record: source checkpoint identity, tensor names/shapes/quant metadata, layout ID + version, **transformation flags** (preventing double norm-folding from `qwen4.zig:1047-1054`!), checksums, PLE mapping metadata, and region alignments.
+`VaAllocator` manages low-40-bit control addresses and bulk addresses. The tier manager packs experts into slabs and changes residency through pointer-table updates. Retire all users before recycling an allocation.
+
+### 6.4 Qwen4 `.tako` v1 weight cache
+
+`tako pack <model_dir> <out.tako>` builds a 4096-byte-aligned cache with a source fingerprint, norm-folding flags, dense tensors and contiguous experts. Use `--cache <out.tako>` on NVIDIA or AMD. PLE shards remain memory-mapped from the checkpoint.
 - Keep cold-start claims grounded in storage physics: loading 20 GiB from a 7 GB/s NVMe has a `~3.0 s` I/O lower bound (`~0.86 s` at 25 GB/s warm cache). Always report cold storage load, warm page-cache load, GPU upload, kernel init, TTFT, and background PLE warmup separately.
 
 ### 6.5 Speculation Roadmap: Linear GPU-MTP -> Adaptive Depth -> Recurrent-Aware Tree-MTP
-- **Recurrent-state constraint in Qwen4:** 30 of 40 layers are GDN layers with `32 x 128 x 128 x 4 B = 2 MiB/layer` = **`60 MiB` per full GDN state** (`qwen4.zig:2310-2311`). A naive 8-branch tree would need **480 MiB** of GDN state plus conv histories, PLE (`qwen4.zig:4735-4741` currently does CPU mmap lookup of 11.9 GiB PLE!), KV, and DFlash taps, and diverging branches can activate extra MoE experts.
+- Qwen4 has 30 GDN layers out of 40. A full FP32 state occupies `30 × 32 × 128 × 128 × 4 B = 60 MiB`. Eight copies would require `480 MiB` before convolution histories and KV. See `src/models/qwen4_common.zig` for the geometry and CPU PLE lookup.
 - **Disciplined progression:**
   1. Preserve linear `gamma=1` parity.
   2. Move acceptance & next-token selection onto GPU (with a PLE strategy for GPU-resident steps).
@@ -228,7 +191,9 @@ Therefore, **decouple RM bring-up from Zig GPU codegen**:
 
 ---
 
-## 7. Revised NVIDIA Implementation Milestones (Phase 1)
+## 7. Historical NVIDIA proposal
+
+The table below records early working names, commands and proposed gates. Current commands use `tako`. The implemented NV-8 is Qwen4 batched prefill and NV-9 is FlashAttention-2 prefill SDPA. See section 9 for shipped milestones.
 
 | Milestone | Deliverable | Exit Gate |
 |---|---|---|
@@ -246,35 +211,27 @@ Therefore, **decouple RM bring-up from Zig GPU codegen**:
 | **NV-10** | Experimental persistence | Bounded persistent kernel experiments only after profiling native replay bottlenecks and proving forward-progress safety |
 
 ### Correctness & Performance Verification Policy
-- **Correctness (never rely on blanket `cos >= 0.97` alone):** Exact byte equality for memory/integer ops; max abs/rel error + cosine + **router top-K & expert weight exact checks** per layer; greedy token parity; speculative accept/reject/rollback equivalence; stochastic distribution checks; long-context split boundaries; Inkling sliding-window wraparound; multi-user prefix isolation; cross-checks with `tests/parity_mlx.py`, `tests/verify_qwen4_mlx.py`, and `tests/verify_inkling2_mlx.py`.
-- **Performance:** Measure against the **same card under matched power/clock/thermal conditions** vs `--backend vulkan` (sustained bandwidth ratio, median/p95/p99 CPU submit vs GPU round-trip latency, sustained replay tok/s, distinct-user vs dedup batching, desktop responsiveness under VRAM pressure). Treat ambitious numbers as tracked stretch goals, not artificial bring-up blockers.
+- Run `zig build test -Doptimize=ReleaseSafe` for offline ABI, dispatch, cache and speculation checks. Verify token parity and rollback with the relevant hardware tests.
+- Compare performance on the same hardware under matched conditions. Identify any external Vulkan baseline by engine and revision.
 
 ---
 
-## 8. Multi-Vendor Bare-Metal Roadmap (Phases 2-4)
+## 8. AMD and Apple backends
 
-- **Phase 2: AMD Radeon RDNA 4 (RX 9060 XT 16 GB, GFX1200)**
-  - `src/hal/amd/`: `/dev/kfd` + matching DRM render node discovery (handling distro device permissions gracefully), KFD VM, AQL user-mode queues (kept distinct from PM4), EOP/context-save/private-scratch/LDS backing, SDMA async copy, full `.hsaco` ELF code-object loader, LLVM/Zig `amdgcn` kernels (letting LLVM handle baseline GFX1200 scheduling before any hand-tuned waits).
-  - High-payoff workload: **CPU+GPU hybrid MoE** leveraging high-core-count workstation CPUs + 16 GB VRAM.
-- **Phase 3: Apple Silicon (M1 Ultra 64 GB, Asahi Linux + Dual-ANE)**
-  - Model as three coordinated execution resources (`AGX GPU`, `ANE bank`, `ARM64 CPU`) under one scheduler with explicit synchronization and cache coherence (never assuming unified physical memory automatically implies shared VA or zero-copy ANE coherence).
-  - Pin exact Asahi DRM UAPI for the target kernel; explicitly decide in Phase 3 whether `libane.so` remains an optional accelerator or gets a direct kernel ANE backend.
-- **Phase 4: Intel Arc (Panther Lake Xe3 & Meteor Lake Xe-LPG)**
-  - `src/hal/intel/`: Linux `xe` DRM (`DRM_IOCTL_XE_VM_BIND`, `DRM_IOCTL_XE_EXEC`, user-fence sync) with explicit driver detection (`xe` vs `i915` fallback on Meteor Lake).
-  - Uses kernel-mediated submission capability cleanly via the HAL core/extension split; generation-specific compute state, scratch, SIMD width, and optional DPAS/256-GRF selection without baking Intel-specific guarantees into the core HAL.
+AMD runs Qwen4 with KFD/AQL, Clang-built HSACO kernels and a ReBAR VRAM hot pool backed by GTT. Apple runs Qwen4 and Mistral 5 Nano on Asahi DRM with optional direct Dual-ANE prefill.
 
 ---
 
 ## 9. Implementation Status & Verified Live Results (`tako`)
 
-The `tako` binary builds as a **100% static x86_64 Linux ELF** (`readelf -d`: `There is no dynamic section in this file.`) with **zero** `libvulkan.so`, `libcuda.so`, `libcudart.so`, `libhsa-runtime64.so`, or `libc.so.6` runtime dependencies. One static ELF auto-detects and serves both **bare-metal NVIDIA RTX** (`/dev/nvidiactl` + `/dev/nvidiaN` + `/dev/nvidia-uvm`, `sm_86` and `sm_120`) and **bare-metal AMD RDNA 4** (`/dev/kfd` + `/dev/dri/renderDN`, `gfx1200`).
+`tako` builds as a static Linux ELF for x86_64 or aarch64. `readelf -d zig-out/bin/tako` should report `There is no dynamic section in this file.` Without an explicit selector, `--backend auto` checks NVIDIA, then AMD, then Apple AGX.
 
 ### 9.1 Completed Milestones
 
-- **Phase 1: NVIDIA Bare-Metal (`NV-0` through `NV-9` + `NV-7B.1`)**
+- **NVIDIA RTX.** Qwen4 includes hybrid MoE, batched prefill and FlashAttention-2. Mistral 5 Nano uses 38 AOT kernels per target, MXFP4 experts, optional CPU offload and `S=2` MTP (`src/models/mistral5_nv.zig`, `src/models/nv/m5_*.zig`).
   - Direct Linux RM + UVM discovery, low-VA control + bulk VA arenas, TSG/GPFIFO/USERD compute and `DMA_COPY` channels, monotonic completion tracking, and reverse-order checked teardown (`src/hal/nv/`).
   - Full ELF `cubin` loader + QMDv3 (`sm_86`) and QMDv5 (`sm_120`) encoding (with 100 KiB SMEM carveout target for >32 KiB kernels), VRAM-resident flat and chained `NvReplayGraph` compilation, and cross-queue hardware semaphore chaining.
-  - Complete 29-kernel AOT `sm_86`/`sm_120` Qwen4-35B-A3B inference engine (`src/models/qwen4_nv.zig`, `src/kernels/nv/qwen4_kernels.cu`): Q8_0 and BF16 KV cache, 1-submit fused speculative MTP (`S=2` verify+draft1, O(1) fast accept, single-submit GPU rollback with device-side seed guard), BF16 Tensor-Core exact integer-code MMA `S=512` batched prefill with cached VRAM graphs and `in_proj_z || gdn_delta` overlap, **FlashAttention-2 BF16 Tensor-Core prefill SDPA (`NV-9`: `qwen4_attn_prefill_q8` & `qwen4_attn_prefill_bf16`, `Br=64` [8 tokens x 8 GQA heads], `Bc=32`, 48 KiB static SMEM, zero stack spills on both `sm_86` and `sm_120`, convex-corrected Q8 scale folding, 4-way KV split for `pos >= 2048`)**, GPU candidate compaction (`cand_compact`), monotonic `kv_gen`-validated `PrefixSnapshot` + **multi-slot compact VRAM-first KV+GDN archive (`src/models/kv_archive.zig`)**, and zero-retention session memory scrub.
+  - Complete 41-kernel AOT `sm_86`/`sm_120` Qwen4-35B-A3B inference engine (`src/models/qwen4_nv.zig`, `src/kernels/nv/qwen4_kernels.cu`): Q8_0 and BF16 KV cache, 1-submit fused speculative MTP (`S=2` verify+draft1, O(1) fast accept, single-submit GPU rollback with device-side seed guard), BF16 Tensor-Core exact integer-code MMA `S=512` batched prefill with cached VRAM graphs and `in_proj_z || gdn_delta` overlap, **FlashAttention-2 BF16 Tensor-Core prefill SDPA (`NV-9`: `qwen4_attn_prefill_q8` & `qwen4_attn_prefill_bf16`, `Br=64` [8 tokens x 8 GQA heads], `Bc=32`, 48 KiB static SMEM, zero stack spills on both `sm_86` and `sm_120`, convex-corrected Q8 scale folding, 4-way KV split for `S=512` when `pos0 + S - 1 >= 2048`, with up to 16 splits for smaller batches)**, GPU candidate compaction (`cand_compact`), monotonic `kv_gen`-validated `PrefixSnapshot` + **multi-slot compact VRAM-first KV+GDN archive (`src/models/kv_archive.zig`)**, and zero-retention session memory scrub.
   - **8 GB Hybrid MoE (`NV-7B` + `NV-7B.1`, `src/models/nv_expert_tier.zig`, `src/kernels/cpu/moe_q4_simd.zig`):** Tiered VRAM + UVM pinned RAM expert pointer tables (`qwen4_moe_gate_up_tier` + `qwen4_moe_down_fused_tier`), live hardware `DMA_COPY` hot-expert promotion (`Cold -> Loading -> Resident -> Retiring -> Cold`) with zero graph recompilation and periodic hit decay, and zero-libc persistent AVX2/FMA `CpuMoePool` (with spin-then-futex oversubscription safety and FMA feature gating) executing RAM-resident cold experts concurrently with GPU VRAM-resident hot experts.
 - **Pre-Packed Weight Cache (`PACK-1`, `src/pack/tako_cache.zig`)**
   - Zero-libc `.tako` v1 binary weight cache (`TAKO0001`, 4096 B aligned, `TAKO_FP_V2` content-sampled SHA-256 checkpoint fingerprint, header CRC32 + directory SHA-256 + slice-by-8 IEEE `FastCrc32` payload verification, atomic exclusive PID-unique sibling publish + parent-dir `fsync`, explicit `TENSOR_FLAG_FOLDED_ONE` guard preventing double norm-folding, contiguous `1,769,472 B` = `1.6875 MiB` per-expert blocks), `tako pack` CLI, classic full-VRAM `--cache` de-interleaving (`loadClassicExpertsFromTakoCache`), and tiered `--cache` support in both `Qwen4Nv` and `Qwen4Amd`.
@@ -287,8 +244,8 @@ The `tako` binary builds as a **100% static x86_64 Linux ELF** (`readelf -d`: `T
   - `AmdReplayGraph` (1-doorbell static AQL packet replay with ring-wrap `INVALID` header reset, cached dynamic-position `mtp_draft_init_graphs[6]` and `mtp_redraft_graphs[6]` eliminating transient decode/sampling scratch BO alloc/free) and `Qwen4Amd` (`src/models/qwen4_amd.zig`):
     - **`AmdHotPool` balanced ReBAR VRAM hot-slot pool:** Fixed preallocated ReBAR VRAM slots partitioned evenly across all 40 layers + MTP (~93-106 slots/layer under `--vram-mb 10752`), backed by immutable GTT slabs (zero BO alloc/free/unmap after init), with ReBAR VRAM expert pointer tables (GPU L2-cached at 274 GB/s), prefill-histogram seeded promotion (`hist >= 2`, up to 2400 experts), and hysteresis LFU decode promotion (`score >= 4`, `margin >= 4`, `MAX_PROMOS_PER_STEP = 2`, periodic `>>= 1` decay every 64 steps).
     - `MAX_BATCH=512` interruptible server prefill chunking, 1-submit fused speculative MTP, Host-RAM multi-slot compact KV+GDN archive, `amd_cand_compact` + burst-copy fallback sampling, and zero-retention session scrub.
-- **Unified Bare-Metal HTTP/SSE Server (`src/server.zig`) + Pi Integration (`integrations/pi/tako-provider.ts`)**
-  - Zero-libc HTTP/1.1 + SSE + chunked transfer server exposing OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) and Ollama (`/api/tags`, `/api/ps`, `/api/chat`, `/api/generate`, `/api/show`, `/api/version`) endpoints, streaming tool-call and reasoning parser, API-key auth with per-owner prefix isolation, lineage-aware multi-slot KV+GDN archive (`--kv-archive-slots`, safe when compaction shares `X-Tako-Session`, cost-weighted LRU), fast client-abort detection preserving warm prompt snapshots, tail-only prefix tokenization cache, dead-zone-safe `context_length_exceeded` overflow responses, centralized pre-stream fault policy, and unified `ServeEngine` (`--backend auto|nv|amd`, `--cache`, `--vram-mb`, `--hybrid-moe`, MTP on both NVIDIA and AMD).
+- **Unified Bare-Metal HTTP/SSE Server (`src/server.zig`, `src/server/`) + Pi Integration (`integrations/pi/tako-provider.ts`)**
+  - Zero-libc HTTP/1.1 + SSE + chunked transfer server exposing OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) and Ollama (`/api/tags`, `/api/ps`, `/api/chat`, `/api/generate`, `/api/show`, `/api/version`) endpoints, streaming tool-call and reasoning parser, API-key auth with per-owner prefix isolation, lineage-aware multi-slot KV+GDN archive (`--kv-archive-slots`, safe when compaction shares `X-Tako-Session`, cost-weighted LRU), fast client-abort detection preserving warm prompt snapshots, tail-only prefix tokenization cache, dead-zone-safe `context_length_exceeded` overflow responses, centralized pre-stream fault policy, and unified `ServeEngine` in `src/server/engine.zig`. `--backend` accepts `auto`, `nv`, `amd` and `agx`. Qwen4 on NVIDIA and AMD supports `--cache` and `--kv-archive-slots`. Apple supports `--uma-mb` and `--ane-prefill`. All five engines support `S=2` MTP, with NVIDIA Qwen4 hybrid decode using `S=1`. Only Mistral on AGX can switch to `S=4` Prompt-Lookup via Reflex.
   - Pi 1.10+ provider extension (`integrations/pi/tako-provider.ts`) supporting `~/.pi/agent/tako.json` multi-endpoint routing, live `/health` `max_ctx` discovery and in-session sync, `X-Tako-Session` pinning, footer tok/s + cache % status bar, and `/tako` command.
 
 ### 9.2 Verified Hardware Benchmarks (Live Runs)
@@ -318,9 +275,6 @@ The `tako` binary builds as a **100% static x86_64 Linux ELF** (`readelf -d`: `T
 ### 9.3 Desktop RDNA 4 (`gfx1200` / DCN 4.01) Hardware Safety Note
 On display-driving RDNA 4 desktop GPUs, a `CPF` page fault (`PERMISSION_FAULTS`) or illegal command-stream opcode (`gfx_v12_0_bad_op_irq`) can cause an unrecoverable MES hang and trigger a `MODE1` GPU reset, which wipes VRAM and can wedge DCN 4.01 HPO DisplayPort link training until a cold reboot. All low-level KFD/AQL packet, permission, and BO lifetime changes must pass offline unit tests before execution on a display-driving `gfx1200` GPU, and any `dmesg` `gfxhub`/`CPF`/`bad_op` warning is a hard stop.
 
-### 9.4 Remaining Roadmap Items (Qwen4-Focused)
+### 9.4 Apple implementation and remaining NVIDIA work
 
-1. **Phase 3 (Apple Silicon M1 Ultra + Dual-ANE):** Native Apple Silicon backend for unified-memory 64 GB machines (AGX GPU + Dual-ANE + ARM64 NEON/AMX scheduler).
-2. **NV-7B Hybrid Optimization:** VRAM mirror for expert pointer tables + fused layer-boundary hybrid graph (`[down(l), pre(l+1), gate_up(l+1)]`) + live 8 GB RTX 3070 Ti full-model validation.
-3. **Phase 4 (Intel Arc `xe` DRM):** Bare-metal Linux `xe` DRM backend for Panther Lake Xe3 & Meteor Lake Xe-LPG.
-4. *(Deferred)* Inkling-2-Mini bare-metal port (focus is Qwen4-only for now).
+Apple AGX and Dual-ANE prefill ship for [Qwen4](APPLE_AGX_QWEN4.md) and [Mistral 5 Nano](APPLE_ANE_HYBRID_PREFILL.md). Remaining NVIDIA Qwen4 hybrid experiments include mirroring expert pointers in VRAM, fusing operations across layer boundaries and validating the full model on an 8 GB RTX 3070 Ti.

@@ -1,4 +1,4 @@
-// Auto-generated Unicode General Category (L, M, N) and White_Space range tables for Qwen4 Tiktoken pre-tokenizer.
+// Auto-generated Unicode General Category (L, Lu/Lt, Ll, M, N) and White_Space range tables for Qwen4 Tiktoken and Mistral 5 Tekken pre-tokenizers.
 pub const Range = struct { lo: u21, hi: u21 };
 
 fn inRanges(cp: u21, comptime tbl: []const Range) bool {

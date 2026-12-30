@@ -2,7 +2,7 @@
 //!
 //! Regenerated via `./scripts/build_ane_templates.sh` (MIT-licensed `mil-hwxc`, host-only,
 //! never linked into `tako`). Each `.anect` file stores `[168-byte AnecHeader | tsk_size task stream]`
-//! with zero weight bytes (`76.2 KiB` total across all 7 Mistral 5 Nano geometries).
+//! with zero weight bytes (`84.3 KiB` total across 11 Mistral 5 Nano & Qwen4-35B-A3B geometries; `76.2 KiB` for the 7 Mistral 5 templates).
 
 const std = @import("std");
 const ane = @import("ane_device.zig");

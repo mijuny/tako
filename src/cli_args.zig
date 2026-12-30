@@ -1,7 +1,7 @@
 //! Lightweight Zero-Libc CLI Argument Cursor & Timing Helpers.
 //!
-//! Shared across `server.zig`, `qwen4_cli.zig`, `amd_cli.zig`, `mistral5_cli.zig`,
-//! `nv3_cli.zig`, `nv4_cli.zig`, and `moe_q4_simd.zig`.
+//! Shared across `server.zig`, `qwen4_cli.zig`, `mistral5_cli.zig`, `amd/*.zig`,
+//! and `moe_q4_simd.zig`.
 
 const std = @import("std");
 const linux = std.os.linux;

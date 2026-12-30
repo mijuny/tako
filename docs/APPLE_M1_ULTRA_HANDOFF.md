@@ -2,21 +2,7 @@
 
 **Target:** Pure-Zig, 100% static `aarch64-linux-none` ELF (`readelf -d`: `There is no dynamic section in this file.`; zero `libc`, zero `libvulkan`/`libvulkan_asahi`, zero `libane.so`) targeting Apple M1 Ultra (`T6002`, Asahi Linux `7.x`) for **Qwen4-35B-A3B** and **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B`)**.
 
-**Branching & File Ownership (Zero Merge Conflicts):**
-- Create your working branch directly from this commit:
-  ```bash
-  git fetch <remote>
-  git checkout -b feat/apple-agx <remote>/feat/mistral5-nano
-  ```
-- **You own exclusively:**
-  - `src/hal/apple/` (`asahi_abi.zig`, `agx_device.zig`, `cdm.zig`, `replay.zig`, `ane.zig`)
-  - `src/kernels/apple/`, `scripts/build_agx_bins.sh`, `tools/agx_aot_compile/`
-  - `src/models/qwen4_agx.zig`, `src/models/mistral5_agx.zig`
-  - `src/agx_cli.zig`
-  - ARM64 portability guards (`src/hal/capabilities.zig` 16 KiB page size, comptime x86 fence guards)
-- **NVIDIA/AMD parallel branch owns:**
-  - `src/models/mistral5_nv.zig`, `src/models/m5_expert_tier.zig`, `src/kernels/nv/*`, `src/kernels/cpu/*`
-- **Shared glue (`src/main.zig`, `src/server.zig`):** keep changes minimal (CLI subcommands + `ServeEngine` enum variants only).
+**Historical handoff.** The original Apple branch has merged. For current work start from `main`. Apple code lives in `src/hal/apple/`, `src/kernels/apple/`, `src/agx/`, `src/agx_cli.zig`, `src/models/{qwen4,mistral5}_agx.zig` and `src/models/agx/`. Server integration spans `src/server.zig`, `src/server/engine.zig` and `src/server/cache.zig`.
 - **Public repo hygiene (`AGENTS.md`):** Never place internal hostnames, private LAN IPs, or secrets into tracked files, comments, or commit messages.
 
 ---
@@ -27,21 +13,22 @@
 |---|---|---|
 | **AGX GPU (`/dev/dri/renderD128`)** | `G13D` rev `0x20` (`C0`), `T6002`, 2 dies, 8 clusters, `core_masks=['0xed'×8]` = **48 active cores**, `1.296 GHz` (`15.93 TFLOP/s` FP32 FMA peak), `features=0x1` (`SOFT_FAULTS`), VA `0x4000..0x7fffff8000` (512 GiB), `max_cmds=64`, `ts_hz=1 GHz` | Compile for **`g13x`** (`needs_g13x_coherency=true`). Logical `16³` cooperative matrix lowers to eight `8³` hardware ops (FP16 in -> FP32 acc; BF16 widens to FP32). Unlimited dispatches per `drm_asahi_cmd_compute`. |
 | **Unified Memory** | `62 GiB` UMA (`709–719 GB/s` measured streaming read, `800 GB/s` nominal; two 48 MiB die caches) | 16 KiB OS/UAT page size (`capabilities.zig` + `madvise`). Do **not** assume undocumented SLC residency. |
-| **Dual-ANE (`/dev/accel/accel*`)** | Stock `ane 1.0.0` binds Die 0 only; Die-1 DT node `/soc@2200000000/ane@284000000` requires patched DKMS + DT alias `/aliases/pmp` for Level-5 DVFS / `agx_vote` (+32.5% GPU perf) and ABI 1.1 for PRIME/fenced submit | Treat Dual-ANE strictly as **Phase 3 (prefill-only)** after GPU-only bring-up is complete and verified. |
+| **Dual-ANE (`/dev/accel/accel*`)** | Stock `ane 1.0.0` binds Die 0 only; Die-1 DT node `/soc@2200000000/ane@284000000` requires patched DKMS + DT alias `/aliases/pmp` for Level-5 DVFS / `agx_vote` (+32.5% GPU perf) and ABI 1.1 for PRIME/fenced submit | Both Apple engines support opt-in prefill via `--ane-prefill`. Decode stays on AGX. |
 
 ---
 
 ## 2. Two Target Models on 62 GiB UMA — Memory & Roofline Comparison
 
-Both models share already-implemented, backend-agnostic components on this branch:
-- **Mistral 5 Nano (`95B-A7B`)** reusable modules already tested (`43/43` offline tests passing):
+Both models share server infrastructure. NVIDIA and AGX reuse the following Mistral 5 Nano components.
   - Tekken v15 tokenizer (`src/tokenizer.zig`, vocab `262,144`, right-to-left 3-digit grouping, special-ID validation)
   - Mistral 5 chat template & streaming parser (`src/mistral_chat_template.zig`: `[THINK]`, `[TOOL_CALLS]`, `[CALL_ID]`, `[ARGS]`, object/string arguments)
   - On-load Block-32 OCP FP8 E4M3FN + UE8M0 quantizer (`src/weights.zig`: `quantizeBf16ToFp8Block32`)
-  - Exact reference architecture, layer pattern (`72` sublayers / `44` blocks: `32` GDP + `8` Sparse MQA + `4` Dense FFN + `28` MoE), MXFP4 E2M1 + UE8M0 offsets (`3.1875 MiB/expert`), and math in `src/models/mistral5_nv.zig` and `src/kernels/nv/mistral5_kernels.cu`
-  - Model-agnostic 4-slot `PrefixCache` and HTTP/SSE OpenAI + Ollama server (`src/server.zig`)
+  - Exact reference architecture, layer pattern (`72` sublayers / `44` blocks: `32` GDP + `8` Sparse MQA + `4` Dense FFN + `28` MoE), MXFP4 E2M1 + UE8M0 offsets (`3.1875 MiB/expert`), and layer parsing in `src/models/nv/m5_layout.zig`, with graph builders in `src/models/{nv,agx}/m5_graphs.zig`
+  - Shared HTTP/SSE server in `src/server/` with a 10-slot `PrefixCache` in `cache.zig` (four system/LCP, four prompt-end and two turn-end slots). The default 2,048 MiB budget is configurable via `--prefix-cache-mb`.
 
-### Memory Budgets on 62 GiB UMA (Never Coexist Side-by-Side with Another Full Server!)
+### Historical pre-port memory estimates and throughput targets
+
+These estimates predate the current Apple engines. AGX uses self-contained snapshots. Mistral has 14,336 main experts and 14,848 with MTP. See [Qwen4](APPLE_AGX_QWEN4.md) and [Mistral](APPLE_AGX_MISTRAL5.md) for measured configurations. Stop any other full-model server before testing.
 
 | Model (32K–128K ctx) | Weights | KV / Recurrent State | Total Footprint | Notes |
 |---|---:|---:|---:|---|
@@ -59,7 +46,7 @@ Both models share already-implemented, backend-agnostic components on this branc
   - `S=512` GPU-only prefill: **`~600–900 tok/s`** (zero PCIe bottleneck because all `14,336` MXFP4 experts sit in UMA!)
   - **Note on implementation simplicity:** Mistral 5 Nano is significantly simpler to bring up on AGX than Qwen4 (no PLE n-gram shards, no 81 HC blocks, no MTP needed initially, only 8 MQA layers, and MXFP4 E2M1 + UE8M0 decodes via a tiny 16-entry LUT + exponent shift).
 
-> **Decode Dual-ANE Rule:** Keep **`S=1` and `S=2` decode 100% GPU-only** inside a single `drm_asahi_cmd_compute` replay graph (`AgxReplayGraph`). Per-call ANE latency (`0.1–0.4 ms`) exceeds an entire decode layer budget. Dual-ANE strictly owns full `S=512` prefill chunks (when memory budget permits).
+> **Dual-ANE scope.** `--ane-prefill` enables eligible full chunks of `S=512` for Qwen4 and `S=1024` for Mistral 5 Nano. AGX handles decode and verification, including Mistral’s optional `S=4` Prompt-Lookup.
 
 ---
 
@@ -76,16 +63,15 @@ Both models share already-implemented, backend-agnostic components on this branc
 3. **`cdm.zig` & `replay.zig` (`AgxReplayGraph`)**:
    - Encodes G13X `CDM_LAUNCH_WORD_0/1` (direct thread-count global dims, 64 B aligned 26-bit-shifted USC pipeline ptr), complete USC sequence (`USC_UNIFORM` in 16-bit slots `≤64` halfwords/record, **`rodata` promoted-constant uniform record**, `USC_SHADER`, `USC_REGISTERS`, `USC_SHARED`/no-shared, `PRESHADER` or `NO_PRESHADER`), conservative golden `agx_cdm_barrier` bytes from Mesa/Borealis, and `CDM_STREAM_TERMINATE`.
    - **No in-place USC patching:** Read dynamic `pos` / `tok_id` from a coherent UMA control struct (avoids USC cache-invalidation hazards).
-   - Include a **split-command fallback** (`≤64` commands/submit) for per-phase timestamps, cancellation, and desktop latency capping.
+   - Each `AgxReplayGraph` submits one compute command containing the recorded dispatches. Hybrid prefill uses multiple graphs to synchronize GPU and ANE phases.
 
 ### B. Pinned AOT AGX Shader Pipeline (`scripts/build_agx_bins.sh`)
-- **Stage 1:** Extract compiled G13X USC binaries + complete `agx_shader_info` from the pinned Mesa/Borealis compiler on the M1 Ultra host (`needs_g13x_coherency=true`, `AGX_HOIST_ADDR=1`, `AGX_SMART_WAITS=1`).
-- **Stage 2:** Host-only `tools/agx_aot_compile` linked against `libasahi_compiler.a` + `agx_pack.h` (NEVER linked into `tako`!).
+- `scripts/build_agx_bins.sh` builds the host-only `tools/agx_aot_compile` tool with Mesa libraries, compiles GLSL to SPIR-V, then emits G13X bundles. The tool sets `needs_g13x_coherency`, `hoist_load_addrs` and `smart_waits` directly.
 - **`.agxbin` (`AGX0`) hard build-time assertions:** `scratch_size == 0`, `preamble_scratch_size == 0`, `spills == 0`, `texture_count == 0`, `sampler_count == 0`, `uses_txf == false` (proving `helper` program can stay zeroed).
 
-### C. Direct Zero-Libc Dual-ANE HAL (`src/hal/apple/ane.zig`) — Phase 3 Only
+### C. Direct Dual-ANE HAL (`src/hal/apple/ane_device.zig`, `ane_templates.zig`, `ane_neon.zig`)
 - **Never** pre-submit a dependent GPU phase `J` waiting on an unsignaled userspace `DRM_SYNCOBJ` (Asahi resolves fences at submit time).
-- Use **Overlap + Continuation Submit**: GPU runs `P(g)` -> queues independent `I(g)` immediately while two persistent zero-libc `clone`/`futex` ANE workers run `A0(g)`/`A1(g)` -> last finisher submits pre-built immutable `DRM_IOCTL_ASAHI_SUBMIT` for `J(g)`.
+- The caller submits to die 0 and a persistent worker submits to die 1. The model overlaps independent AGX work, waits for completion and submits dependent GPU phases.
 - **PRIME DMA-BUF zero-copy** (ANE `DRM_IOCTL_ANE_BO_INIT` -> `PRIME_HANDLE_TO_FD` -> Asahi `PRIME_FD_TO_HANDLE` -> `ASAHI_VM_BIND`) requires passing a 100,000-iteration no-CPU-touch `AGX -> ANE -> AGX` coherency stress test on both dies before enabling; fall back to CPU-staged pooled BOs otherwise.
 
 ---
@@ -109,7 +95,9 @@ Because AGX drives the desktop compositor and the `asahi` kernel driver does not
 
 ---
 
-## 5. Gate-Driven Execution Order
+## 5. Historical bring-up checklist
+
+These were development gates for the original port. For current build, test and serving commands see the [Qwen4](APPLE_AGX_QWEN4.md) and [Mistral](APPLE_AGX_MISTRAL5.md) guides.
 
 1. **Gate 0a — Existing-Stack Profiling (Zero New Code, Production Safe):**
    - Measure `DRM_IOCTL_ASAHI_SUBMIT` calls/commands per token, empty 1,000-dispatch chain (`HK_PERF=nobarrier` vs barriers) to split `L` into hardware vs driver cost, and UMA `membw` sweep (`8..512 MiB`).
@@ -118,16 +106,15 @@ Because AGX drives the desktop compositor and the `asahi` kernel driver does not
    - Verify `zig build -Doptimize=ReleaseFast -Dtarget=aarch64-linux-none` produces a 100% static ARM64 ELF (`readelf -d`: no dynamic section) AND `zig build test -Doptimize=ReleaseSafe` stays green.
    - Ship offline `asahi_abi`, `cdm`, and `agxbin` validators verified against Mesa `agx_pack.h` golden bytes.
 3. **Gate 1 — Minimal AGX Compute Bring-Up (`agx-probe`, `agx-launch-test`, `agx-membw`, `agx-chain-bench`):**
-   - Query `G13D`, execute 1-workgroup `add`, full-grid `membw`, and 1,000-dispatch `AgxReplayGraph` with `1 GHz` GPU timestamps, `0` `dmesg` warnings, and `active_allocs == 0`.
+   - Query `G13D`, execute 1-workgroup `add_f32`, full-grid `membw_read`, and 1,000-dispatch `AgxReplayGraph` with `1 GHz` GPU timestamps, `0` `dmesg` warnings, and `active_allocs == 0`.
 4. **Gate 2 — GPU-Only Bare-Metal Model Bring-Up (Qwen4 and/or Mistral 5 Nano):**
    - Start with single-layer numerical parity tests against reference tensors, then full `S=1` `AgxReplayGraph` decode and `S=128..512` grouped MoE prefill, then wire into `tako serve`.
 5. **Gate 3 — Dual-ANE Prefill Acceleration (Optional, After GPU-Only Cutover):**
-   - Requires Die-1 ANE + ABI 1.1 host kernel readiness and passing the 100K-iteration DMA-BUF coherency stress test.
+   - The shipped path uses both accelerator devices, ABI major 1 and CPU-staged buffers. The proposed 100,000-iteration coherency test applies only to the separate PRIME zero-copy experiment.
 
 ---
 
-## 6. Completion Status (`feat/apple-agx`)
+## 6. Completion status on `main`
 
-- **Gate 0a / Gate 0b / Gate 1 / Gate 2 (Mistral 5 Nano 95B-A7B): COMPLETE.**
-- Full architecture, 40 zero-spill G13X kernels, verified end-to-end M1 Ultra benchmarks (`507–521 tok/s` prefill, `79–98 tok/s` MTP decode, `23 s` multi-file agent debugging, `20K+31K+51K` coexisting prefix cache under 2 GiB), build/test commands, and merge notes are documented in `docs/APPLE_AGX_MISTRAL5.md`.
-- **Gate 3 (Dual-ANE prefill):** Deferred / optional (GPU-only `S=1024` prefill already sustains ~7.5 TFLOPS across 95B and `54.74 GiB` (`56,057 MiB`) UMA residency leaves ~`7.3 GiB` nominal / ~`4.5–6 GiB` measured available headroom on `62 GiB` UMA).
+- **Both GPU engines are implemented.** See [Qwen4](APPLE_AGX_QWEN4.md) for its 44 shaders and [Mistral 5 Nano](APPLE_AGX_MISTRAL5.md) for its 40 shaders, build commands and original GPU-only benchmarks (`507–521 tok/s` prefill, `79–98 tok/s` MTP decode, `23 s` multi-file agent debugging, `20K+31K+51K` coexisting prefixes under 2 GiB).
+- **Gate 3 is complete and opt-in.** Use `--ane-prefill` for [Qwen4](APPLE_AGX_QWEN4.md) or [Mistral 5 Nano](APPLE_ANE_HYBRID_PREFILL.md). The original GPU-only Mistral run sustained ~7.5 TFLOPS at `S=1024` and used `54.74 GiB` (`56,057 MiB`), with ~`7.3 GiB` nominal and ~`4.5–6 GiB` measured headroom on `62 GiB` UMA.

@@ -24,12 +24,12 @@
 2. **Multi-GPU safety:**
    - Always pass explicit `--gpu <pci_dbdf>` when testing on multi-GPU systems so production GPUs are never disturbed.
 3. **CUDA exact-IEEE parity & zero-spill QMD invariant:**
-   - Compile `src/kernels/nv/qwen4_kernels.cu` with `-cubin -arch=sm_86 -O3` and `-arch=sm_120 -O3` WITHOUT `--use_fast_math`.
+   - Compile `src/kernels/nv/qwen4_kernels.cu` and `src/kernels/nv/mistral5_kernels.cu` with `--cubin -O3 -arch=sm_86` and `-arch=sm_120` WITHOUT `--use_fast_math`.
    - Every kernel dispatched through `NvComputeEngine` MUST have `0 bytes stack frame` (`local_mem_high_bytes = 0`). Kernels using >32 KiB SMEM automatically receive the 100 KiB SMEM carveout target in `src/hal/nv/qmd.zig`.
 
 ## Key Source Layout
-- `src/main.zig`: CLI entrypoint (`serve`, `pack`, `probe`, `amd-probe`, `agx-probe`, `qwen4-gen`, `qwen4-mtp`, `amd-qwen4-layer-test`, `cpu-moe-bench`, kernel/HAL tests) with shared helpers in `src/cli_args.zig`, Apple AGX CLI/test modules in `src/agx/`, and AMD RDNA 4 CLI/test modules in `src/amd/` (re-exported via thin `src/amd_cli.zig`).
-- `src/server.zig` & `src/server/`: Modular zero-libc HTTP/1.1 + SSE server (`http.zig`, `cache.zig`, `engine.zig`, `speculate.zig`, `response.zig`, `inference.zig`; OpenAI + Ollama APIs, unified backend-agnostic `S=4` N-gram Prompt-Lookup + Reflex [inspired by `joshuaswarren/neuralsplice`, see `README.md` Acknowledgements] + `S=2` MTP decode loop, lineage-aware KV+GDN archive, fast client-abort, tail-only tokenization cache, dead-zone-safe overflow protection).
+- `src/main.zig`: CLI entrypoint (`serve`, `pack`, `probe`, `amd-probe`, `agx-probe`, `qwen4-gen`, `qwen4-mtp`, `qwen4-prefill-bench`, `mistral5-gen`, `amd-qwen4-gen`, `amd-qwen4-layer-test`, `agx-qwen4-gen`, `agx-mistral5-gen`, `cpu-moe-bench`, kernel/HAL tests) with shared helpers in `src/cli_args.zig`, Apple AGX CLI/test modules in `src/agx/`, and AMD RDNA 4 CLI/test modules in `src/amd/` (re-exported via thin `src/amd_cli.zig`).
+- `src/server.zig` & `src/server/`: Modular zero-libc HTTP/1.1 + SSE server (`http.zig`, `cache.zig`, `engine.zig`, `speculate.zig`, `response.zig`, `inference.zig`; OpenAI + Ollama APIs, unified backend-agnostic speculative decode loop (`S=4` N-gram Prompt-Lookup + Reflex [inspired by `joshuaswarren/neuralsplice`, see `README.md` Acknowledgements], currently wired for Mistral 5 on Apple AGX, plus `S=2` MTP), lineage-aware KV+GDN archive, fast client-abort, tail-only tokenization cache, dead-zone-safe overflow protection).
 - `src/hal/nv/`, `src/hal/amd/`, & `src/hal/apple/`: Direct Linux RM/UVM, KFD/AQL, `drm_asahi` AGX, and `omarchy-ane` Dual-ANE (`ane_device.zig`, `ane_templates.zig`, `ane_neon.zig`) bare-metal HALs.
 - `src/models/`: Symmetric modular model engines across all 3 GPU vendors:
   - Thin façades (`qwen4_nv.zig`, `qwen4_amd.zig`, `qwen4_agx.zig`, `mistral5_nv.zig`, `mistral5_agx.zig`) owning `init`, `deinitChecked`, decode/MTP loops, and offline dispatch-stream digest locks.
