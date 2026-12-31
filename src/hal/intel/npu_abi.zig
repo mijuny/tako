@@ -1,3 +1,5 @@
+// Interface definitions from Linux ivpu_accel.h, Copyright (C) 2020-2026 Intel Corporation
+// (GPL-2.0-only WITH Linux-syscall-note). See THIRD_PARTY_NOTICES.md.
 //! Direct Linux Intel NPU (`intel_vpu` / `ivpu_accel.h`) UAPI ABI definitions
 //! plus mandatory driver-name and firmware-API version validators.
 //!

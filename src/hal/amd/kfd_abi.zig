@@ -1,3 +1,5 @@
+// Interface definitions from Linux kfd_ioctl.h, Copyright 2014 Advanced Micro Devices, Inc. (MIT), and
+// ROCr amd_hsa_queue.h, Copyright (c) 2014-2020 Advanced Micro Devices, Inc. (NCSA). See THIRD_PARTY_NOTICES.md.
 //! Linux AMDKFD (KFD 1.23) kernel ioctl ABI & HSA AQL packet structures.
 //! Zero ROCm / zero libhsa-runtime64 / zero libc.
 

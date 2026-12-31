@@ -1,3 +1,4 @@
+// Interface definitions from ane / omarchy-ane, Copyright (c) 2022 Eileen Yoon (MIT). See THIRD_PARTY_NOTICES.md.
 //! Zero-libc, bare-metal Apple Neural Engine (H13 / M1-family ABI 1) HAL.
 //!
 //! Communicates directly with `/dev/accel/accel{0,1}` (`omarchy-ane` DRM accel driver)

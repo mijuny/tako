@@ -1,7 +1,8 @@
+// Bit positions from NVIDIA open-gpu-doc, Copyright (c) 2020, 2025 NVIDIA CORPORATION (MIT). See THIRD_PARTY_NOTICES.md.
 //! NVIDIA QMDv3 (Ampere `0xC7C0`, 256 B) and QMDv5 (Blackwell `0xCEC0`, 384 B)
 //! descriptor builders and Constant Buffer 0 (CB0) driver header builders.
 //!
-//! Bit offsets are pinned directly against NVIDIA open-gpu-kernel-modules MIT
+//! Bit offsets are pinned directly against the NVIDIA open-gpu-doc (MIT)
 //! class headers `clc7c0qmd.h` (NVC7C0_QMDV03_00_*) and `clcec0qmd.h` (NVCEC0_QMDV05_00_*).
 
 const std = @import("std");

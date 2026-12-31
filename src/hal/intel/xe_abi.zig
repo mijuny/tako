@@ -1,3 +1,5 @@
+// Interface definitions from Linux xe_drm.h and xe_pat.c, Copyright (c) 2023 Intel Corporation, and drm.h,
+// Copyright 1999 Precision Insight, Inc., 2000 VA Linux Systems, Inc. (MIT). See THIRD_PARTY_NOTICES.md.
 //! Direct Linux Intel `xe` DRM UAPI & Core DRM GEM/PRIME/SYNCOBJ ABI definitions
 //! plus offline Xe3 (`30.xx`) PAT, VA-layout, and IP-allowlist safety validators.
 //!

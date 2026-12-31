@@ -49,7 +49,7 @@
 
 <rect class="bg" x="1" y="1" width="1078" height="678" rx="12" ry="12"/>
 <text class="title" x="28" y="36">How a Request Flows Through tako (From Prompt to Streamed Reply)</text>
-<text class="subtitle" x="28" y="56">Every step runs inside one standalone binary: verify identity, reuse cached conversation memory, run directly on hardware, and clean up.</text>
+<text class="subtitle" x="28" y="56">Every step runs inside one standalone binary: check the key, reuse cached conversation memory, run directly on hardware, and clean up.</text>
 
 <!-- STEP 1: CLIENT REQUEST -->
 <rect class="step-box" x="260" y="74" width="560" height="48" rx="8"/>
@@ -60,13 +60,13 @@
 <!-- STEP 2: SECURITY & IDENTITY -->
 <rect class="step-box" x="180" y="142" width="490" height="52" rx="8"/>
 <text class="lbl" x="425" y="164" text-anchor="middle">2. Security Check &amp; Text Tokenization</text>
-<text class="sub" x="425" y="182" text-anchor="middle">Verifies API key · Formats chat &amp; tool messages into token IDs</text>
+<text class="sub" x="425" y="182" text-anchor="middle">Checks the API key, if one is set · Formats chat &amp; tool messages into token IDs</text>
 
 <!-- Side security branch -->
 <line class="arr-p" x1="670" y1="168" x2="722" y2="168" marker-end="url(#ap)"/>
 <rect class="sec-box" x="724" y="142" width="328" height="52" rx="8"/>
 <text class="num-p" x="888" y="162" text-anchor="middle">Different User / API Key?</text>
-<text class="sub-p" x="888" y="180" text-anchor="middle">Automatically wipes previous GPU &amp; RAM memory first</text>
+<text class="sub-p" x="888" y="180" text-anchor="middle">Clears the previous user's conversations first</text>
 
 <line class="arr" x1="425" y1="194" x2="425" y2="206"/>
 <line class="arr" x1="425" y1="206" x2="540" y2="206"/>
@@ -83,8 +83,8 @@
 
 <!-- YES BRANCH (LEFT) -->
 <rect class="hit-box" x="32" y="292" width="488" height="62" rx="8"/>
-<text class="lbl-g" x="50" y="313">YES — Cache Hit  (85–99% of coding-agent turns)</text>
-<text class="sub" x="50" y="330">Restores saved memory in ~0.1–0.2 s and skips everything already read.</text>
+<text class="lbl-g" x="50" y="313">YES — Cache Hit  (most coding-agent turns)</text>
+<text class="sub" x="50" y="330">Restores saved memory in well under a second and skips what was read.</text>
 <text class="sub-g" x="50" y="346">Only the brand-new words at the end are sent to the hardware.</text>
 
 <!-- NO BRANCH (RIGHT) -->
@@ -101,17 +101,10 @@
 <rect class="hw-band" x="28" y="382" width="1024" height="96" rx="10"/>
 <text class="lbl" x="46" y="404">4. Read New Tokens Directly on Hardware  (Zero CUDA / ROCm / Vulkan Middlemen)</text>
 
-<rect class="nv-card" x="46" y="414" width="318" height="52" rx="7"/>
-<text class="lbl-g" x="60" y="434">NVIDIA RTX</text>
-<text class="sub" x="60" y="451">Direct kernel replay graph (+ CPU pool for 8 GB)</text>
-
-<rect class="amd-card" x="381" y="414" width="318" height="52" rx="7"/>
-<text class="lbl-r" x="395" y="434">AMD RDNA 4</text>
-<text class="sub" x="395" y="451">Direct KFD compute queue (2 GiB desktop buffer)</text>
-
-<rect class="agx-card" x="716" y="414" width="318" height="52" rx="7"/>
-<text class="lbl-p" x="730" y="434">Apple Silicon + Dual-ANE</text>
-<text class="sub" x="730" y="451">GPU + 2 Neural Engines in parallel (auto fallback)</text>
+<rect x="46" y="414" width="238" height="52" rx="6" fill="#101e17" stroke="#3fb950"/><text x="59" y="434" class="lbl" style="fill:#7ee787">NVIDIA RTX</text><text class="sub" x="59" y="452">GPU; the CPU helps when memory runs out</text>
+<rect x="296" y="414" width="238" height="52" rx="6" fill="#231517" stroke="#ff7b72"/><text x="309" y="434" class="lbl" style="fill:#ffa198">AMD RDNA 4</text><text class="sub" x="309" y="452">GPU; plans to leave 2 GiB for the desktop</text>
+<rect x="546" y="414" width="238" height="52" rx="6" fill="#1b1526" stroke="#d2a8ff"/><text x="559" y="434" class="lbl" style="fill:#e2c5ff">Apple Silicon</text><text class="sub" x="559" y="452">GPU + optional Neural Engines</text>
+<rect x="796" y="414" width="238" height="52" rx="6" fill="#0f2027" stroke="#39c5cf"/><text x="809" y="434" class="lbl" style="fill:#7fe3ea">Intel Panther Lake</text><text class="sub" x="809" y="452">GPU + CPU, NPU for Qwen4</text>
 
 <line class="arr" x1="540" y1="478" x2="540" y2="496" marker-end="url(#a)"/>
 
@@ -125,7 +118,7 @@
 
 <rect class="inner-card" x="550" y="528" width="484" height="42" rx="6"/>
 <text class="lbl" x="564" y="546">Built-In Guardrails &amp; Instant Cancel</text>
-<text class="sub" x="564" y="562">Caps runaway thinking loops so answers fit · Stops immediately on abort</text>
+<text class="sub" x="564" y="562">Limits very long thinking · Stops immediately on abort</text>
 
 <path class="arr-b" d="M 530 580 L 530 588 L 278 588 L 278 596" marker-end="url(#ab)"/>
 <path class="arr-g" d="M 550 580 L 550 588 L 802 588 L 802 596" marker-end="url(#ag)"/>
@@ -133,11 +126,11 @@
 <!-- STEP 6: SAVE & CLEANUP -->
 <rect class="miss-box" x="28" y="598" width="500" height="48" rx="8"/>
 <text class="lbl-b" x="46" y="618">6a. Save Snapshot for Next Turn</text>
-<text class="sub" x="46" y="635">Next reply in the chat picks up right where this turn ended (~0.1 s)</text>
+<text class="sub" x="46" y="635">Next reply in the chat picks up right where this turn ended</text>
 
 <rect class="hit-box" x="552" y="598" width="500" height="48" rx="8"/>
 <text class="lbl-g" x="570" y="618">6b. Zero-Leak Cleanup &amp; Privacy</text>
-<text class="sub" x="570" y="635">On exit or user switch: wipes memory and verifies 0 leaked allocations</text>
+<text class="sub" x="570" y="635">On user switch and normal exit: clears memory, checks for leaks</text>
 
-<text class="foot" x="28" y="666">One complete loop: typical follow-up agent turns hit cache in ~0.1–0.2 s, stream at 40–425 tok/s, and never send data off your machine.</text>
+<text class="foot" x="28" y="666">One complete loop: follow-up questions reuse what was already read, and tako sends nothing to any outside service.</text>
 </svg>

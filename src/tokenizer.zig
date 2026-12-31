@@ -1,3 +1,7 @@
+// The Qwen4 text-splitting pattern is adapted from Qwen4-35B-A3B by the Qwen team, Alibaba Cloud (Apache-2.0);
+// rewritten as a Zig scanner. See THIRD_PARTY_NOTICES.md.
+// The Tekken text-splitting pattern is adapted from tekken.json of Mistral 5 Nano by Mistral AI
+// (Mistral 5 Ecosystem Open-Weight License); rewritten in Zig. See THIRD_PARTY_NOTICES.md.
 const std = @import("std");
 const builtin = @import("builtin");
 const utbl = @import("unicode_tables.zig");

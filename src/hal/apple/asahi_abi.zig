@@ -1,3 +1,5 @@
+// Interface definitions from Linux asahi_drm.h, Copyright (C) The Asahi Linux Contributors, Collabora Ltd., Broadcom,
+// and drm.h, Copyright 1999 Precision Insight, Inc., 2000 VA Linux Systems, Inc. (MIT). See THIRD_PARTY_NOTICES.md.
 //! Direct Linux Asahi DRM UAPI & Core DRM GEM/PRIME/SYNCOBJ ABI definitions
 //! plus offline 16 KiB UAT VA-layout and submit-payload safety validators.
 //!

@@ -35,7 +35,7 @@
 
 <rect class="bg" x="1" y="1" width="1078" height="518" rx="12" ry="12"/>
 <text class="title" x="28" y="36">Why tako Exists: Removing Every Middle Layer Between Your Prompt and the Hardware</text>
-<text class="subtitle" x="28" y="56">Less software between your AI model and your GPU means higher speed, fewer things to break, and a much smaller security footprint.</text>
+<text class="subtitle" x="28" y="56">Less software between your AI model and your GPU means fewer things to break and less code to trust.</text>
 
 <!-- LEFT PANEL: TRADITIONAL STACK -->
 <rect class="panel" x="24" y="76" width="504" height="404" rx="10" ry="10"/>
@@ -67,14 +67,14 @@
 
 <!-- Bottom badges left -->
 <rect class="pill-r" x="44" y="398" width="464" height="66" rx="7"/>
-<text class="pill-txt-r" x="60" y="418">• Extra overhead on every token and every long prompt</text>
-<text class="pill-txt-r" x="60" y="436">• Driver or OS upgrades regularly break shared library dependencies</text>
+<text class="pill-txt-r" x="60" y="418">• Each extra layer can add delay</text>
+<text class="pill-txt-r" x="60" y="436">• Driver or OS upgrades can break shared library dependencies</text>
 <text class="pill-txt-r" x="60" y="454">• Large supply-chain and security surface (millions of lines of code)</text>
 
 <!-- RIGHT PANEL: TAKO -->
 <rect class="panel-tako" x="552" y="76" width="504" height="404" rx="10" ry="10"/>
 <text class="coltitle" x="572" y="102">tako (Direct-to-Hardware)</text>
-<text class="sub-g" x="572" y="120">One standalone file (~29–37 MB) · Zero external libraries</text>
+<text class="sub-g" x="572" y="120">One standalone file (30–37 MB) · Zero external libraries</text>
 
 <rect class="box-trad" x="572" y="134" width="464" height="36" rx="6"/>
 <text class="lbl" x="804" y="156" text-anchor="middle">Your App, Chat UI, or Coding Agent (OpenAI &amp; Ollama APIs)</text>
@@ -94,9 +94,9 @@
 
 <!-- Bottom badges right -->
 <rect class="pill-g" x="572" y="398" width="464" height="66" rx="7"/>
-<text class="pill-txt-g" x="588" y="418">• 10–49% faster than Vulkan stacks; near-instant repeat prompts</text>
-<text class="pill-txt-g" x="588" y="436">• Copy one file and run — immune to library and OS dependency drift</text>
-<text class="pill-txt-g" x="588" y="454">• Tiny auditable codebase (~77K lines) · Offline · Wipes memory on exit</text>
+<text class="pill-txt-g" x="588" y="418">• Read long texts 26–46% faster than our Vulkan engine (M1 Ultra)</text>
+<text class="pill-txt-g" x="588" y="436">• Copy one file and run; only kernel driver versions matter</text>
+<text class="pill-txt-g" x="588" y="454">• ~77K lines of Zig + ~30K lines of GPU source · Works offline</text>
 
 <text class="foot" x="28" y="502">Verified on every build: readelf -d zig-out/bin/tako → "There is no dynamic section in this file." (both x86_64 and aarch64)</text>
 </svg>

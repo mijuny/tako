@@ -1,3 +1,5 @@
+// Packet layouts and test bytes from Mesa, Copyright 2021-2025 Alyssa Rosenzweig, 2023-2025 Valve Corporation,
+// 2016 Intel Corporation, 2016 Broadcom, 2020 Collabora, Ltd. (MIT). See THIRD_PARTY_NOTICES.md.
 //! Apple AGX (G13X / G13D) Compute Data Master (CDM) & Unified Shader Core (USC)
 //! hardware packet encoders and strict offline safety validators.
 //!

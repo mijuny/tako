@@ -4,43 +4,154 @@ This page contains the full hardware benchmark tables, verification gates, low-l
 
 ---
 
-## 1. Detailed Performance Tables
+## 1. Measurements
 
-### Qwen4-35B-A3B Across 3 GPU Vendors
+**Version:** `tako` v0.8.0 (`70c6121`), static release builds, December 31, 2026. The Intel runs used commit `4b3c3b5`, whose machine code is identical to the release.
 
-| Hardware Target | `S=512` Prefill | Long-Context Cold Prefill | Plain `S=1` Decode | Fused `S=2` MTP Decode | Long-Context Decode (`Q8_0` KV) |
-|---|---:|---:|---:|---:|---:|
-| **NVIDIA RTX 5090 32 GB** (`sm_120`, Full VRAM) | **8,622 tok/s** (`+10.4%` vs Vulkan) | **5,753 tok/s** (`45K`, `7.83 s` FA2) | **316 tok/s** (`+35.6%` vs Vulkan) | **405–425 tok/s** (`+17.5%` vs Vulkan) | **232.7 tok/s** @ `64.6K` ctx (`128K` server) |
-| **Apple M1 Ultra 64 GB** (`G13D` + Dual-ANE) | **1,121.5 tok/s** (`456.5 ms`, 0 `.anec`) | **809 / 768 / 642 tok/s** (`21K / 34K / 56K`) | **83.1 tok/s** (`12.0 ms/tok`) | **112.4 tok/s** Fib / **89.4** `T=0` | **85.8 / 75.9 / 71.7 tok/s** (`21K / 34K / 56K`) |
-| **AMD RX 9060 XT 16 GB** (`gfx1200`, `10.5 GiB` cap) | **447.7 tok/s** (`800` tok, `6.9×` vs v0.1) | **559.5 tok/s** (`7.8K`, `8.6×` vs v0.1) | **50.2 tok/s** (balanced LFU) | **57.4 tok/s** (`2.80×` MTP speedup) | **39.6 tok/s** live `64K` desktop server |
-| **RTX 5090 Hybrid MoE** (`5.7 GiB` VRAM cap + 16t AVX2) | `.tako` mmap + async `DMA_COPY` | — | **88.2 tok/s** (`2.89×` vs PCIe) | Supported (`48/48` exact) | Fits full `20.05 GiB` 40L model in `5.7 GiB` VRAM |
+**Method:**
 
-### Apple M1 Ultra Head-to-Head: `tako` Bare-Metal vs `nanovk` (Vulkan + `libane.so`)
+- Each value is the median of at least three runs (`n`), followed by the slowest and fastest run. Warm-up and cache conditions differ between rows and are named in the row where they matter.
+- The computers had no other heavy work running. Temperature was 0. The prompt cache was off or empty for "cold" reading.
+- Speeds are the ones `tako` reports itself. On the M1 Ultra we also timed the replies from the client: reading long texts was 0.2–1% slower that way. For very short waits the difference is larger: about 0.25 seconds is added to each request.
+- After the runs we checked that all GPU memory was released and that the kernel log had no GPU errors.
+- The prompts were not the same on every computer. Compare rows from the same computer; between computers the numbers only show the order of magnitude.
+- These are our own measurements. We know of no independent repetition.
 
-Measured end-to-end on identical hardware (**Apple M1 Ultra, 48 GPU cores @ 1.296 GHz, Dual-ANE, 62 GiB UMA, Asahi Linux**), identical weights (`qwen4-35b-a3b-oq4e-mtp`), and identical LAN HTTP/SSE harness (`max_ctx=98304`, `Q8_0` KV, `mtp=true`).
+**Terms:** *S=1* writes one token per step. *MTP* drafts one extra token with the model's own small predictor and checks it. *Lookup* drafts up to three tokens from text that already appeared. *Prefill* means reading the prompt.
 
-| Workload (`Qwen4-35B-A3B` on M1 Ultra) | `nanovk` (Vulkan + 370 `.anec`) | `tako` (Static Bare-Metal + Dual-ANE) | Gain |
-|---|---:|---:|---|
-| **Exact `S=512` `pos=0` Prefill (CLI)** | `1,088–1,092 tok/s` (`468.9 ms`) | **`1,121.5 tok/s`** (`456.5 ms`, incl. MTP observe) | **+3% faster (0 `.anec` files)** |
-| **4.8K–9.4K Cold Prefill (LAN)** | — | **`950–959 tok/s`** (`4.97 s` / `9.91 s`) | Peak LAN prefill sweet spot |
-| **21K Cold Prefill (`21,435` tok)** | `662 tok/s` (`32.4 s`) | **`809 tok/s`** (`26.5 s`) | **+22% faster (`-5.9 s`)** |
-| **34K Cold Prefill (`33,793` tok)** | `566 tok/s` (`59.7 s`) | **`768 tok/s`** (`44.0 s`) | **+36% faster (`-15.7 s`)** |
-| **56K Cold Prefill (`55,794` tok)** | `431 tok/s` (`129.4 s`) | **`642 tok/s`** (`87.0 s`; CLI `666.6 tok/s`) | **+49% faster (`-42.4 s`)** |
-| **Repeat 56K Total Wall** | `136 s` (no cache) | **`5.7 s`** (`0.11 s` TTFT; `21K+34K+56K` coexist) | **23.9× faster** |
-| **21K / 34K / 56K Decode (`T=0.0`)** | `73.4 / 64.1 / 58.4 tok/s` | **`85.8 / 75.9 / 71.7 tok/s`** (`87.0 / 77.7 / 74.0` srv) | **+17% / +18% / +23% faster** |
-| **Long-Ctx Needle Retrieval (400/600 tok)** | `0/3` FAIL (CoT loop) | **`3/3` PASS** (`ThinkingBudget` answer reserve) | **100% pass rate** |
-| **Short Decode (`Fib T=0` / Warm `T=0.0, 0.2, 0.8`)** | `~95` / `87.6, 84.0, 82.1` | **`112.4`** / **`89.4, 86.4, 84.9 tok/s`** | **+2–18% faster** |
-| **Fresh Agent Session S2+ Prefill (`2,130` tok)** | `3.13 / 3.02 s` | **`0.36 / 0.37 s`** (Dynamic LCP PrefixCache) | **8.5× faster** |
-| **Runtime Dependencies & Cold Load** | Vulkan + `libane.so` + 370 `.anec` | **100% static zero-libc ELF (`6.49 s`, `25.5 GiB` UMA)** | **Zero runtime deps** |
+| Computer | Details |
+|---|---|
+| NVIDIA RTX 5090 32 GB | driver `595.112.07`, Linux 6.8, Intel Core i9-14900K |
+| AMD RX 9060 XT 16 GB | Linux 7.3.6, `--vram-mb 10752`, Threadripper PRO 3995WX |
+| Apple M1 Ultra 64 GB | 48 GPU cores, two Neural Engines, Asahi Linux 7.3.7, `omarchy-ane` 0.5.14 |
+| Intel Core Ultra X7 358H 32 GB | Arc B390 GPU, NPU 5, Linux 7.3.6, mains power, `performance` profile |
 
-### Mistral 5 Nano 95B-A7B (NVIDIA RTX 5090 & Apple M1 Ultra)
+**Model files:** Qwen4 is [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp). The Intel laptop used revision `b2ba2a33a33b` (December 7, 2026, updated MTP weights) and the other computers revision `1818a053e7a7` (December 4). The versions differ in the small predictor used for drafting ahead, so MTP speeds may differ slightly between them. Mistral 5 Nano is the original from [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
 
-36-layer hybrid GDP-H3 + Sparse MQA/DSA + 512-expert MXFP4 MoE + Block-32 FP8 dense projections + Tekken v15 (`262,144` vocab) + lossless 2-stage Cauchy-Schwarz FP8 LM head + native `S=2` MTP (`mtp_layers.0`), supporting up to `131,072` context (`98,304` with Dual-ANE on 64 GB M1 Ultra):
+### Qwen4-35B-A3B (`oQ4e-mtp`, `Q8_0` conversation memory)
 
-| Target (`Mistral 5 Nano 95B-A7B`) | Cold Prefill | `S=2` MTP Decode | Cache & Agent Telemetry |
-|---|---:|---:|---|
-| **NVIDIA RTX 5090 32 GB** (`sm_120`, Hybrid VRAM + 16t AVX2 CPU) | **629.4 tok/s** (`4K` Tensor-Core) | **147–161.8 tok/s** live Pi (`158.8` cold) | `8,136/14,848` hot VRAM experts, `99.6%` cache hit (`218 ms` TTFT), `83.2%` MTP accept |
-| **Apple M1 Ultra 64 GB** (`G13D` + Dual-ANE Hybrid A+ `--ane-prefill`) | **754 / 731 / 721 / 743 tok/s** (`20K / 31K / 51K / 84K`, **+42–45%** vs GPU) | **124 tok/s** peak · **81.2 tok/s** avg over 1,082 live agent reqs (`77.1` @ `84K`) | `56.6 GiB` UMA (`96K` + Dual-ANE), `86.6%` cache hit across `38.4M` live tokens, `167 ms` `84K` repeat |
+| Computer | What | Median tokens/s | Range | n |
+|---|---|---:|---:|---:|
+| **RTX 5090** | Writing, S=1, default prompt (CLI) | 296.2 | 296.2–296.3 | 3 |
+| | Writing, MTP, default prompt (CLI) | 387.2 | 387.0–387.5 | 3 |
+| | Writing, MTP, code prompt (CLI) | 413.7 | 413.5–413.8 | 3 |
+| | Writing, MTP, short code prompt (server) | **433.6** | 424.8–433.6 | 3 |
+| | Writing after a cold 65,199-token prompt (server) | **222.6** | 213.4–224.0 | 3 |
+| | Writing with 5.7 GiB of GPU memory + CPU, S=1 (server) | **129.1** | 113.8–133.8 | 3 |
+| | Same, CLI, fresh process | 97.1 | 97.1–97.4 | 3 |
+| | Reading 512 tokens | **8,525.7** | 8,425.8–8,595.2 | 4 |
+| | Reading 45,056 tokens | **5,766.9** | 5,754.4–5,851.2 | 3 |
+| | Reading 65,199 tokens (server) | 4,824.8 | 4,790.7–4,831.6 | 3 |
+| **RX 9060 XT** | Writing, S=1 (server) | 63.0 | 53.4–63.5 | 3 |
+| | Writing, MTP (server) | **81.2** | 75.1–82.2 | 3 |
+| | Writing, MTP, 756-token prompt (CLI, fresh process) | 73.4 | 68.9–73.4 | 3 |
+| | Reading 7,754 tokens | **468.3** | 467.2–478.3 | 3 |
+| **M1 Ultra** | Writing, S=1, code | 82.6 | 82.5–82.6 | 3 |
+| | Writing, MTP, code, prompt already read | **108.8** | 107.1–108.9 | 3 |
+| | Writing, MTP, code, new prompt | 97.5 | 96.9–97.9 | 3 |
+| | Writing, MTP, ordinary text | 89.4 | 84.9–90.7 | 3 |
+| | Writing after 22,420 / 35,331 / 58,359 tokens | 86.5 / 78.5 / **74.7** | 81.5–86.9 / 78.4–83.3 / 73.3–78.4 | 3 |
+| | Reading 512 tokens (CLI, warm) | **1,107.8** | 1,103.8–1,109.3 | 3 |
+| | Reading 512 tokens (CLI, first job after idle) | 1,065.3 | 1,059.2–1,070.0 | 3 |
+| | Reading 22,420 / 35,331 / 58,359 tokens | **844.2** / 758.8 / **633.2** | 843.3–846.0 / 756.6–760.7 / 631.9–633.5 | 3 |
+| **Core Ultra X7 358H** | Writing, ordinary text (server, 27 of 40 layers on the GPU) | **19.5** | 19.3–20.5 | 3 |
+| | Writing, ordinary text (CLI, fresh process) | 15.3 | 11.6–17.1 | 3 |
+| | Writing, code edit, MTP + lookup (server) | **23.1** | 22.9–24.9 | 3 |
+| | Reading 519 tokens, with NPU / GPU only (24 / 24 layers on the GPU) | 358.4 / 247.9 | 318.0–365.9 / 232.3–254.6 | 3 |
+| | Reading 1,917 tokens, with NPU / GPU only (24 / 25 layers) | 389.3 / 328.3 | 325.2–447.0 / 326.3–329.8 | 3 |
+| | Reading 10,029 tokens, with NPU / GPU only (24 / 25 layers) | **495.6** / 367.4 | 419.6–518.4 / 346.5–368.4 | 3 |
+
+### Mistral 5 Nano 95B-A7B
+
+| Computer | What | Median tokens/s | Range | n |
+|---|---|---:|---:|---:|
+| **RTX 5090** + CPU | Writing, short code prompt (server) | **149.0** | 142.4–153.6 | 3 |
+| | Writing after a cold 63,979-token prompt | **106.8** | 106.0–109.9 | 3 |
+| | Reading 4,087 tokens | **656.5** | 561.5–740.0 | 3 |
+| | Reading 63,979 tokens | **1,360.5** | 1,241.0–1,376.2 | 3 |
+| **M1 Ultra** | Writing, code edit, MTP + lookup | 109.9 | 109.4–113.2 | 3 |
+| | Writing, short code prompt | **100.0** | 99.4–100.9 | 3 |
+| | Writing after 21,181 / 54,851 tokens | **79.9** / **78.4** | 79.5–83.5 / 78.3–81.0 | 3 |
+| | Reading about 21,000 tokens, with Neural Engines / GPU only | **763.1** / 546.0 | 746.5–768.3 / 542.5–546.1 | 3 |
+| | Reading about 33,000 tokens, with Neural Engines / GPU only | 756.8 / 540.0 | 754.9–757.4 / 539.9–541.3 | 3 |
+| | Reading about 54,500 tokens, with Neural Engines / GPU only | **736.0** / 530.5 | 735.8–737.5 / 529.9–531.4 | 3 |
+| **Core Ultra X7 358H** + SSD | Writing, short prompt | **2.7** | 2.4–2.7 | 3 |
+| | Reading 999 tokens | **15.0** | 14.6–15.1 | 3 |
+
+On the RTX 5090 both speeds depend on which parts of the model are already on the graphics card. In a series of similar coding requests the third one reached 177 tokens/s.
+
+### Apple M1 Ultra: `tako` v0.8.0 and `nanovk`
+
+[`nanovk`](https://github.com/mijuny/nanovk) (commit `45d8e44`) was measured on December 20, 2026 on the same computer with the same model files, over the local network. It was not measured again. `tako` was measured on December 31 on the computer itself.
+
+This is `nanovk` v0.9.0, and its long-text values were timed by the client. For reading long texts and for new sessions, the `tako` column therefore also shows the client's timing. For writing it shows `tako`'s own figures, which are 3–6% lower than the client's, because the client's way of timing has changed since December 20. `nanovk`'s own README reports higher values with other prompts: 110–112 tokens/s for short code and 64–88 tokens/s after 17,000–41,000 tokens.
+
+| What (Qwen4-35B-A3B) | `nanovk` | `tako` v0.8.0 | Difference |
+|---|---:|---:|---:|
+| Reading 512 tokens (CLI) | 1,088–1,092 | 1,107.8 warm / 1,065.3 first job after idle | −2% to +2% |
+| Reading 21,435 / 22,420 tokens | 662 | 836.0 | +26% |
+| Reading 33,793 / 35,331 tokens | 566 | 754.4 | +33% |
+| Reading 55,794 / 58,359 tokens | 431 | 631.3 | +46% |
+| Writing, short ordinary text | 87.6 | 89.4 new prompt / 97.0 prompt already read | +2% / +11% |
+| Writing, short code prompt | about 95 | 97.5 new prompt / 108.8 prompt already read | +3% / +15% |
+| Writing after 21,435 / 22,420 tokens | 73.4 | 86.5 | +18% |
+| Writing after 33,793 / 35,331 tokens | 64.1 | 78.5 | +22% |
+| Writing after 55,794 / 58,359 tokens | 58.4 | 74.7 | +28% |
+| Same long text again, whole reply (400 tokens) | 136 s (its own prompt memory was not used; reason not known) | 5.2 s | not comparable |
+| New coding-agent session, reading 2,130 / 2,443 tokens: second / third session | 3.13 / 3.02 s | 1.14 / 0.68 s | 2.7× / 4.4× |
+
+Where two prompt lengths are given, the first is `nanovk`'s and the second `tako`'s.
+
+On the RTX 5090, `tako` v0.5.0 was 10–36% faster than `nanovk` on Qwen4. That comparison has not been repeated with v0.8.0.
+
+### v0.8.0 and v0.7.1 on the same computer
+
+Same prompts, the two versions in turns, three runs each. The texts they produced were identical. This was a separate series of runs, so its v0.8.0 values differ by up to about 2% from the tables above.
+
+| What | v0.7.1 | v0.8.0 |
+|---|---:|---:|
+| RTX 5090, Qwen4, writing S=1 | 296.0 | 296.2 |
+| RTX 5090, Qwen4, writing after 65,199 tokens | 218.1 | 217.9 |
+| RTX 5090, Mistral 5, writing, first request after warm-up | 150.7 | 150.8 |
+| RX 9060 XT, Qwen4, reading 7,754 tokens | 477.3 | 476.6 |
+
+Charts published with earlier versions showed higher values for some rows, for example 316 instead of 296 tokens/s for S=1 on the RTX 5090 (first published with v0.5.0) and 560 instead of 468 for reading on the RX 9060 XT (first published with v0.2.0). The table shows that v0.8.0 is as fast as v0.7.1 in these tests. We did not run older versions again, so we do not know how much of the difference comes from other prompts and another way of measuring, and how much from changes to the program before v0.7.1. One old value was labelled wrongly: 158.8 tokens/s for Mistral 5 on the RTX 5090 was a short chat on a server set up for 64K, not the speed after a 64,000-token text.
+
+### Commands
+
+These are the launch settings. The exact prompts and the request scripts are not published yet. Set `QWEN4` and `MISTRAL5` to the model folders, and run one server at a time.
+
+```bash
+# RTX 5090, Qwen4
+tako qwen4-prefill-bench "$QWEN4" --tokens 512 --iters 5 --kv-q8 --mtp
+tako qwen4-prefill-bench "$QWEN4" --tokens 45056 --iters 4 --max-ctx 65536 --kv-q8 --mtp
+tako qwen4-gen "$QWEN4" --tokens 128 --kv-q8 --no-think
+tako qwen4-mtp "$QWEN4" --tokens 256 --kv-q8 --no-think --prompt "<code prompt>"
+tako serve "$QWEN4" --max-ctx 131072 --kv-q8 --no-prefix-cache
+tako serve "$QWEN4" --max-ctx 4096 --kv-q8 --no-prefix-cache --vram-mb 6144 --hybrid-moe
+
+# RTX 5090, Mistral 5 Nano
+tako serve "$MISTRAL5" --max-ctx 65536 --no-prefix-cache
+
+# RX 9060 XT, Qwen4
+tako amd-qwen4-gen "$QWEN4" --vram-mb 10752 --max-ctx 16384 --mtp --no-think --max-tokens 64 --prompt "<prompt>"
+tako serve "$QWEN4" --backend amd --vram-mb 10752 --max-ctx 65536 --no-prefix-cache   # S=1: add --no-mtp
+
+# M1 Ultra
+tako serve "$QWEN4" --backend agx --max-ctx 98304 --uma-mb 54000 --ane-prefill --prefix-cache-mb 2048   # S=1: add --no-mtp
+tako agx-qwen4-gen --model "$QWEN4" --max-ctx 4096 --max-tokens 8 --mtp --parity --ane-prefill --prompt "<512 tokens>" --repeat 1
+tako serve "$MISTRAL5" --backend agx --max-ctx 65536 --prefix-cache-mb 3072 --uma-mb 58500   # with Neural Engines: add --ane-prefill
+
+# Core Ultra X7 358H
+tako serve "$QWEN4" --backend xe --max-ctx 8192
+# 519 tokens, with NPU / GPU only
+tako serve "$QWEN4" --backend xe --max-ctx 8192 --uma-mb 15500 --no-prefix-cache --npu-prefill
+tako serve "$QWEN4" --backend xe --max-ctx 8192 --uma-mb 15100 --no-prefix-cache --no-npu-prefill
+# 1,917 and 10,029 tokens; GPU only: --no-npu-prefill instead of --npu-prefill
+tako serve "$QWEN4" --backend xe --max-ctx 16384 --uma-mb 15500 --no-prefix-cache --npu-prefill
+tako xe-qwen4-gen "$QWEN4" --chat --no-think --mtp --npu-prefill --max-ctx 8192 --max-tokens 256 --prompt "<prompt>"
+tako serve "$MISTRAL5" --backend xe --max-ctx 8192 --no-prefix-cache
+```
 
 ---
 
@@ -54,7 +165,7 @@ Every release is gated by offline unit tests, bit-exact greedy parity checks, lo
 | **Static ELF Invariant** | **`0` dynamic libraries** (`x86_64_v3` & `aarch64-linux-none`) | `readelf -d zig-out/bin/tako` prints `There is no dynamic section in this file.` |
 | **Zero-Spill Kernel Invariant** | **`0` stack spills** across all NVIDIA, AMD, Apple & Intel kernels | Exact IEEE CUDA (`-O3`, no `--use_fast_math`, `local_mem_high_bytes=0`), RDNA 4 `.hsaco`, all **43** Qwen4 + **40** Mistral 5 G13X `.agxbin` shaders, and all **67** Intel Xe3 `.xebin` shaders (`36` Qwen4 + `31` Mistral 5) |
 | **Greedy `S=1 == S=2` MTP Parity** | **0 mismatches** on all 4 vendors | RTX 5090: `128/128` Qwen4 & `0-ULP` Mistral 5; RX 9060 XT: `32/32`; M1 Ultra: `0/64` short, `0/10` @ `28K`, identical 400-tok HTTP MD5 (`MTP == S=1`); Intel Panther Lake: `64/64` Qwen4 |
-| **Long-Context Needle Retrieval** | **100% exact** up to `56K` (`Qwen4`) & `84K` (`Mistral 5`) | Exact secret codes (`2468-SAMMAL`, `4821-KORPPI`, `9157-LAAKSO`, `8429-KUUSI`) with decoy codes present; verified at `84.1K` tokens on M1 Ultra (`742.6 tok/s` Dual-ANE cold prefill, `167 ms` `N-1` cache repeat, `77.1 tok/s` MTP decode) |
+| **Long-Context Needle Retrieval** | v0.8.0 on M1 Ultra: Mistral 5 `6/6` (`21K`, `55K`); Qwen4 `3/3` at `22K`, `2/3` at `35K` and `58K` (both misses reached the 400-token reply cap while still thinking) | Earlier versions, exact secret codes (`2468-SAMMAL`, `4821-KORPPI`, `9157-LAAKSO`, `8429-KUUSI`) with decoy codes present; verified at `84.1K` tokens on M1 Ultra (`742.6 tok/s` Dual-ANE cold prefill, `167 ms` `N-1` cache repeat, `77.1 tok/s` MTP decode) |
 | **ANE Numerical & Fault Safety** | **`nf=0`** across `4,324` production `S=1024` M5 chunks + `109` `S=512` Qwen4 chunks | Branchless `umax.8h` catches `|x| >= 32768`, `Inf`, `NaN`; CLI `--ane-fault-at` / `--ane-fault-stage` verified `0`-mismatch lazy GPU recovery across every stage (`gdn_qkv`, `gdn_z`, `se`, `attn_q`, `gdp`, `w1`, `wo`, `sh`) |
 | **Real-World Agent Coding (`Pi`)** | **15/15 unit tests PASS** (tests untouched) + **1,082 continuous reqs (`0` errors)** | Multi-file debugging, refactoring, and 6h+ document-ingestion workloads over LAN SSE with OpenAI tool calls, `cached == prev_prompt - 1`, and multilingual quality checks |
 | **Hardware Teardown & Desktop Safety** | **`active_allocs=0, live_binds=0, 0 MiB leak, 0 dmesg faults`** | `DRM_ASAHI_PRIORITY_LOW` on Apple desktop, hard `2 GiB` VRAM cushion on RDNA 4 desktop, `--gpu <pci_dbdf>` multi-GPU isolation, `0.00%` idle worker CPU (`futex_do_wait`) |

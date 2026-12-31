@@ -12,7 +12,7 @@
 <rect x="42.0" y="170" width="240.0" height="82" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="54.0" y="189" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.8" font-weight="600" fill="#f0f6fc" text-anchor="start">Web server</text>
 <text x="54.0" y="206" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.3" font-weight="400" fill="#a8b1bb" text-anchor="start">OpenAI and Ollama APIs,</text>
-<text x="54.0" y="221" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.3" font-weight="400" fill="#a8b1bb" text-anchor="start">access keys, memory wipe</text>
+<text x="54.0" y="221" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.3" font-weight="400" fill="#a8b1bb" text-anchor="start">access keys, memory cleanup</text>
 <text x="54.0" y="240" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" font-weight="400" fill="#58a6ff" text-anchor="start">src/server/</text>
 <rect x="294.0" y="170" width="240.0" height="82" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="306.0" y="189" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.8" font-weight="600" fill="#f0f6fc" text-anchor="start">Conversation memory</text>
@@ -65,15 +65,15 @@
 <text x="301.5" y="511" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#ffa198" text-anchor="start">8,222 lines</text>
 <text x="301.5" y="534" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Qwen4</text>
 <text x="301.5" y="551" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">GPU</text>
-<text x="301.5" y="568" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Keeps 2 GiB free for the desktop</text>
+<text x="301.5" y="568" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Plans to leave 2 GiB for the desktop</text>
 <text x="301.5" y="592" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="9.6" font-weight="400" fill="#ffa198" text-anchor="start">src/{hal,kernels,models}/amd/</text>
 <path d="M409.25 604V622" stroke="#8b949e" stroke-width="1.8"/>
 <rect x="547.0" y="468" width="247.5" height="136" rx="10" fill="#0f2027" stroke="#39c5cf" stroke-width="1.4"/>
 <text x="563.0" y="492" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="14.5" font-weight="700" fill="#76e3ea" text-anchor="start">Intel Panther Lake</text>
 <text x="563.0" y="511" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#76e3ea" text-anchor="start">14,358 lines</text>
 <text x="563.0" y="534" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Qwen4 and Mistral 5</text>
-<text x="563.0" y="551" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">GPU + NPU 5 + CPU threads</text>
-<text x="563.0" y="568" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Keeps 6 GiB of RAM free</text>
+<text x="563.0" y="551" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">GPU + CPU, NPU 5 for Qwen4</text>
+<text x="563.0" y="568" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Plans to leave 6 GiB of RAM free</text>
 <text x="563.0" y="592" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="9.6" font-weight="400" fill="#76e3ea" text-anchor="start">src/{hal,kernels,models}/intel/</text>
 <path d="M670.75 604V622" stroke="#8b949e" stroke-width="1.8"/>
 <rect x="808.5" y="468" width="247.5" height="136" rx="10" fill="#1b1526" stroke="#d2a8ff" stroke-width="1.4"/>
@@ -88,5 +88,5 @@
 <path d="M540 622V637" stroke="#8b949e" stroke-width="1.8" fill="none"/><path d="M535 636h10l-5 8z" fill="#8b949e"/>
 <rect x="400" y="644" width="280" height="34" rx="17" fill="#161b22" stroke="#8b949e" stroke-width="1.4"/>
 <text x="540" y="666" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#f0f6fc" text-anchor="middle">Answer, token by token</text>
-<text x="26" y="706" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.6" font-weight="400" fill="#8b949e" text-anchor="start">76,595 lines in total, about 5,200 of them automated tests. The Linux kernel drivers are the only thing underneath: no CUDA, ROCm, Vulkan, OpenVINO, Python or libc.</text>
+<text x="26" y="706" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.6" font-weight="400" fill="#8b949e" text-anchor="start">v0.8.0: 76,595 lines in total, about 5,200 of them automated tests. The Linux kernel drivers are the only thing underneath: no CUDA, ROCm, Vulkan, OpenVINO, Python or libc.</text>
 </svg>

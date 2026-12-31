@@ -1,5 +1,14 @@
 # Changelog
 
+## Documentation update after v0.8.0
+
+No change to the program: only documentation, comments, licence notices and images.
+
+- **Measurements:** All speeds of v0.8.0 were measured again, three or four runs each, and the charts were redrawn with ranges. Some figures are lower than those published earlier, and one earlier figure was labelled wrongly; the [Technical Reference](docs/TECHNICAL_REFERENCE.md#1-measurements) says what we know about the differences. With NPU 5, reading was 19–45% faster depending on the length of the text (the v0.8.0 notes below say 32–36%).
+- **Credits:** Added the authors, a full list of sources, `THIRD_PARTY_NOTICES.md` and source notes in the files that use other projects' definitions. The origin of the NVIDIA job-descriptor headers was corrected.
+- **Licence:** Corrected the copyright holder's name to Mikko Nyman.
+- **Known limits:** Added to the README.
+
 ## v0.8.0
 
 ### In short

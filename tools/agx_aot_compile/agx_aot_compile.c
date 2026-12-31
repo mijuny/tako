@@ -1,4 +1,8 @@
 /*
+ * Portions adapted from Mesa hk_shader.c, Copyright 2024 Valve Corporation, 2024 Alyssa Rosenzweig,
+ * 2022-2023 Collabora Ltd. and Red Hat Inc., 2023 Advanced Micro Devices, Inc., 2018 Intel Corporation,
+ * and vk_nir.c, Copyright 2015 Intel Corporation, 2022 Collabora, LTD (MIT). See THIRD_PARTY_NOTICES.md.
+ *
  * Host-only AOT Apple AGX (G13X) SPIR-V -> USC -> .agxbin (AGX0 v1) compiler.
  *
  * Linked ONLY on the build host against Mesa's libasahi_compiler.a + libnir.a +

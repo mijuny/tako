@@ -1,3 +1,4 @@
+// Interface definitions from NVIDIA open-gpu-kernel-modules, Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES (MIT). See THIRD_PARTY_NOTICES.md.
 //! Compiler-verified Linux NVIDIA Open Kernel Module RM & UVM ABI definitions.
 //!
 //! Supports explicit versioned RM driver ABI profiles (595.xx, 615.xx, and 620.xx) so

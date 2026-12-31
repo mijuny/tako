@@ -1,4 +1,7 @@
 /*
+ * Portions adapted from Mesa vk_nir.c, Copyright 2015 Intel Corporation, 2022 Collabora, LTD (MIT).
+ * See THIRD_PARTY_NOTICES.md.
+ *
  * Host-only AOT Intel Xe3 (IP 30.xx, Panther Lake / Arc B390) SPIR-V -> BRW -> .xebin (XE00 v1) compiler.
  *
  * Linked ONLY on the build host against Mesa 26.3.1's libintel_compiler.a + libintel_dev.a +

@@ -1,3 +1,4 @@
+// Command layouts and memory-size tables from Mesa, Copyright 2024 Intel Corporation (MIT). See THIRD_PARTY_NOTICES.md.
 //! Intel Xe3 (`ip_ver_major == 30`, Panther Lake / Arc B390) Command Streamer Encoder
 //! & Offline Pre-Submission Batch Validator.
 //!

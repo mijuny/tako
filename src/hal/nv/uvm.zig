@@ -1,3 +1,4 @@
+// Interface definitions from NVIDIA open-gpu-kernel-modules, Copyright (c) 2013-2025 NVidia Corporation (MIT). See THIRD_PARTY_NOTICES.md.
 //! NVIDIA Linux kernel UVM interface (/dev/nvidia-uvm) for GPU VASpace,
 //! channel registration, and external RM allocation mapping (zero user-space CUDA).
 

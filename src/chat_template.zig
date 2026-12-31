@@ -1,3 +1,5 @@
+// The Qwen4 chat and tool prompt wording is adapted from Qwen4-35B-A3B by the Qwen team, Alibaba Cloud (Apache-2.0);
+// rewritten as Zig code. See THIRD_PARTY_NOTICES.md.
 const std = @import("std");
 const tok_mod = @import("tokenizer.zig");
 

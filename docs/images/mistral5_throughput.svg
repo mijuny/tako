@@ -1,96 +1,89 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="470" viewBox="0 0 1080 470">
-<defs><style>
-  .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1.5; }
-  .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; }
-  .card { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
-  .title { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 19.5px; font-weight: 700; }
-  .subtitle { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 400; }
-  .ptitle { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 700; }
-  .tick { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; }
-  .x1 { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; }
-  .x2 { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10px; font-weight: 400; }
-  .val { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 700; }
-  .valb { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 700; }
-  .badge { fill: #3fb950; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 700; }
-  .hlab { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; }
-  .hsub { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10px; }
-  .leg { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 500; }
-  .foot { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; }
-</style></defs>
-<rect class="bg" x="1" y="1" width="1078" height="468" rx="12" ry="12"/>
-<text class="title" x="28" y="34">Mistral 5 Nano 95B-A7B — Bare-Metal NVIDIA RTX 5090 &amp; Apple M1 Ultra</text>
-<text class="subtitle" x="28" y="54">36-Layer Hybrid GDP-H3 + Sparse MQA/DSA + 512-Expert MXFP4 MoE + Block-32 FP8 + Native S=2 MTP (up to 128K Context)</text>
-<rect x="28" y="68" width="12" height="12" rx="3" fill="#3fb950"/>
-<text class="leg" x="46" y="78.5">NVIDIA RTX 5090 32 GB (Hybrid VRAM + 16t AVX2 CPU + S=2 MTP)</text>
-<rect x="468" y="68" width="12" height="12" rx="3" fill="#d2a8ff"/>
-<text class="leg" x="486" y="78.5">Apple M1 Ultra 64 GB (AGX G13D + Dual-ANE Hybrid A+)</text>
-<rect x="842" y="68" width="12" height="12" rx="3" fill="#6e7681"/>
-<text class="leg" x="860" y="78.5">M1 Ultra GPU-Only (v17)</text>
-<rect class="panel" x="24" y="96" width="496" height="334" rx="8" ry="8"/>
-<text class="ptitle" x="42" y="120">Decode Throughput (tok/s, S=2 MTP)</text>
-<line x1="64" y1="384.0" x2="502" y2="384.0" stroke="#484f58" stroke-width="1"/>
-<text class="tick" x="56" y="388.0" text-anchor="end">0</text>
-<line x1="64" y1="327.0" x2="502" y2="327.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="56" y="331.0" text-anchor="end">45</text>
-<line x1="64" y1="270.0" x2="502" y2="270.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="56" y="274.0" text-anchor="end">90</text>
-<line x1="64" y1="213.0" x2="502" y2="213.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="56" y="217.0" text-anchor="end">135</text>
-<line x1="64" y1="156.0" x2="502" y2="156.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="56" y="160.0" text-anchor="end">180</text>
-<rect x="100.0" y="179.1" width="44" height="204.9" rx="4" fill="#3fb950"/>
-<text class="valb" x="122" y="173.1" text-anchor="middle">161.8</text>
-<text class="x1" x="122" y="401" text-anchor="middle">RTX 5090</text>
-<text class="x2" x="122" y="415" text-anchor="middle">Live Pi MTP</text>
-<rect x="190.0" y="182.9" width="44" height="201.1" rx="4" fill="#3fb950"/>
-<text class="valb" x="212" y="176.9" text-anchor="middle">158.8</text>
-<text class="x1" x="212" y="401" text-anchor="middle">RTX 5090</text>
-<text class="x2" x="212" y="415" text-anchor="middle">Cold 64K</text>
-<rect x="280.0" y="226.9" width="44" height="157.1" rx="4" fill="#d2a8ff"/>
-<text class="valb" x="302" y="220.9" text-anchor="middle">124.0</text>
-<text class="x1" x="302" y="401" text-anchor="middle">M1 Ultra</text>
-<text class="x2" x="302" y="415" text-anchor="middle">Peak / Tool</text>
-<rect x="364.0" y="290.3" width="44" height="93.7" rx="4" fill="#d2a8ff"/>
-<text class="valb" x="386" y="284.3" text-anchor="middle">74.0</text>
-<text class="x1" x="386" y="401" text-anchor="middle">M1 Ultra</text>
-<text class="x2" x="386" y="415" text-anchor="middle">20K ctx</text>
-<rect x="442.0" y="295.7" width="44" height="88.3" rx="4" fill="#d2a8ff"/>
-<text class="valb" x="464" y="289.7" text-anchor="middle">69.7</text>
-<text class="x1" x="464" y="401" text-anchor="middle">M1 Ultra</text>
-<text class="x2" x="464" y="415" text-anchor="middle">51K ctx</text>
-<rect class="panel" x="536" y="96" width="520" height="334" rx="8" ry="8"/>
-<text class="ptitle" x="554" y="120">Cold Prefill Throughput (tok/s, Dual-ANE +42–45%)</text>
-<line x1="578" y1="384.0" x2="1038" y2="384.0" stroke="#484f58" stroke-width="1"/>
-<text class="tick" x="570" y="388.0" text-anchor="end">0</text>
-<line x1="578" y1="330.4" x2="1038" y2="330.4" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="570" y="334.4" text-anchor="end">200</text>
-<line x1="578" y1="276.7" x2="1038" y2="276.7" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="570" y="280.7" text-anchor="end">400</text>
-<line x1="578" y1="223.1" x2="1038" y2="223.1" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="570" y="227.1" text-anchor="end">600</text>
-<line x1="578" y1="169.4" x2="1038" y2="169.4" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="570" y="173.4" text-anchor="end">800</text>
-<rect x="614" y="215.2" width="44" height="168.8" rx="4" fill="#3fb950"/>
-<text class="valb" x="636" y="209.2" text-anchor="middle">629</text>
-<text class="x1" x="636" y="401" text-anchor="middle">RTX 5090</text>
-<text class="x2" x="636" y="415" text-anchor="middle">4K Tensor</text>
-<rect x="723" y="181.8" width="30" height="202.2" rx="3" fill="#d2a8ff"/>
-<text class="val" x="738.0" y="175.8" text-anchor="middle">754</text>
-<rect x="759" y="244.2" width="30" height="139.8" rx="3" fill="#6e7681"/>
-<text class="tick" x="774.0" y="238.2" text-anchor="middle">521</text>
-<text class="x1" x="756" y="401" text-anchor="middle">M1 · 20K</text>
-<text class="badge" x="756" y="416" text-anchor="middle">+45%</text>
-<rect x="841" y="187.9" width="30" height="196.1" rx="3" fill="#d2a8ff"/>
-<text class="val" x="856.0" y="181.9" text-anchor="middle">731</text>
-<rect x="877" y="245.9" width="30" height="138.1" rx="3" fill="#6e7681"/>
-<text class="tick" x="892.0" y="239.9" text-anchor="middle">515</text>
-<text class="x1" x="874" y="401" text-anchor="middle">M1 · 31K</text>
-<text class="badge" x="874" y="416" text-anchor="middle">+42%</text>
-<rect x="959" y="190.6" width="30" height="193.4" rx="3" fill="#d2a8ff"/>
-<text class="val" x="974.0" y="184.6" text-anchor="middle">721</text>
-<rect x="995" y="248.0" width="30" height="136.0" rx="3" fill="#6e7681"/>
-<text class="tick" x="1010.0" y="242.0" text-anchor="middle">507</text>
-<text class="x1" x="992" y="401" text-anchor="middle">M1 · 51K</text>
-<text class="badge" x="992" y="416" text-anchor="middle">+42%</text>
-<text class="foot" x="28" y="452">Verified: 0-ULP S=1/S=2 parity · 105 ANE chunks (107,520 tok) with nf=0 · 99.6% cross-session cache hit (218 ms TTFT) · 15/15 agent coding tests pass.</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="807" viewBox="0 0 1000 807" role="img" aria-label="Bar charts of Mistral 5 Nano writing and reading speed with tako v0.8.0. All values are in the tables of the Technical Reference." font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<title>Mistral 5 Nano 95B-A7B: speed on three kinds of hardware</title>
+<desc>Bar charts of Mistral 5 Nano writing and reading speed with tako v0.8.0. All values are in the tables of the Technical Reference.</desc>
+<rect x="0.5" y="0.5" width="999" height="806" rx="12" fill="#0d1117" stroke="#30363d"/>
+<rect x="28" y="416" width="944" height="343" rx="9" fill="#161b22" stroke="#30363d"/>
+<rect x="28" y="82" width="944" height="320" rx="9" fill="#161b22" stroke="#30363d"/>
+<text x="28.0" y="38.0" font-size="21" fill="#f0f6fc" font-weight="700" text-anchor="start">Mistral 5 Nano 95B-A7B: speed on three kinds of hardware</text>
+<text x="28.0" y="62.0" font-size="14" fill="#9aa4ae" font-weight="400" text-anchor="start">Tokens per second, higher is better. The model is larger than the memory of the NVIDIA card and the laptop.</text>
+<text x="46.0" y="112.0" font-size="16" fill="#f0f6fc" font-weight="700" text-anchor="start">Writing a reply</text>
+<path d="M372.0 134V374" stroke="#6e7681" stroke-width="1"/>
+<text x="372.0" y="391.0" font-size="12" fill="#9aa4ae" font-weight="400" text-anchor="middle">0</text>
+<path d="M496.0 134V374" stroke="#30363d" stroke-width="1"/>
+<text x="496.0" y="391.0" font-size="12" fill="#9aa4ae" font-weight="400" text-anchor="middle">50</text>
+<path d="M620.0 134V374" stroke="#30363d" stroke-width="1"/>
+<text x="620.0" y="391.0" font-size="12" fill="#9aa4ae" font-weight="400" text-anchor="middle">100</text>
+<path d="M744.0 134V374" stroke="#30363d" stroke-width="1"/>
+<text x="744.0" y="391.0" font-size="12" fill="#9aa4ae" font-weight="400" text-anchor="middle">150</text>
+<path d="M868.0 134V374" stroke="#30363d" stroke-width="1"/>
+<text x="868.0" y="391.0" font-size="12" fill="#9aa4ae" font-weight="400" text-anchor="middle">200</text>
+<rect x="46" y="139" width="11" height="11" rx="2.5" fill="#2f9e44"/>
+<text x="64.0" y="150.0" font-size="14" fill="#f0f6fc" font-weight="600" text-anchor="start">NVIDIA RTX 5090 (32 GB) + CPU</text>
+<text x="358.0" y="172.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">Short chat, code</text>
+<path d="M372 160H737.5q4 0 4 4V172q0 4 -4 4H372z" fill="#2f9e44"/>
+<path d="M725.2 168H752.9M725.2 164v8M752.9 164v8" stroke="#161b22" stroke-width="4"/><path d="M725.2 168H752.9M725.2 164v8M752.9 164v8" stroke="#f0f6fc" stroke-width="1.4"/>
+<text x="761.9" y="173.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">149</text>
+<text x="358.0" y="195.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">After a 64,000-token text</text>
+<path d="M372 183H632.9q4 0 4 4V195q0 4 -4 4H372z" fill="#2f9e44"/>
+<path d="M634.9 191H644.6M634.9 187v8M644.6 187v8" stroke="#161b22" stroke-width="4"/><path d="M634.9 191H644.6M634.9 187v8M644.6 187v8" stroke="#f0f6fc" stroke-width="1.4"/>
+<text x="653.6" y="196.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">107</text>
+<rect x="46" y="221" width="11" height="11" rx="2.5" fill="#a06ee8"/>
+<text x="64.0" y="232.0" font-size="14" fill="#f0f6fc" font-weight="600" text-anchor="start">Apple M1 Ultra (64 GB)</text>
+<text x="358.0" y="254.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">Short chat, code</text>
+<path d="M372 242H616.0q4 0 4 4V254q0 4 -4 4H372z" fill="#a06ee8"/>
+<path d="M618.5 250H622.2M618.5 246v8M622.2 246v8" stroke="#161b22" stroke-width="4"/><path d="M618.5 250H622.2M618.5 246v8M622.2 246v8" stroke="#f0f6fc" stroke-width="1.4"/>
+<text x="631.2" y="255.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">100</text>
+<text x="358.0" y="277.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">After a 21,000-token text</text>
+<path d="M372 265H566.2q4 0 4 4V277q0 4 -4 4H372z" fill="#a06ee8"/>
+<path d="M569.2 273H579.1M569.2 269v8M579.1 269v8" stroke="#161b22" stroke-width="4"/><path d="M569.2 273H579.1M569.2 269v8M579.1 269v8" stroke="#f0f6fc" stroke-width="1.4"/>
+<text x="588.1" y="278.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">79.9</text>
+<text x="358.0" y="300.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">After a 55,000-token text</text>
+<path d="M372 288H562.4q4 0 4 4V300q0 4 -4 4H372z" fill="#a06ee8"/>
+<path d="M566.2 296H572.9M566.2 292v8M572.9 292v8" stroke="#161b22" stroke-width="4"/><path d="M566.2 296H572.9M566.2 292v8M572.9 292v8" stroke="#f0f6fc" stroke-width="1.4"/>
+<text x="581.9" y="301.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">78.4</text>
+<rect x="46" y="326" width="11" height="11" rx="2.5" fill="#1c9cb0"/>
+<text x="64.0" y="337.0" font-size="14" fill="#f0f6fc" font-weight="600" text-anchor="start">Intel Core Ultra X7 358H laptop (32 GB) + SSD</text>
+<text x="358.0" y="359.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">Short chat</text>
+<path d="M372 347H374.7q4 0 4 4V359q0 4 -4 4H372z" fill="#1c9cb0"/>
+<text x="387.7" y="360.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">2.7</text>
+<text x="46.0" y="446.0" font-size="16" fill="#f0f6fc" font-weight="700" text-anchor="start">Reading a prompt for the first time</text>
+<path d="M372.0 468V731" stroke="#6e7681" stroke-width="1"/>
+<text x="372.0" y="748.0" font-size="12" fill="#9aa4ae" font-weight="400" text-anchor="middle">0</text>
+<path d="M537.3 468V731" stroke="#30363d" stroke-width="1"/>
+<text x="537.3" y="748.0" font-size="12" fill="#9aa4ae" font-weight="400" text-anchor="middle">500</text>
+<path d="M702.7 468V731" stroke="#30363d" stroke-width="1"/>
+<text x="702.7" y="748.0" font-size="12" fill="#9aa4ae" font-weight="400" text-anchor="middle">1,000</text>
+<path d="M868.0 468V731" stroke="#30363d" stroke-width="1"/>
+<text x="868.0" y="748.0" font-size="12" fill="#9aa4ae" font-weight="400" text-anchor="middle">1,500</text>
+<rect x="46" y="473" width="11" height="11" rx="2.5" fill="#2f9e44"/>
+<text x="64.0" y="484.0" font-size="14" fill="#f0f6fc" font-weight="600" text-anchor="start">NVIDIA RTX 5090 (32 GB) + CPU</text>
+<text x="358.0" y="506.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">4,000 tokens</text>
+<path d="M372 494H585.1q4 0 4 4V506q0 4 -4 4H372z" fill="#2f9e44"/>
+<path d="M557.7 502H616.7M557.7 498v8M616.7 498v8" stroke="#161b22" stroke-width="4"/><path d="M557.7 502H616.7M557.7 498v8M616.7 498v8" stroke="#f0f6fc" stroke-width="1.4"/>
+<text x="625.7" y="507.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">657</text>
+<text x="358.0" y="529.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">64,000 tokens</text>
+<path d="M372 517H817.9q4 0 4 4V529q0 4 -4 4H372z" fill="#2f9e44"/>
+<path d="M782.4 525H827.1M782.4 521v8M827.1 521v8" stroke="#161b22" stroke-width="4"/><path d="M782.4 525H827.1M782.4 521v8M827.1 521v8" stroke="#f0f6fc" stroke-width="1.4"/>
+<text x="836.1" y="530.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">1,361</text>
+<rect x="46" y="555" width="11" height="11" rx="2.5" fill="#a06ee8"/>
+<text x="64.0" y="566.0" font-size="14" fill="#f0f6fc" font-weight="600" text-anchor="start">Apple M1 Ultra (64 GB)</text>
+<text x="358.0" y="588.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">21,000 tokens</text>
+<path d="M372 576H620.3q4 0 4 4V588q0 4 -4 4H372z" fill="#a06ee8"/>
+<path d="M618.8 584H626.1M618.8 580v8M626.1 580v8" stroke="#161b22" stroke-width="4"/><path d="M618.8 584H626.1M618.8 580v8M626.1 580v8" stroke="#f0f6fc" stroke-width="1.4"/>
+<text x="635.1" y="589.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">763</text>
+<text x="358.0" y="611.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">Same, without the Neural Engines</text>
+<path d="M372 599H548.5q4 0 4 4V611q0 4 -4 4H372z" fill="#a06ee8"/>
+<text x="561.5" y="612.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">546</text>
+<text x="358.0" y="634.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">55,000 tokens</text>
+<path d="M372 622H611.4q4 0 4 4V634q0 4 -4 4H372z" fill="#a06ee8"/>
+<text x="624.4" y="635.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">736</text>
+<text x="358.0" y="657.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">Same, without the Neural Engines</text>
+<path d="M372 645H543.4q4 0 4 4V657q0 4 -4 4H372z" fill="#a06ee8"/>
+<text x="556.4" y="658.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">531</text>
+<rect x="46" y="683" width="11" height="11" rx="2.5" fill="#1c9cb0"/>
+<text x="64.0" y="694.0" font-size="14" fill="#f0f6fc" font-weight="600" text-anchor="start">Intel Core Ultra X7 358H laptop (32 GB) + SSD</text>
+<text x="358.0" y="716.0" font-size="13" fill="#c9d1d9" font-weight="400" text-anchor="end">1,000 tokens</text>
+<path d="M372 704H373.0q4 0 4 4V716q0 4 -4 4H372z" fill="#1c9cb0"/>
+<text x="386.0" y="717.0" font-size="14" fill="#f0f6fc" font-weight="700" text-anchor="start">15</text>
+<text x="28.0" y="787.0" font-size="12.5" fill="#9aa4ae" font-weight="400" text-anchor="start">tako v0.8.0, December 2026. Bars show the median of 3 or 4 runs; thin lines show the slowest and fastest run where they are far enough apart.</text>
 </svg>

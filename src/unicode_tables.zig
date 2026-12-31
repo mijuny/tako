@@ -1,3 +1,4 @@
+// Data from the Unicode Character Database 16.0, Copyright (c) 1991-2026 Unicode, Inc. (Unicode-3.0). See THIRD_PARTY_NOTICES.md.
 // Auto-generated Unicode General Category (L, Lu/Lt, Ll, M, N) and White_Space range tables for Qwen4 Tiktoken and Mistral 5 Tekken pre-tokenizers.
 pub const Range = struct { lo: u21, hi: u21 };
 
