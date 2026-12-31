@@ -122,33 +122,12 @@ pub const UvmSession = struct {
         self.deinitChecked() catch {};
     }
 
-    pub fn registerChannel(
-        self: *const UvmSession,
-        rm_sess: *const rm.RmSession,
-        h_channel: u32,
-        resource_va_base: u64,
-        resource_va_len: u64,
-    ) !void {
-        return self.registerChannelOpt(rm_sess, h_channel, resource_va_base, resource_va_len, false);
-    }
-
     pub fn registerChannelQuiet(
         self: *const UvmSession,
         rm_sess: *const rm.RmSession,
         h_channel: u32,
         resource_va_base: u64,
         resource_va_len: u64,
-    ) !void {
-        return self.registerChannelOpt(rm_sess, h_channel, resource_va_base, resource_va_len, true);
-    }
-
-    fn registerChannelOpt(
-        self: *const UvmSession,
-        rm_sess: *const rm.RmSession,
-        h_channel: u32,
-        resource_va_base: u64,
-        resource_va_len: u64,
-        quiet: bool,
     ) !void {
         var p: abi.UvmRegisterChannelParams = .{
             .gpu_uuid = self.gpu_uuid,
@@ -160,11 +139,6 @@ pub const UvmSession = struct {
         };
         try discovery.ioctlRaw(self.uvm_fd, abi.UVM_REGISTER_CHANNEL, @intFromPtr(&p));
         if (p.rm_status != abi.NV_OK) {
-            if (!quiet) {
-                std.debug.print("UVM_REGISTER_CHANNEL(h=0x{x}, va=0x{x}, len=0x{x}) failed: 0x{x} ({s})\n", .{
-                    h_channel, resource_va_base, resource_va_len, p.rm_status, abi.statusName(p.rm_status),
-                });
-            }
             return UvmError.UvmRegisterChannelFailed;
         }
     }

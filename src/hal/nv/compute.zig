@@ -12,9 +12,9 @@ const channel = @import("channel.zig");
 const copy = @import("copy.zig");
 const cubin = @import("cubin.zig");
 const qmd = @import("qmd.zig");
-const buffer = @import("../buffer.zig");
+const buffer = @import("buffer.zig");
 const capabilities = @import("../capabilities.zig");
-const completion = @import("../completion.zig");
+const completion = @import("completion.zig");
 
 pub const ComputeError = error{
     ArchitectureMismatch,

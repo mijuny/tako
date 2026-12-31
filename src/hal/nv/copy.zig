@@ -7,8 +7,8 @@ const rm = @import("rm.zig");
 const uvm = @import("uvm.zig");
 const memory = @import("memory.zig");
 const channel = @import("channel.zig");
-const buffer = @import("../buffer.zig");
-const completion = @import("../completion.zig");
+const buffer = @import("buffer.zig");
+const completion = @import("completion.zig");
 
 pub const CopyError = error{
     CopyOutOfBounds,

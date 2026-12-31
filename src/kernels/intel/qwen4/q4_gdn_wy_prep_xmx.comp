@@ -1,0 +1,310 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "../../glsl/qwen4/q4_common.glsl"
+
+// Intel Xe3 XMX Hardware (8x16x16 BF16->FP32, sg=32)
+// Chunkwise WY GatedDeltaNet Pass 1 (C=32):
+//   - Parallel block 2x16 unit lower-triangular inversion (sg0 -> M00, sg1 -> M11 in parallel,
+//     then M10 = -M11 @ A10 @ M00 via XMX!).
+//   - Coalesced 128-bit uvec4 global stores for L, W, and U_tilde!
+// Dispatch: (ceil(S / 32), 32, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t qkv_addr;    // bf16 [S, 8192]: [q(2048), k(2048), v(4096)]
+    uint64_t a_addr;      // bf16 [S, 32]
+    uint64_t b_addr;      // bf16 [S, 32]
+    uint64_t A_log_addr;  // bf16 [32]
+    uint64_t dt_bias_addr;// bf16 [32]
+    uint64_t wy_addr;     // scratch: W (+0), U_tilde (+4MiB), L (+8MiB), gamma (+9MiB)
+    uint S;               // 1..512
+    uint _pad;
+} p;
+
+const uint SK_V4     = 17u; // 136 bf16 (128 + 8 pad)
+const uint SM_STRIDE = 40u; // 32 + 8 bf16 pad
+const uint SA_STRIDE = 36u; // 32 + 4 float pad
+
+shared uvec4      sK[32 * SK_V4];       // 8.5 KiB [32, 128] (K, then K_scaled)
+shared uvec4      sQ[32 * SK_V4];       // 8.5 KiB [32, 128] (Q, then V_scaled)
+shared float      sA[32 * SA_STRIDE];   // 4.5 KiB (KK^T -> A -> reused as sOut[4*256] in Step 6!)
+shared float      sM[32 * SA_STRIDE];   // 4.5 KiB (QK^T -> M)
+shared bfloat16_t sM_bf[32 * SM_STRIDE];// 2.5 KiB (M in bf16) -> 28.5 KiB total!
+shared float      s_gamma[32];
+shared float      s_beta[32];
+
+#define SG_BARRIER() controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease)
+
+uint pack_bf16x2_fast(float a, float b) {
+    return ((floatBitsToUint(a) + 0x8000u) >> 16u) | ((floatBitsToUint(b) + 0x8000u) & 0xFFFF0000u);
+}
+
+uvec4 scale_bf16_v4(uvec4 v, float s) {
+    return uvec4(
+        pack_bf16x2_fast(uintBitsToFloat((v.x & 0xFFFFu) << 16u) * s, uintBitsToFloat(v.x & 0xFFFF0000u) * s),
+        pack_bf16x2_fast(uintBitsToFloat((v.y & 0xFFFFu) << 16u) * s, uintBitsToFloat(v.y & 0xFFFF0000u) * s),
+        pack_bf16x2_fast(uintBitsToFloat((v.z & 0xFFFFu) << 16u) * s, uintBitsToFloat(v.z & 0xFFFF0000u) * s),
+        pack_bf16x2_fast(uintBitsToFloat((v.w & 0xFFFFu) << 16u) * s, uintBitsToFloat(v.w & 0xFFFF0000u) * s)
+    );
+}
+
+void main() {
+    uint c = gl_WorkGroupID.x;
+    uint num_chunks = gl_NumWorkGroups.x;
+    uint hv = gl_WorkGroupID.y;
+    uint hk = hv >> 1u;
+    uint cid = hv * num_chunks + c;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint t0 = c * 32u;
+
+    // 1. Compute gates & inclusive prefix sum gamma[0..31] in subgroup 0
+    if (sg == 0u) {
+        float neg_exp_A = -exp(bf16_to_f32(U16BufRO(p.A_log_addr).v[hv]));
+        float dt_b = bf16_to_f32(U16BufRO(p.dt_bias_addr).v[hv]);
+        uint tg = t0 + lane;
+        float lg = 0.0;
+        float bt = 0.0;
+        if (tg < p.S) {
+            float av = bf16_to_f32(U16BufRO(p.a_addr).v[tg * 32u + hv]) + dt_b;
+            float sp = (av > 20.0) ? av : log(1.0 + exp(av));
+            lg = neg_exp_A * sp;
+            float bv = bf16_to_f32(U16BufRO(p.b_addr).v[tg * 32u + hv]);
+            bt = 1.0 / (1.0 + exp(-bv));
+        }
+        float gam = subgroupInclusiveAdd(lg);
+        s_gamma[lane] = gam;
+        s_beta[lane] = bt;
+        F32BufWO(p.wy_addr + 0x900000ul).v[cid * 32u + lane] = gam;
+    }
+
+    // 2. Load K[32, 128] and Q[32, 128] into SLM
+    Uvec4BufRO qkv_v4 = Uvec4BufRO(p.qkv_addr);
+    uint l_row = tid >> 2u;   // 0..31
+    uint l_c = tid & 3u;      // 0..3
+    uint tg_l = t0 + l_row;
+    bool valid_l = (tg_l < p.S);
+    uint q_base_v4 = tg_l * 1024u + hk * 16u;
+    uint k_base_v4 = tg_l * 1024u + 256u + hk * 16u;
+    for (uint m = 0u; m < 4u; ++m) {
+        uint ci = l_c + m * 4u;
+        sQ[l_row * SK_V4 + ci] = valid_l ? qkv_v4.v[q_base_v4 + ci] : uvec4(0u);
+        sK[l_row * SK_V4 + ci] = valid_l ? qkv_v4.v[k_base_v4 + ci] : uvec4(0u);
+    }
+    barrier();
+
+    // 3. Compute KK = K @ K^T and QK = Q @ K^T via 8x16x16 BF16 XMX
+    uint sg_r = (sg >> 1u) * 16u;
+    uint sg_c = (sg & 1u) * 16u;
+
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> kk_a = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> kk_b = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> qk_a = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> qk_b = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+
+    coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> matKa, matKb, matQa, matQb;
+    coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matKT;
+
+    for (uint ks = 0u; ks < 8u; ++ks) {
+        uint kv4 = ks << 1u;
+        coopMatLoad(matKT, sK, sg_c * SK_V4 + kv4,        SK_V4, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(matKa, sK, (sg_r + 0u) * SK_V4 + kv4, SK_V4, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matKb, sK, (sg_r + 8u) * SK_V4 + kv4, SK_V4, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matQa, sQ, (sg_r + 0u) * SK_V4 + kv4, SK_V4, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matQb, sQ, (sg_r + 8u) * SK_V4 + kv4, SK_V4, gl_CooperativeMatrixLayoutRowMajor);
+        kk_a = coopMatMulAdd(matKa, matKT, kk_a);
+        kk_b = coopMatMulAdd(matKb, matKT, kk_b);
+        qk_a = coopMatMulAdd(matQa, matKT, qk_a);
+        qk_b = coopMatMulAdd(matQb, matKT, qk_b);
+    }
+
+    coopMatStore(kk_a, sA, (sg_r + 0u) * SA_STRIDE + sg_c, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(kk_b, sA, (sg_r + 8u) * SA_STRIDE + sg_c, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(qk_a, sM, (sg_r + 0u) * SA_STRIDE + sg_c, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(qk_b, sM, (sg_r + 8u) * SA_STRIDE + sg_c, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    // 4. Write L[32, 32] via coalesced 128-bit uvec4 stores (1 uvec4 per thread!), mask/scale A[32, 32], init sM = I
+    {
+        uint i = l_row;
+        uint j0 = l_c * 8u;
+        float gi = s_gamma[i];
+        float bi = s_beta[i];
+        float lv[8];
+        for (uint k = 0u; k < 8u; ++k) {
+            uint j = j0 + k;
+            float decay = (j <= i) ? exp(gi - s_gamma[j]) : 0.0;
+            lv[k] = (j <= i) ? (sM[i * SA_STRIDE + j] * decay) : 0.0;
+            sA[i * SA_STRIDE + j] = (j < i) ? (bi * decay * sA[i * SA_STRIDE + j]) : 0.0;
+            sM[i * SA_STRIDE + j] = (i == j) ? 1.0 : 0.0;
+        }
+        Uvec4BufWO(p.wy_addr + 0x800000ul).v[cid * 128u + i * 4u + l_c] = uvec4(
+            pack_bf16x2_fast(lv[0], lv[1]),
+            pack_bf16x2_fast(lv[2], lv[3]),
+            pack_bf16x2_fast(lv[4], lv[5]),
+            pack_bf16x2_fast(lv[6], lv[7])
+        );
+    }
+    barrier();
+
+    // 5. Parallel block 2x16 inversion:
+    //    sg==0 inverts top-left 16x16 block M00 (15 steps) AND sg==1 inverts bottom-right 16x16 block M11 (15 steps) IN PARALLEL!
+    //    sg==2 & sg==3 concurrently scale sK and load/scale V -> sQ!
+    if (sg == 0u || sg == 1u) {
+        uint blk_off = sg * 16u;
+        uint j = lane; // only lanes 0..15 active
+        for (uint i = 1u; i < 16u; ++i) {
+            if (j < i) {
+                uint gi = blk_off + i;
+                uint gj = blk_off + j;
+                float acc = -sA[gi * SA_STRIDE + gj];
+                for (uint r = j + 1u; r < i; ++r) {
+                    acc = fma(-sA[gi * SA_STRIDE + blk_off + r], sM[(blk_off + r) * SA_STRIDE + gj], acc);
+                }
+                sM[gi * SA_STRIDE + gj] = acc;
+            }
+            SG_BARRIER();
+        }
+    }
+    // Scale sK and load/scale sQ across all 128 threads (overlaps nicely right after 15-step inv)
+    {
+        float bt_l = s_beta[l_row];
+        float k_sc = bt_l * exp(s_gamma[l_row]);
+        uint v_base_v4 = tg_l * 1024u + 512u + hv * 16u;
+        for (uint m = 0u; m < 4u; ++m) {
+            uint ci = l_c + m * 4u;
+            sK[l_row * SK_V4 + ci] = valid_l ? scale_bf16_v4(sK[l_row * SK_V4 + ci], k_sc) : uvec4(0u);
+            sQ[l_row * SK_V4 + ci] = valid_l ? scale_bf16_v4(qkv_v4.v[v_base_v4 + ci], bt_l) : uvec4(0u);
+        }
+    }
+    barrier();
+
+    // Compute off-diagonal 16x16 block M10 = -M11 @ A10 @ M00 in parallel across all 4 subgroups!
+    // Pass 5a: T10[16, 16] = A10[16, 16] @ M00[16, 16] (16 rows x 16 cols -> 4 rows per subgroup, 16 cols in lanes 0..15)
+    // Wait: reuse sM_bf for M00, M11, A10 and compute T10 & M10 via XMX (2 MMAs total, subgroup 0 & 1)!
+    for (uint ri = 0u; ri < 8u; ++ri) {
+        uint i = sg * 8u + ri;
+        // Store M00 (rows 0..15, cols 0..15), M11 (rows 16..31, cols 16..31), and -A10 (rows 16..31, cols 0..15) into sM_bf!
+        float v = (i >= 16u && lane < 16u) ? (-sA[i * SA_STRIDE + lane]) : sM[i * SA_STRIDE + lane];
+        sM_bf[i * SM_STRIDE + lane] = bfloat16_t(uintBitsToFloat(floatBitsToUint(v) + 0x8000u));
+    }
+    barrier();
+
+    // T10 = (-A10) @ M00 via XMX in subgroup 0 (rows 0..7) and subgroup 1 (rows 8..15), storing into sM[16..31, 0..15]
+    if (sg < 2u) {
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> mA;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+        coopMatLoad(mA, sM_bf, (16u + sg * 8u) * SM_STRIDE + 0u, SM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB, sM_bf,  0u             * SM_STRIDE + 0u, SM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        acc = coopMatMulAdd(mA, mB, acc);
+        coopMatStore(acc, sM, (16u + sg * 8u) * SA_STRIDE + 0u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    // Convert T10 -> sM_bf[16..31, 0..15]
+    if (sg < 2u) {
+        uint r0 = 16u + sg * 8u;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint idx = k * 32u + lane;
+            uint rr = idx >> 4u;
+            uint cc = idx & 15u;
+            sM_bf[(r0 + rr) * SM_STRIDE + cc] = bfloat16_t(uintBitsToFloat(floatBitsToUint(sM[(r0 + rr) * SA_STRIDE + cc]) + 0x8000u));
+        }
+    }
+    barrier();
+    // M10 = M11 @ T10 via XMX in subgroup 0 & 1 -> sM[16..31, 0..15] -> sM_bf[16..31, 0..15]
+    if (sg < 2u) {
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> mA;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+        coopMatLoad(mA, sM_bf, (16u + sg * 8u) * SM_STRIDE + 16u, SM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB, sM_bf, 16u             * SM_STRIDE +  0u, SM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        acc = coopMatMulAdd(mA, mB, acc);
+        coopMatStore(acc, sM, (16u + sg * 8u) * SA_STRIDE + 0u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    if (sg < 2u) {
+        uint r0 = 16u + sg * 8u;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint idx = k * 32u + lane;
+            uint rr = idx >> 4u;
+            uint cc = idx & 15u;
+            sM_bf[(r0 + rr) * SM_STRIDE + cc] = bfloat16_t(uintBitsToFloat(floatBitsToUint(sM[(r0 + rr) * SA_STRIDE + cc]) + 0x8000u));
+        }
+    }
+    barrier();
+
+    // 6. Compute W = M @ K_scaled and U_tilde = M @ V_scaled via XMX, writing coalesced 128-bit uvec4 stores!
+    uint sg_d = (sg & 1u) * 64u;
+    uint out_base = sg * 256u;
+    uint rr_v4 = lane >> 1u;   // 0..15 (16 rows)
+    uint hc_v4 = lane & 1u;    // 0..1  (8 elements = 1 uvec4!)
+
+    coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> matMa0, matMb0, matMa1, matMb1;
+    coopMatLoad(matMa0, sM_bf, (sg_r + 0u) * SM_STRIDE +  0u, SM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(matMb0, sM_bf, (sg_r + 8u) * SM_STRIDE +  0u, SM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(matMa1, sM_bf, (sg_r + 0u) * SM_STRIDE + 16u, SM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(matMb1, sM_bf, (sg_r + 8u) * SM_STRIDE + 16u, SM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+
+    Uvec4BufWO W_v4 = Uvec4BufWO(p.wy_addr);
+    Uvec4BufWO U_v4 = Uvec4BufWO(p.wy_addr + 0x400000ul);
+    uint wu_base_v4 = cid * 512u;
+
+    for (uint blk = 0u; blk < 4u; ++blk) {
+        uint dv4 = (sg_d >> 3u) + blk * 2u;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0, matB1;
+
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> wa = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> wb = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+        coopMatLoad(matB0, sK,  0u * SK_V4 + dv4, SK_V4, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB1, sK, 16u * SK_V4 + dv4, SK_V4, gl_CooperativeMatrixLayoutRowMajor);
+        wa = coopMatMulAdd(matMa0, matB0, wa);
+        wb = coopMatMulAdd(matMb0, matB0, wb);
+        wa = coopMatMulAdd(matMa1, matB1, wa);
+        wb = coopMatMulAdd(matMb1, matB1, wb);
+
+        coopMatStore(wa, sA, out_base,        16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(wb, sA, out_base + 128u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        SG_BARRIER();
+        {
+            uint sb = out_base + rr_v4 * 16u + hc_v4 * 8u;
+            W_v4.v[wu_base_v4 + (sg_r + rr_v4) * 16u + dv4 + hc_v4] = uvec4(
+                pack_bf16x2_fast(sA[sb + 0u], sA[sb + 1u]),
+                pack_bf16x2_fast(sA[sb + 2u], sA[sb + 3u]),
+                pack_bf16x2_fast(sA[sb + 4u], sA[sb + 5u]),
+                pack_bf16x2_fast(sA[sb + 6u], sA[sb + 7u])
+            );
+        }
+        SG_BARRIER();
+
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> ua = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> ub = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+        coopMatLoad(matB0, sQ,  0u * SK_V4 + dv4, SK_V4, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB1, sQ, 16u * SK_V4 + dv4, SK_V4, gl_CooperativeMatrixLayoutRowMajor);
+        ua = coopMatMulAdd(matMa0, matB0, ua);
+        ub = coopMatMulAdd(matMb0, matB0, ub);
+        ua = coopMatMulAdd(matMa1, matB1, ua);
+        ub = coopMatMulAdd(matMb1, matB1, ub);
+
+        coopMatStore(ua, sA, out_base,        16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(ub, sA, out_base + 128u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        SG_BARRIER();
+        {
+            uint sb = out_base + rr_v4 * 16u + hc_v4 * 8u;
+            U_v4.v[wu_base_v4 + (sg_r + rr_v4) * 16u + dv4 + hc_v4] = uvec4(
+                pack_bf16x2_fast(sA[sb + 0u], sA[sb + 1u]),
+                pack_bf16x2_fast(sA[sb + 2u], sA[sb + 3u]),
+                pack_bf16x2_fast(sA[sb + 4u], sA[sb + 5u]),
+                pack_bf16x2_fast(sA[sb + 6u], sA[sb + 7u])
+            );
+        }
+        SG_BARRIER();
+    }
+}

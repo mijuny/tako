@@ -8,7 +8,7 @@ const abi = @import("abi.zig");
 const discovery = @import("discovery.zig");
 const rm = @import("rm.zig");
 const uvm = @import("uvm.zig");
-const buffer = @import("../buffer.zig");
+const buffer = @import("buffer.zig");
 
 pub const MemError = error{
     VaSpaceExhausted,

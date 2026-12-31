@@ -112,15 +112,7 @@ pub const ProbeInfo = struct {
     }
 };
 
-fn rawIoctl(fd: i32, req: u32, arg: usize) isize {
-    while (true) {
-        const rc: isize = @bitCast(linux.syscall3(.ioctl, @intCast(fd), req, arg));
-        if (rc == -@as(isize, @intFromEnum(linux.E.INTR)) or rc == -@as(isize, @intFromEnum(linux.E.AGAIN))) {
-            continue;
-        }
-        return rc;
-    }
-}
+const rawIoctl = @import("../ioctl.zig").rawIoctl;
 
 pub fn clockMonotonicNs() u64 {
     var ts: linux.timespec = undefined;
@@ -742,26 +734,6 @@ pub const AgxDevice = struct {
         }
     }
 
-    /// Submit a pre-validated compute command buffer and wait with finite watchdog.
-    pub fn submitComputeAndWait(
-        self: *AgxDevice,
-        cmdbuf: []const u8,
-        out_syncobj: u32,
-        timeout_ns: u64,
-    ) !void {
-        try self.submitComputeAsync(cmdbuf, out_syncobj);
-        try self.waitSyncobj(out_syncobj, timeout_ns);
-    }
-
-    /// Query current 1 GHz GPU timestamp via `DRM_IOCTL_ASAHI_GET_TIME`.
-    pub fn getGpuTimeNs(self: *AgxDevice) AgxError!u64 {
-        var req: abi.DrmAsahiGetTime = .{};
-        if (rawIoctl(self.fd, abi.DRM_IOCTL_ASAHI_GET_TIME, @intFromPtr(&req)) < 0) {
-            return AgxError.IoctlFailed;
-        }
-        return req.gpu_timestamp;
-    }
-
     pub fn ticksToNs(self: *const AgxDevice, ticks: u64) f64 {
         const hz = self.probe.params.command_timestamp_frequency_hz;
         if (hz == 0) return 0.0;
@@ -862,7 +834,7 @@ test "VaArena recycles unmapped USC spans without exhaustion" {
 test "AgxDevice.deinitChecked is idempotent on quarantine" {
     const alloc = std.testing.allocator;
     var dev: AgxDevice = .{ .allocator = alloc, .fd = 0, .quarantined = true };
-    try dev.live_binds.append(alloc, .{ .handle = 1, .va = 0x10000, .size = abi.UAT_PAGE_SIZE });
+    try dev.live_binds.append(alloc, .{ .handle = 1, .gpu_va = 0x10000, .size = abi.UAT_PAGE_SIZE, .in_usc_window = false, .gpu_writable = false });
     try std.testing.expectError(AgxError.DeviceQuarantined, dev.deinitChecked());
     // Second teardown (e.g. armed errdefer dev.deinit()) must be a safe no-op with zero double-free.
     dev.deinit();

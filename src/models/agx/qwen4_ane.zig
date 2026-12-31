@@ -4,6 +4,7 @@ const std = @import("std");
 const agx_dev = @import("../../hal/apple/agx_device.zig");
 const replay = @import("../../hal/apple/replay.zig");
 const w = @import("qwen4_weights.zig");
+const q4_sw = @import("../paged_kv/qwen4_weights.zig");
 
 const PREFILL_TIMEOUT_NS: u64 = 180 * std.time.ns_per_s;
 
@@ -30,7 +31,7 @@ pub const AneLayerGraphs = struct {
 };
 
 pub const AneChunkGraphs = struct {
-    layers: [w.NUM_LAYERS]AneLayerGraphs,
+    layers: [q4_sw.NUM_LAYERS]AneLayerGraphs,
     final_combine: replay.AgxReplayGraph,
     inited_layers: usize = 0,
     final_inited: bool = false,
@@ -43,7 +44,7 @@ pub const AneChunkGraphs = struct {
 
 pub fn getOrBuildChunkGraphs(model: anytype, bank: u1) !*AneChunkGraphs {
     if (model.ane_chunk_graphs[bank]) |cg| return cg;
-    const S: u32 = w.MAX_BATCH;
+    const S: u32 = q4_sw.MAX_BATCH;
     const HALF_S: u32 = S / 2;
 
     const cg = try model.allocator.create(AneChunkGraphs);
@@ -54,7 +55,7 @@ pub fn getOrBuildChunkGraphs(model: anytype, bank: u1) !*AneChunkGraphs {
 
     const full_dense = (model.ane_rig != null and model.ane_rig.?.mode == .full_dense);
 
-    for (0..w.NUM_LAYERS) |l| {
+    for (0..q4_sw.NUM_LAYERS) |l| {
         const lw = model.layers[l];
         var lg: AneLayerGraphs = .{ .moe_routed_gpu = replay.AgxReplayGraph.init(model.allocator) };
         errdefer lg.deinit(model.dev);
@@ -67,25 +68,25 @@ pub fn getOrBuildChunkGraphs(model: anytype, bank: u1) !*AneChunkGraphs {
                 var gt = replay.AgxReplayGraph.init(model.allocator);
                 errdefer gt.deinit(model.dev);
                 if (l == 0) {
-                    try model.recordEmbed(&gt, model.ioAddr(model.io_layout.tok_ids), model.dAddr(model.sl.hyper), S, w.HC_COUNT);
+                    try model.recordEmbed(&gt, model.ioAddr(model.io_layout.tok_ids), model.dAddr(model.sl.hyper), S, q4_sw.HC_COUNT);
                 } else {
                     try model.recordMoeCombine(&gt, model.dAddr(model.sl.hyper), S);
                 }
                 if (lw.has_ple) try model.recordPleLayer1(&gt, S, false);
                 try model.recordHcMix(&gt, lw.attn_hc, model.dAddr(model.sl.hyper), S);
                 if (!full_dense) {
-                    try model.recordQmm8(&gt, lw.in_proj_qkv, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_qkv), 0, w.GDN_CONV_DIM, w.DIM, S, 0, .none);
-                    try model.recordQmm8(&gt, lw.in_proj_a, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_a), 0, w.GDN_NV, w.DIM, S, 0, .none);
-                    try model.recordQmm8(&gt, lw.in_proj_b, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_b), 0, w.GDN_NV, w.DIM, S, 0, .g13x);
+                    try model.recordQmm8(&gt, lw.in_proj_qkv, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_qkv), 0, q4_sw.GDN_CONV_DIM, q4_sw.DIM, S, 0, .none);
+                    try model.recordQmm8(&gt, lw.in_proj_a, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_a), 0, q4_sw.GDN_NV, q4_sw.DIM, S, 0, .none);
+                    try model.recordQmm8(&gt, lw.in_proj_b, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_b), 0, q4_sw.GDN_NV, q4_sw.DIM, S, 0, .g13x);
                     try model.recordGdnPrefillCore(&gt, lw, gc, model.dAddr(model.sl.gdn_qkv_silu), model.dAddr(model.sl.gdn_a), model.dAddr(model.sl.gdn_b), cur_st, cur_st, S, true);
-                    try gt.add(model.kernels.rmsnorm_gated, .{ w.GDN_NV, S, 1 }, .{
+                    try gt.add(model.kernels.rmsnorm_gated, .{ q4_sw.GDN_NV, S, 1 }, .{
                         .x_addr = model.dAddr(model.sl.gdn_y),
                         .z_addr = model.dAddr(model.sl.gdn_z),
                         .w_addr = lw.gdn_norm_w,
                         .out_addr = model.dAddr(model.sl.gdn_norm_out),
-                        .eps = w.RMS_EPS,
+                        .eps = q4_sw.RMS_EPS,
                     }, .g13x);
-                    try model.recordQmm8(&gt, lw.out_proj_gdn, model.dAddr(model.sl.gdn_norm_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), w.DIM, w.GDN_VAL_DIM, S, 4, .g13x);
+                    try model.recordQmm8(&gt, lw.out_proj_gdn, model.dAddr(model.sl.gdn_norm_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), q4_sw.DIM, q4_sw.GDN_VAL_DIM, S, 4, .g13x);
                     try model.recordHcMix(&gt, lw.mlp_hc, model.dAddr(model.sl.hyper), S);
                 }
                 try gt.compile(model.dev, &model.kmod, false);
@@ -96,9 +97,9 @@ pub fn getOrBuildChunkGraphs(model: anytype, bank: u1) !*AneChunkGraphs {
                 lg.gdn_qkv_lo_gpu = blk: {
                     var gq = replay.AgxReplayGraph.init(model.allocator);
                     errdefer gq.deinit(model.dev);
-                    try model.recordQmm8(&gq, lw.in_proj_qkv, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_qkv), 0, w.GDN_CONV_DIM, w.DIM, HALF_S, 0, .none);
-                    try model.recordQmm8(&gq, lw.in_proj_a, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_a), 0, w.GDN_NV, w.DIM, S, 0, .none);
-                    try model.recordQmm8(&gq, lw.in_proj_b, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_b), 0, w.GDN_NV, w.DIM, S, 0, .g13x);
+                    try model.recordQmm8(&gq, lw.in_proj_qkv, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_qkv), 0, q4_sw.GDN_CONV_DIM, q4_sw.DIM, HALF_S, 0, .none);
+                    try model.recordQmm8(&gq, lw.in_proj_a, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_a), 0, q4_sw.GDN_NV, q4_sw.DIM, S, 0, .none);
+                    try model.recordQmm8(&gq, lw.in_proj_b, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_b), 0, q4_sw.GDN_NV, q4_sw.DIM, S, 0, .g13x);
                     try gq.compile(model.dev, &model.kmod, false);
                     break :blk gq;
                 };
@@ -112,14 +113,14 @@ pub fn getOrBuildChunkGraphs(model: anytype, bank: u1) !*AneChunkGraphs {
                 lg.gdn_post_gpu = blk: {
                     var gp_g = replay.AgxReplayGraph.init(model.allocator);
                     errdefer gp_g.deinit(model.dev);
-                    try gp_g.add(model.kernels.rmsnorm_gated, .{ w.GDN_NV, S, 1 }, .{
+                    try gp_g.add(model.kernels.rmsnorm_gated, .{ q4_sw.GDN_NV, S, 1 }, .{
                         .x_addr = model.dAddr(model.sl.gdn_y),
                         .z_addr = model.dAddr(model.sl.gdn_z),
                         .w_addr = lw.gdn_norm_w,
                         .out_addr = model.dAddr(model.sl.gdn_norm_out),
-                        .eps = w.RMS_EPS,
+                        .eps = q4_sw.RMS_EPS,
                     }, .g13x);
-                    try model.recordQmm8(&gp_g, lw.out_proj_gdn, model.dAddr(model.sl.gdn_norm_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), w.DIM, w.GDN_VAL_DIM, S, 4, .g13x);
+                    try model.recordQmm8(&gp_g, lw.out_proj_gdn, model.dAddr(model.sl.gdn_norm_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), q4_sw.DIM, q4_sw.GDN_VAL_DIM, S, 4, .g13x);
                     try model.recordHcMix(&gp_g, lw.mlp_hc, model.dAddr(model.sl.hyper), S);
                     try gp_g.compile(model.dev, &model.kmod, false);
                     break :blk gp_g;
@@ -132,9 +133,9 @@ pub fn getOrBuildChunkGraphs(model: anytype, bank: u1) !*AneChunkGraphs {
                 try model.recordMoeCombine(&gp, model.dAddr(model.sl.hyper), S);
                 try model.recordHcMix(&gp, lw.attn_hc, model.dAddr(model.sl.hyper), S);
                 if (!full_dense) {
-                    try model.recordQmm8(&gp, lw.q_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_qg), 0, w.ATTN_QG_DIM, w.DIM, S, 0, .none);
-                    try model.recordQmm8(&gp, lw.k_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_k), 0, w.ATTN_KV_DIM, w.DIM, S, 0, .none);
-                    try model.recordQmm8(&gp, lw.v_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_v), 0, w.ATTN_KV_DIM, w.DIM, S, 0, .g13x);
+                    try model.recordQmm8(&gp, lw.q_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_qg), 0, q4_sw.ATTN_QG_DIM, q4_sw.DIM, S, 0, .none);
+                    try model.recordQmm8(&gp, lw.k_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_k), 0, q4_sw.ATTN_KV_DIM, q4_sw.DIM, S, 0, .none);
+                    try model.recordQmm8(&gp, lw.v_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_v), 0, q4_sw.ATTN_KV_DIM, q4_sw.DIM, S, 0, .g13x);
                 }
                 try gp.compile(model.dev, &model.kmod, false);
                 break :blk gp;
@@ -143,9 +144,9 @@ pub fn getOrBuildChunkGraphs(model: anytype, bank: u1) !*AneChunkGraphs {
                 lg.attn_qkv_lo_gpu = blk: {
                     var gqkv = replay.AgxReplayGraph.init(model.allocator);
                     errdefer gqkv.deinit(model.dev);
-                    try model.recordQmm8(&gqkv, lw.q_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_qg), 0, w.ATTN_QG_DIM, w.DIM, HALF_S, 0, .none);
-                    try model.recordQmm8(&gqkv, lw.k_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_k), 0, w.ATTN_KV_DIM, w.DIM, S, 0, .none);
-                    try model.recordQmm8(&gqkv, lw.v_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_v), 0, w.ATTN_KV_DIM, w.DIM, S, 0, .g13x);
+                    try model.recordQmm8(&gqkv, lw.q_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_qg), 0, q4_sw.ATTN_QG_DIM, q4_sw.DIM, HALF_S, 0, .none);
+                    try model.recordQmm8(&gqkv, lw.k_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_k), 0, q4_sw.ATTN_KV_DIM, q4_sw.DIM, S, 0, .none);
+                    try model.recordQmm8(&gqkv, lw.v_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_v), 0, q4_sw.ATTN_KV_DIM, q4_sw.DIM, S, 0, .g13x);
                     try gqkv.compile(model.dev, &model.kmod, false);
                     break :blk gqkv;
                 };
@@ -153,7 +154,7 @@ pub fn getOrBuildChunkGraphs(model: anytype, bank: u1) !*AneChunkGraphs {
             lg.attn_post_gpu = blk: {
                 var gq = replay.AgxReplayGraph.init(model.allocator);
                 errdefer gq.deinit(model.dev);
-                try model.recordQmm8(&gq, lw.o_proj, model.dAddr(model.sl.attn_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), w.DIM, w.ATTN_Q_DIM, S, 4, .g13x);
+                try model.recordQmm8(&gq, lw.o_proj, model.dAddr(model.sl.attn_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), q4_sw.DIM, q4_sw.ATTN_Q_DIM, S, 4, .g13x);
                 try model.recordHcMix(&gq, lw.mlp_hc, model.dAddr(model.sl.hyper), S);
                 try gq.compile(model.dev, &model.kmod, false);
                 break :blk gq;
@@ -164,7 +165,7 @@ pub fn getOrBuildChunkGraphs(model: anytype, bank: u1) !*AneChunkGraphs {
                 const ac = model.attn_caches[lw.attn_slot];
                 const kv_base = model.attn_kv_buf.gpu_va;
                 try model.recordAttnQkRope(&gt0, kv_base, ac, model.dAddr(model.sl.attn_qg), model.dAddr(model.sl.attn_k), model.dAddr(model.sl.attn_v), lw.q_norm, lw.k_norm, model.dAddr(model.sl.attn_q), 0, S, 0);
-                try gt0.add(model.kernels.attn_flash_q8, .{ w.ATTN_NH, (S + 15) / 16, 1 }, .{
+                try gt0.add(model.kernels.attn_flash_q8, .{ q4_sw.ATTN_NH, (S + 15) / 16, 1 }, .{
                     .q_addr = model.dAddr(model.sl.attn_q),
                     .qg_addr = model.dAddr(model.sl.attn_qg),
                     .k_cache_addr = kv_base + ac.k_off,
@@ -174,10 +175,10 @@ pub fn getOrBuildChunkGraphs(model: anytype, bank: u1) !*AneChunkGraphs {
                     .out_addr = model.dAddr(model.sl.attn_out),
                     .pos0 = 0,
                     .max_ctx = model.max_ctx,
-                    .scale = 1.0 / @sqrt(@as(f32, w.ATTN_HD)),
+                    .scale = 1.0 / @sqrt(@as(f32, q4_sw.ATTN_HD)),
                     .S = S,
                 }, .g13x);
-                try model.recordQmm8(&gt0, lw.o_proj, model.dAddr(model.sl.attn_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), w.DIM, w.ATTN_Q_DIM, S, 4, .g13x);
+                try model.recordQmm8(&gt0, lw.o_proj, model.dAddr(model.sl.attn_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), q4_sw.DIM, q4_sw.ATTN_Q_DIM, S, 4, .g13x);
                 try model.recordHcMix(&gt0, lw.mlp_hc, model.dAddr(model.sl.hyper), S);
                 try gt0.compile(model.dev, &model.kmod, false);
                 break :blk gt0;
@@ -185,23 +186,23 @@ pub fn getOrBuildChunkGraphs(model: anytype, bank: u1) !*AneChunkGraphs {
         }
 
         // Routed 256-expert Q4 MoE + sh_expert_gate (overlaps Dual-ANE Shared Expert [0..511] 100%!)
-        try lg.moe_routed_gpu.add(model.kernels.moe_router_gemm, .{ w.NUM_EXPERTS / 32, (S + 63) / 64, 1 }, .{
+        try lg.moe_routed_gpu.add(model.kernels.moe_router_gemm, .{ q4_sw.NUM_EXPERTS / 32, (S + 63) / 64, 1 }, .{
             .x_addr = model.dAddr(model.sl.mixed),
             .w_addr = lw.router_w,
             .out_addr = model.dAddr(model.sl.router_logits),
-            .dim = w.DIM,
-            .num_experts = w.NUM_EXPERTS,
+            .dim = q4_sw.DIM,
+            .num_experts = q4_sw.NUM_EXPERTS,
             .S = S,
         }, .none);
-        try model.recordQmm8(&lg.moe_routed_gpu, lw.sh_expert_gate, model.dAddr(model.sl.mixed), model.dAddr(model.sl.sh_egate), 0, 1, w.DIM, S, 0, .g13x);
+        try model.recordQmm8(&lg.moe_routed_gpu, lw.sh_expert_gate, model.dAddr(model.sl.mixed), model.dAddr(model.sl.sh_egate), 0, 1, q4_sw.DIM, S, 0, .g13x);
         try lg.moe_routed_gpu.add(model.kernels.moe_router, .{ (S + 3) / 4, 1, 1 }, .{
             .x_addr = model.dAddr(model.sl.router_logits),
             .w_addr = 0,
             .idx_out_addr = model.dAddr(model.sl.top8_idx),
             .w_out_addr = model.dAddr(model.sl.top8_w),
             .dim = S,
-            .num_experts = w.NUM_EXPERTS,
-            .top_k = w.TOP_K,
+            .num_experts = q4_sw.NUM_EXPERTS,
+            .top_k = q4_sw.TOP_K,
             .phase = 1,
         }, .g13x);
         try model.recordRoutedMoePrefill(&lg.moe_routed_gpu, lw, S);
@@ -224,12 +225,12 @@ pub fn getOrBuildChunkGraphs(model: anytype, bank: u1) !*AneChunkGraphs {
     return cg;
 }
 
-fn runLazySeFallback(model: anytype, slot: *?replay.AgxReplayGraph, lw: w.LayerWeights) !void {
-    const S: u32 = w.MAX_BATCH;
+fn runLazySeFallback(model: anytype, slot: *?replay.AgxReplayGraph, lw: q4_sw.LayerWeights) !void {
+    const S: u32 = q4_sw.MAX_BATCH;
     if (slot.* == null) {
         var g = replay.AgxReplayGraph.init(model.allocator);
         errdefer g.deinit(model.dev);
-        try g.add(model.kernels.sh_gate_up_s2, .{ w.SHARED_INTER / 4, S / 2, 1 }, .{
+        try g.add(model.kernels.sh_gate_up_s2, .{ q4_sw.SHARED_INTER / 4, S / 2, 1 }, .{
             .x_addr = model.dAddr(model.sl.mixed),
             .gw_addr = lw.sh_gate.w,
             .gs_addr = lw.sh_gate.s,
@@ -238,10 +239,10 @@ fn runLazySeFallback(model: anytype, slot: *?replay.AgxReplayGraph, lw: w.LayerW
             .us_addr = lw.sh_up.s,
             .ub_addr = lw.sh_up.b,
             .out_addr = model.dAddr(model.sl.sh_mid),
-            .H = w.SHARED_INTER,
-            .K = w.DIM,
+            .H = q4_sw.SHARED_INTER,
+            .K = q4_sw.DIM,
         }, .g13x);
-        try model.recordQmm8(&g, lw.sh_down, model.dAddr(model.sl.sh_mid), model.dAddr(model.sl.sh_out), 0, w.DIM, w.SHARED_INTER, S, 0, .g13x);
+        try model.recordQmm8(&g, lw.sh_down, model.dAddr(model.sl.sh_mid), model.dAddr(model.sl.sh_out), 0, q4_sw.DIM, q4_sw.SHARED_INTER, S, 0, .g13x);
         try g.compile(model.dev, &model.kmod, false);
         slot.* = g;
     }
@@ -251,7 +252,7 @@ fn runLazySeFallback(model: anytype, slot: *?replay.AgxReplayGraph, lw: w.LayerW
 fn runLazyQmmFallback(
     model: anytype,
     slot: *?replay.AgxReplayGraph,
-    lin: w.QuantLinear,
+    lin: q4_sw.QuantLinear,
     x_addr: u64,
     y_addr: u64,
     M: u32,
@@ -277,7 +278,7 @@ pub fn runChunk512(
     is_first_mtp: bool,
     mtp_pos0: u32,
 ) !u32 {
-    const S: u32 = w.MAX_BATCH;
+    const S: u32 = q4_sw.MAX_BATCH;
     const HALF_S: u32 = S / 2;
     const rig = model.ane_rig.?;
     const full_dense = (rig.mode == .full_dense);
@@ -290,7 +291,7 @@ pub fn runChunk512(
     const attn_qg_ptr: [*]u16 = @ptrCast(@alignCast(sc_base + @as(usize, @intCast(model.sl.attn_qg))));
     const sh_out_ptr: [*]u16 = @ptrCast(@alignCast(sc_base + @as(usize, @intCast(model.sl.sh_out))));
 
-    for (0..w.NUM_LAYERS) |l| {
+    for (0..q4_sw.NUM_LAYERS) |l| {
         const lw = model.layers[l];
         const lg = &cg.layers[l];
 
@@ -301,14 +302,14 @@ pub fn runChunk512(
                 const qkv_ok = rig.isUsable() and (if (rig.runLinear256Hi8K(false, lw.gdn_slot, mixed_ptr, gdn_qkv_ptr)) true else |_| false);
                 _ = try lg.gdn_qkv_lo_gpu.?.wait(model.dev, t_qkv, PREFILL_TIMEOUT_NS);
                 if (!qkv_ok) {
-                    try runLazyQmmFallback(model, &lg.gdn_qkv_hi_fb, lw.in_proj_qkv, model.dAddr(model.sl.mixed) + @as(u64, HALF_S) * w.DIM * 2, model.dAddr(model.sl.gdn_qkv) + @as(u64, HALF_S) * w.GDN_CONV_DIM * 2, w.GDN_CONV_DIM, w.DIM, HALF_S);
+                    try runLazyQmmFallback(model, &lg.gdn_qkv_hi_fb, lw.in_proj_qkv, model.dAddr(model.sl.mixed) + @as(u64, HALF_S) * q4_sw.DIM * 2, model.dAddr(model.sl.gdn_qkv) + @as(u64, HALF_S) * q4_sw.GDN_CONV_DIM * 2, q4_sw.GDN_CONV_DIM, q4_sw.DIM, HALF_S);
                 }
 
                 const t_core = try lg.gdn_core_gpu.?.submitAsync(model.dev);
                 const z_ok = rig.isUsable() and (if (rig.runGdnZ512(lw.gdn_slot, mixed_ptr, gdn_z_ptr)) true else |_| false);
                 _ = try lg.gdn_core_gpu.?.wait(model.dev, t_core, PREFILL_TIMEOUT_NS);
                 if (!z_ok) {
-                    try runLazyQmmFallback(model, &lg.gdn_z_fb, lw.in_proj_z, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_z), w.GDN_VAL_DIM, w.DIM, S);
+                    try runLazyQmmFallback(model, &lg.gdn_z_fb, lw.in_proj_z, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_z), q4_sw.GDN_VAL_DIM, q4_sw.DIM, S);
                 }
 
                 _ = try lg.gdn_post_gpu.?.submitAndWait(model.dev, PREFILL_TIMEOUT_NS);
@@ -320,7 +321,7 @@ pub fn runChunk512(
                 const qg_ok = rig.isUsable() and (if (rig.runLinear256Hi8K(true, lw.attn_slot, mixed_ptr, attn_qg_ptr)) true else |_| false);
                 _ = try lg.attn_qkv_lo_gpu.?.wait(model.dev, t_qg, PREFILL_TIMEOUT_NS);
                 if (!qg_ok) {
-                    try runLazyQmmFallback(model, &lg.attn_q_hi_fb, lw.q_proj, model.dAddr(model.sl.mixed) + @as(u64, HALF_S) * w.DIM * 2, model.dAddr(model.sl.attn_qg) + @as(u64, HALF_S) * w.ATTN_QG_DIM * 2, w.ATTN_QG_DIM, w.DIM, HALF_S);
+                    try runLazyQmmFallback(model, &lg.attn_q_hi_fb, lw.q_proj, model.dAddr(model.sl.mixed) + @as(u64, HALF_S) * q4_sw.DIM * 2, model.dAddr(model.sl.attn_qg) + @as(u64, HALF_S) * q4_sw.ATTN_QG_DIM * 2, q4_sw.ATTN_QG_DIM, q4_sw.DIM, HALF_S);
                 }
             }
             if (pos0 == 0) {

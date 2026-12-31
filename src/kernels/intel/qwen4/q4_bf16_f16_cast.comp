@@ -1,0 +1,85 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "../../glsl/qwen4/q4_common.glsl"
+
+// Zero-CPU-touch PRIME dma-buf BF16 <-> FP16 cast kernel for Xe3 <-> Intel NPU 5 handoff.
+// Each thread processes 4 x 16-bit elements (64 bits = uvec2) using native packHalf2x16 / unpackHalf2x16.
+// Dispatch: (ceil(count / 1024), 1, 1), local_size_x = 256 (SIMD32, 0 spill).
+//
+// mode 0: src (bf16[count]) -> dst (f16[count]), sets flag[0] = 1 if any element is non-finite or |v| >= 32768.0
+// mode 1: src (f16[count])  -> dst (bf16[count]), sets flag[0] = 1 if any element is non-finite or |v| >= 65000.0
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2BufWO {
+    uvec2 v[];
+};
+
+layout(push_constant) uniform Params {
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint64_t flag_addr;
+    uint count;
+    uint mode;
+} p;
+
+void main() {
+    uint idx4 = gl_GlobalInvocationID.x;
+    uint base = idx4 * 4u;
+    bool bad = false;
+
+    if (base + 4u <= p.count) {
+        uvec2 in_v = Uvec2BufRO(p.src_addr).v[idx4];
+        if (p.mode == 0u) {
+            float f0 = uintBitsToFloat((in_v.x & 0xFFFFu) << 16u);
+            float f1 = uintBitsToFloat(in_v.x & 0xFFFF0000u);
+            float f2 = uintBitsToFloat((in_v.y & 0xFFFFu) << 16u);
+            float f3 = uintBitsToFloat(in_v.y & 0xFFFF0000u);
+
+            bad = isnan(f0) || isinf(f0) || abs(f0) >= 32768.0
+               || isnan(f1) || isinf(f1) || abs(f1) >= 32768.0
+               || isnan(f2) || isinf(f2) || abs(f2) >= 32768.0
+               || isnan(f3) || isinf(f3) || abs(f3) >= 32768.0;
+
+            uint h01 = packHalf2x16(vec2(clamp(f0, -65504.0, 65504.0), clamp(f1, -65504.0, 65504.0)));
+            uint h23 = packHalf2x16(vec2(clamp(f2, -65504.0, 65504.0), clamp(f3, -65504.0, 65504.0)));
+            Uvec2BufWO(p.dst_addr).v[idx4] = uvec2(h01, h23);
+        } else {
+            vec2 v01 = unpackHalf2x16(in_v.x);
+            vec2 v23 = unpackHalf2x16(in_v.y);
+
+            bad = isnan(v01.x) || isinf(v01.x) || abs(v01.x) >= 65000.0
+               || isnan(v01.y) || isinf(v01.y) || abs(v01.y) >= 65000.0
+               || isnan(v23.x) || isinf(v23.x) || abs(v23.x) >= 65000.0
+               || isnan(v23.y) || isinf(v23.y) || abs(v23.y) >= 65000.0;
+
+            uint b0 = uint(f32_to_bf16(v01.x));
+            uint b1 = uint(f32_to_bf16(v01.y));
+            uint b2 = uint(f32_to_bf16(v23.x));
+            uint b3 = uint(f32_to_bf16(v23.y));
+            Uvec2BufWO(p.dst_addr).v[idx4] = uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+        }
+    } else if (base < p.count) {
+        U16BufRO s = U16BufRO(p.src_addr);
+        U16BufWO d = U16BufWO(p.dst_addr);
+        for (uint i = base; i < p.count; ++i) {
+            if (p.mode == 0u) {
+                float f = bf16_to_f32(s.v[i]);
+                if (isnan(f) || isinf(f) || abs(f) >= 32768.0) bad = true;
+                uint h = packHalf2x16(vec2(clamp(f, -65504.0, 65504.0), 0.0));
+                d.v[i] = uint16_t(h & 0xFFFFu);
+            } else {
+                vec2 v = unpackHalf2x16(uint(s.v[i]));
+                if (isnan(v.x) || isinf(v.x) || abs(v.x) >= 65000.0) bad = true;
+                d.v[i] = f32_to_bf16(v.x);
+            }
+        }
+    }
+
+    if (p.flag_addr != 0ul && subgroupAny(bad)) {
+        if (subgroupElect()) {
+            UintBufWO(p.flag_addr).v[0] = 1u;
+        }
+    }
+}

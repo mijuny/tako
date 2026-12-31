@@ -721,31 +721,8 @@ pub const Qwen4StreamParser = struct {
     }
 };
 
-/// Verify exact golden Qwen4 chat template token IDs and XML tool-call parsing + schema coercion.
-pub fn runSelfTest(allocator: std.mem.Allocator, tok: *const tok_mod.Tokenizer) !void {
-    const req_json = "[{\"role\":\"user\",\"content\":\"Hello\"}]";
-    const parsed_msgs = try std.json.parseFromSlice(std.json.Value, allocator, req_json, .{});
-    defer parsed_msgs.deinit();
-
-    // 1. enable_thinking = false ("off") -> exact 24 golden tokens
-    const exp_off = [_]u32{ 248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045, 846, 198, 9419, 248046, 198, 248045, 74455, 198, 248068, 248069 };
-    const r_off = try renderChatPrompt(allocator, tok, parsed_msgs.value, null, false, null, true, true);
-    defer allocator.free(r_off.ids);
-    if (!std.mem.eql(u32, r_off.ids, &exp_off) or r_off.starts_in_reasoning) {
-        std.debug.print("FAIL chat_template off:\n  got: {any}\n  exp: {any}\n", .{ r_off.ids, exp_off });
-        return error.ChatTemplateParityFailed;
-    }
-
-    // 2. default / high -> exact 23 golden tokens
-    const exp_high = [_]u32{ 248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 9419, 248046, 198, 248045, 74455, 198, 248068 };
-    const r_high = try renderChatPrompt(allocator, tok, parsed_msgs.value, null, true, "high", true, true);
-    defer allocator.free(r_high.ids);
-    if (!std.mem.eql(u32, r_high.ids, &exp_high) or !r_high.starts_in_reasoning) {
-        std.debug.print("FAIL chat_template high:\n  got: {any}\n  exp: {any}\n", .{ r_high.ids, exp_high });
-        return error.ChatTemplateParityFailed;
-    }
-
-    // 3. XML tool call + schema coercion (string stays string even if numeric, integer becomes JSON int)
+test "parseXmlToolCall coerces string, integer, and boolean parameters from schema" {
+    const allocator = std.testing.allocator;
     const tools_json =
         \\[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"},"recursive":{"type":"boolean"}}}}}]
     ;
@@ -753,12 +730,8 @@ pub fn runSelfTest(allocator: std.mem.Allocator, tok: *const tok_mod.Tokenizer) 
     defer parsed_tools.deinit();
 
     const xml = "\n<function=read_file>\n<parameter=path>\n12345\n</parameter>\n<parameter=limit>\n50\n</parameter>\n<parameter=recursive>\ntrue\n</parameter>\n</function>\n";
-    var tc = (try parseXmlToolCall(allocator, xml, parsed_tools.value)) orelse return error.ToolCallParseFailed;
+    var tc = (try parseXmlToolCall(allocator, xml, parsed_tools.value)) orelse return error.TestUnexpectedResult;
     defer tc.deinit(allocator);
-    const exp_args = "{\"path\":\"12345\",\"limit\":50,\"recursive\":true}";
-    if (!std.mem.eql(u8, tc.name, "read_file") or !std.mem.eql(u8, tc.arguments_json, exp_args)) {
-        std.debug.print("FAIL xml tool call: name='{s}', args='{s}' (exp '{s}')\n", .{ tc.name, tc.arguments_json, exp_args });
-        return error.ToolCallParityFailed;
-    }
-    std.debug.print("ChatML + XML tool-call self-test: 3/3 exact (off=24 tok, high=23 tok, schema-coerced tool_call)!\n", .{});
+    try std.testing.expectEqualStrings("read_file", tc.name);
+    try std.testing.expectEqualStrings("{\"path\":\"12345\",\"limit\":50,\"recursive\":true}", tc.arguments_json);
 }

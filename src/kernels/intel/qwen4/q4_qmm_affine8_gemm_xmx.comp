@@ -1,0 +1,217 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "../../glsl/qwen4/q4_common.glsl"
+
+// Pure-BDA Intel Xe3 XMX Hardware (8x16x16 BF16->FP32, sg=32)
+// Tiled 8-bit Affine GEMM: BM=64, BN=64, BK=64, 4 subgroups (local_size_x = 128).
+// - BK=64 matches affine group_size (1 scale/bias load per step, 2x fewer barriers vs BK=32!).
+// - Zero-unpack, zero-transpose uvec4 sX[64, 72] loaded via ColumnMajor coopMatLoad!
+// - 1-cycle hardware bfloat16_t sW dequant with bias-free +0x8000u rounding.
+// - Total SLM = 22.0 KiB (< 24 KiB -> 2 WGs/Xe-core in 48 KiB SLM!).
+// Dispatch: (ceil(M / 64), ceil(S / 64), split_k), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;      // bf16 [S, K]
+    uint64_t w_addr;      // uint32 [M, K/4] (16 x uint8 per uvec4)
+    uint64_t s_addr;      // bf16 [M, K/group_size]
+    uint64_t b_addr;      // bf16 [M, K/group_size]
+    uint64_t y_addr;      // bf16 or f32 [S, M] (or hyper [S, 4, M] when out_mode==4)
+    uint64_t extra_addr;  // f32 [S, 4] hc_inject (out_mode==4) OR f32 [split_k, S, M] partials (gl_NumWorkGroups.z > 1)
+    uint M;
+    uint K;
+    uint group_size;      // 64 or 128
+    uint S;
+    uint out_mode;        // 0=bf16, 1=f32, 2=bf16(silu(v*0.25)), 3=f32(2*sig(v*0.25)), 4=fuse hc_inject
+} p;
+
+const uint SW_V4 = 9u; // 72 bf16 [M=64, K=64] row-major (128-bit uvec4 SLM stores, 9.0 KiB)
+const uint SX_V4 = 9u; // 72 bf16 [S=64, K=64] row-major, ColumnMajor matB (9.0 KiB)
+
+shared uvec4 sW[64 * SW_V4]; // 9.0 KiB
+shared uvec4 sX[64 * SX_V4]; // 9.0 KiB
+shared float sOut[4 * 256];  // 4.0 KiB -> 22.0 KiB total (< 24 KiB!)
+
+uint pack_bf16x2_fast(float a, float b) {
+    return ((floatBitsToUint(a) + 0x8000u) >> 16u) | ((floatBitsToUint(b) + 0x8000u) & 0xFFFF0000u);
+}
+
+uvec4 unpack_u8_8_v4(uint w0, uint w1, float sc, float bi) {
+    return uvec4(
+        pack_bf16x2_fast(fma(float((w0 >>  0u) & 0xFFu), sc, bi), fma(float((w0 >>  8u) & 0xFFu), sc, bi)),
+        pack_bf16x2_fast(fma(float((w0 >> 16u) & 0xFFu), sc, bi), fma(float((w0 >> 24u) & 0xFFu), sc, bi)),
+        pack_bf16x2_fast(fma(float((w1 >>  0u) & 0xFFu), sc, bi), fma(float((w1 >>  8u) & 0xFFu), sc, bi)),
+        pack_bf16x2_fast(fma(float((w1 >> 16u) & 0xFFu), sc, bi), fma(float((w1 >> 24u) & 0xFFu), sc, bi))
+    );
+}
+
+void store_val(uint s_idx, uint m_idx, float val) {
+    if (s_idx >= p.S || m_idx >= p.M) return;
+    uint out_idx = s_idx * p.M + m_idx;
+    if (gl_NumWorkGroups.z > 1u) {
+        F32BufWO(p.extra_addr).v[gl_WorkGroupID.z * (p.S * p.M) + out_idx] = val;
+        return;
+    }
+    if (p.out_mode == 0u) {
+        U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(val);
+    } else if (p.out_mode == 1u) {
+        F32BufWO(p.y_addr).v[out_idx] = val;
+    } else if (p.out_mode == 2u) {
+        float v = bf16_to_f32(f32_to_bf16(val)) * 0.25;
+        U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(v / (1.0 + exp(-v)));
+    } else if (p.out_mode == 3u) {
+        float v = bf16_to_f32(f32_to_bf16(val)) * 0.25;
+        F32BufWO(p.y_addr).v[out_idx] = 2.0 / (1.0 + exp(-v));
+    } else {
+        float xv = bf16_to_f32(f32_to_bf16(val));
+        F32BufRO inj = F32BufRO(p.extra_addr);
+        U16BufRW hyp = U16BufRW(p.y_addr);
+        uint hb = s_idx * (4u * p.M) + m_idx;
+        for (uint c = 0u; c < 4u; ++c) {
+            float hv = bf16_to_f32(hyp.v[hb + c * p.M]);
+            hyp.v[hb + c * p.M] = f32_to_bf16(fma(xv, inj.v[s_idx * 4u + c], hv));
+        }
+    }
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint s0 = gl_WorkGroupID.y * 64u;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint v4_per_row = p.K >> 3u;
+    uint w_v4_per_row = p.K >> 4u;
+    uint g_shift = (p.group_size == 128u) ? 4u : 3u;
+    uint groups_per_row = v4_per_row >> g_shift;
+
+    uint sk_count = gl_NumWorkGroups.z;
+    uint v4_chunk = v4_per_row / sk_count;
+    uint vi_start = gl_WorkGroupID.z * v4_chunk;
+    uint vi_end = vi_start + v4_chunk;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
+    U16BufRO s_buf = U16BufRO(p.s_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+
+    uint row_l = tid >> 1u;   // 0..63
+    uint half_k = tid & 1u;   // 0..1 (32 elements = 4 uvec4 of X, 2 uvec4 of W)
+
+    uint gs_row = s0 + row_l;
+    bool valid_s = (gs_row < p.S);
+    uint x_row_base = gs_row * v4_per_row;
+    uint sx_base = row_l * SX_V4 + half_k * 4u;
+
+    uint gm_row = m0 + row_l;
+    bool valid_m = (gm_row < p.M);
+    uint w_row_base = gm_row * w_v4_per_row;
+    uint g_row_base = gm_row * groups_per_row;
+    uint sw_base = row_l * SW_V4 + half_k * 4u;
+
+    uint sg_m = (sg >> 1u) * 32u;
+    uint sg_s = (sg & 1u) * 32u;
+
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> c00a =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> c00b =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> c01a =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> c01b =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> c10a =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> c10b =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> c11a =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> c11b =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint vi0 = vi_start; vi0 < vi_end; vi0 += 8u) {
+        uint vi = vi0 + half_k * 4u;
+        if (valid_s) {
+            sX[sx_base + 0u] = x_v4.v[x_row_base + vi + 0u];
+            sX[sx_base + 1u] = x_v4.v[x_row_base + vi + 1u];
+            sX[sx_base + 2u] = x_v4.v[x_row_base + vi + 2u];
+            sX[sx_base + 3u] = x_v4.v[x_row_base + vi + 3u];
+        } else {
+            sX[sx_base + 0u] = uvec4(0u);
+            sX[sx_base + 1u] = uvec4(0u);
+            sX[sx_base + 2u] = uvec4(0u);
+            sX[sx_base + 3u] = uvec4(0u);
+        }
+
+        if (valid_m) {
+            uint g = vi0 >> g_shift;
+            float sc = bf16_to_f32(s_buf.v[g_row_base + g]);
+            float bi = bf16_to_f32(b_buf.v[g_row_base + g]);
+            uint wi = w_row_base + (vi >> 1u);
+            uvec4 w0 = w_v4.v[wi + 0u];
+            uvec4 w1 = w_v4.v[wi + 1u];
+            sW[sw_base + 0u] = unpack_u8_8_v4(w0.x, w0.y, sc, bi);
+            sW[sw_base + 1u] = unpack_u8_8_v4(w0.z, w0.w, sc, bi);
+            sW[sw_base + 2u] = unpack_u8_8_v4(w1.x, w1.y, sc, bi);
+            sW[sw_base + 3u] = unpack_u8_8_v4(w1.z, w1.w, sc, bi);
+        } else {
+            sW[sw_base + 0u] = uvec4(0u);
+            sW[sw_base + 1u] = uvec4(0u);
+            sW[sw_base + 2u] = uvec4(0u);
+            sW[sw_base + 3u] = uvec4(0u);
+        }
+        barrier();
+
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> matA0a;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> matA0b;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> matA1a;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> matA1b;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB1;
+
+        for (uint ks = 0u; ks < 4u; ++ks) {
+            uint kv4 = ks << 1u;
+            coopMatLoad(matA0a, sW, (sg_m +  0u) * SW_V4 + kv4, SW_V4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matA0b, sW, (sg_m +  8u) * SW_V4 + kv4, SW_V4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matA1a, sW, (sg_m + 16u) * SW_V4 + kv4, SW_V4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matA1b, sW, (sg_m + 24u) * SW_V4 + kv4, SW_V4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matB0,  sX, (sg_s +  0u) * SX_V4 + kv4, SX_V4, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(matB1,  sX, (sg_s + 16u) * SX_V4 + kv4, SX_V4, gl_CooperativeMatrixLayoutColumnMajor);
+            c00a = coopMatMulAdd(matA0a, matB0, c00a);
+            c00b = coopMatMulAdd(matA0b, matB0, c00b);
+            c01a = coopMatMulAdd(matA0a, matB1, c01a);
+            c01b = coopMatMulAdd(matA0b, matB1, c01b);
+            c10a = coopMatMulAdd(matA1a, matB0, c10a);
+            c10b = coopMatMulAdd(matA1b, matB0, c10b);
+            c11a = coopMatMulAdd(matA1a, matB1, c11a);
+            c11b = coopMatMulAdd(matA1b, matB1, c11b);
+        }
+
+        barrier();
+    }
+
+    uint out_base = sg * 256u;
+    uint mm = lane & 15u;
+    uint ss0 = lane >> 4u;
+#define SG_BARRIER() controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease)
+
+#define DUMP_TILE(ACCA, ACCB, MOFF, SOFF) { \
+        coopMatStore((ACCA), sOut, out_base,        16u, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore((ACCB), sOut, out_base + 128u, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        SG_BARRIER(); \
+        for (uint i = 0u; i < 8u; ++i) { \
+            uint ss = ss0 + i * 2u; \
+            store_val(s0 + sg_s + (SOFF) + ss, m0 + sg_m + (MOFF) + mm, sOut[out_base + mm * 16u + ss]); \
+        } \
+        SG_BARRIER(); \
+    }
+    DUMP_TILE(c00a, c00b,  0u,  0u)
+    DUMP_TILE(c01a, c01b,  0u, 16u)
+    DUMP_TILE(c10a, c10b, 16u,  0u)
+    DUMP_TILE(c11a, c11b, 16u, 16u)
+#undef DUMP_TILE
+}

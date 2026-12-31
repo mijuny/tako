@@ -456,16 +456,6 @@ pub fn buildFilteredDistFromCands(
     return dist;
 }
 
-pub fn sampleBf16(
-    logits_bf16: []const u16,
-    cfg: SampleConfig,
-    rng: *std.Random.Xoshiro256,
-    seen_counts: ?*const std.AutoHashMapUnmanaged(u32, u32),
-) u32 {
-    const dist = buildFilteredDist(logits_bf16, cfg, seen_counts);
-    return dist.sample(rng);
-}
-
 /// Exact Leviathan/Chen residual resampling when a draft token is rejected:
 /// samples from `norm(max(0, p_target - q_draft))`!
 pub fn sampleResidual(p_target: *const FilteredDist, q_draft: *const FilteredDist, rng: *std.Random.Xoshiro256) u32 {

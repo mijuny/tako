@@ -1,7 +1,7 @@
 # `tako` Architecture & Status for Qwen4-35B-A3B and Mistral 5 Nano 95B-A7B
 
 > **Repository:** `tako` (evolved from the bare-metal `feat/nano` worktree)
-> **v0.7.0** includes modular model backends and a shared speculative decode loop.
+> **v0.8.0** includes modular NVIDIA, AMD, Apple Silicon (AGX + Dual-ANE), and Intel Panther Lake (Arc Xe3 + NPU 5 + Hybrid CPU) backends, unified speculative decoding, and a lean 79.3K-line zero-libc codebase.
 > **Scope** covers Qwen4-35B-A3B on NVIDIA RTX (`sm_86`, `sm_120`), AMD RDNA 4 (`gfx1200`) and Apple AGX (`G13X`), plus Mistral 5 Nano 95B-A7B on NVIDIA and Apple. Both Apple engines support optional Dual-ANE prefill.
 
 ---

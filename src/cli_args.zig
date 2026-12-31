@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const hal = @import("hal/device.zig");
+const hal = @import("hal/nv/device.zig");
 const tokenizer = @import("tokenizer.zig");
 const chat_template = @import("chat_template.zig");
 

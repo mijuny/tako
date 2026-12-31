@@ -136,8 +136,6 @@ pub const AgxKernelModule = struct {
 pub const BarrierKind = enum {
     none,
     g13x,
-    full,
-    usc_only,
 };
 
 const PendingOp = struct {
@@ -224,23 +222,6 @@ pub const AgxReplayGraph = struct {
         barrier_after: BarrierKind,
     ) !void {
         try self.addDispatch(kern.raw, grid_groups, std.mem.asBytes(&args), barrier_after);
-    }
-
-    /// Convenience typed wrapper around `addDispatch` accepting an `extern struct` value directly.
-    pub fn dispatch(
-        self: *AgxReplayGraph,
-        kern: LoadedKernel,
-        grid_groups: [3]u32,
-        args: anytype,
-        barrier_after: BarrierKind,
-    ) !void {
-        comptime {
-            const ti = @typeInfo(@TypeOf(args));
-            if (ti != .@"struct" or ti.@"struct".layout != .@"extern") {
-                @compileError("AgxReplayGraph.dispatch requires an extern struct args value");
-            }
-        }
-        try self.addDispatch(kern, grid_groups, std.mem.asBytes(&args), barrier_after);
     }
 
     /// Record a direct compute dispatch with an immutable argument struct copy.
@@ -335,8 +316,6 @@ pub const AgxReplayGraph = struct {
         switch (self.leading_barrier) {
             .none => {},
             .g13x => try cb.emitBarrierG13X(),
-            .full => try cb.emitBarrierFull(),
-            .usc_only => try cb.emitBarrierUsc(),
         }
 
         for (self.ops.items, 0..) |op, idx| {
@@ -389,8 +368,6 @@ pub const AgxReplayGraph = struct {
             switch (op.barrier_after) {
                 .none => {},
                 .g13x => try cb.emitBarrierG13X(),
-                .full => try cb.emitBarrierFull(),
-                .usc_only => try cb.emitBarrierUsc(),
             }
         }
         try cb.emitTerminate();

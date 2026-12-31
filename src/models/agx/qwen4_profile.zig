@@ -3,8 +3,9 @@
 const std = @import("std");
 const agx_dev = @import("../../hal/apple/agx_device.zig");
 const replay = @import("../../hal/apple/replay.zig");
-const q4_abi = @import("../../kernels/apple/qwen4_abi.zig");
+const q4_glsl = @import("../../kernels/glsl/qwen4_abi.zig");
 const w = @import("qwen4_weights.zig");
+const q4_sw = @import("../paged_kv/qwen4_weights.zig");
 const q4_ane_graph = @import("qwen4_ane.zig");
 
 const PREFILL_TIMEOUT_NS: u64 = 180 * std.time.ns_per_s;
@@ -23,6 +24,12 @@ fn compileAndTime(model: anytype, g: *replay.AgxReplayGraph, iters: usize) !f64 
 
 pub fn run(model: anytype) !void {
     if (model.max_ctx < 66) return error.ContextFull;
+    model.live_kv_blocks.clear();
+    model.live_mtp_blocks.clear();
+    defer {
+        model.live_kv_blocks.clear();
+        model.live_mtp_blocks.clear();
+    }
     const seed_toks = [_]u32{ 100, 200, 300, 400 };
     _ = try model.prefillForMtp(&seed_toks);
 
@@ -38,23 +45,23 @@ pub fn run(model: anytype) !void {
             try model.recordHcMix(&gs[@intFromEnum(GIdx.hc)], lw.mlp_hc, model.dAddr(model.sl.hyper), S);
             if (!lw.is_full_attn) {
                 const gc = model.gdn_caches[lw.gdn_slot];
-                try model.recordQmm8(&gs[@intFromEnum(GIdx.gdn_in)], lw.in_proj_qkv, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_qkv), 0, w.GDN_CONV_DIM, w.DIM, S, 0, .none);
-                try model.recordQmm8(&gs[@intFromEnum(GIdx.gdn_in)], lw.in_proj_z, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_z), 0, w.GDN_VAL_DIM, w.DIM, S, 0, .none);
-                try model.recordQmm8(&gs[@intFromEnum(GIdx.gdn_in)], lw.in_proj_a, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_a), 0, w.GDN_NV, w.DIM, S, 0, .none);
-                try model.recordQmm8(&gs[@intFromEnum(GIdx.gdn_in)], lw.in_proj_b, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_b), 0, w.GDN_NV, w.DIM, S, 0, .g13x);
+                try model.recordQmm8(&gs[@intFromEnum(GIdx.gdn_in)], lw.in_proj_qkv, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_qkv), 0, q4_sw.GDN_CONV_DIM, q4_sw.DIM, S, 0, .none);
+                try model.recordQmm8(&gs[@intFromEnum(GIdx.gdn_in)], lw.in_proj_z, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_z), 0, q4_sw.GDN_VAL_DIM, q4_sw.DIM, S, 0, .none);
+                try model.recordQmm8(&gs[@intFromEnum(GIdx.gdn_in)], lw.in_proj_a, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_a), 0, q4_sw.GDN_NV, q4_sw.DIM, S, 0, .none);
+                try model.recordQmm8(&gs[@intFromEnum(GIdx.gdn_in)], lw.in_proj_b, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_b), 0, q4_sw.GDN_NV, q4_sw.DIM, S, 0, .g13x);
 
                 try gs[@intFromEnum(GIdx.gdn_cd)].add(model.kernels.gdn_conv, .{ 64, 1, 1 }, .{
                     .x_addr = model.dAddr(model.sl.gdn_qkv),
                     .state_addr = model.gdnAddr(gc.conv_off),
                     .w_addr = lw.gdn_conv_w,
                     .out_addr = model.dAddr(model.sl.gdn_qkv_silu),
-                    .C = w.GDN_CONV_DIM,
-                    .key_dim = w.GDN_KEY_DIM,
+                    .C = q4_sw.GDN_CONV_DIM,
+                    .key_dim = q4_sw.GDN_KEY_DIM,
                     .S = S,
-                    .eps = w.RMS_EPS,
+                    .eps = q4_sw.RMS_EPS,
                     .mode = 2,
                 }, .g13x);
-                try gs[@intFromEnum(GIdx.gdn_cd)].add(model.kernels.gdn_delta, .{ w.GDN_DV / 16, w.GDN_NV, 1 }, .{
+                try gs[@intFromEnum(GIdx.gdn_cd)].add(model.kernels.gdn_delta, .{ q4_sw.GDN_DV / 16, q4_sw.GDN_NV, 1 }, .{
                     .qkv_addr = model.dAddr(model.sl.gdn_qkv_silu),
                     .a_addr = model.dAddr(model.sl.gdn_a),
                     .b_addr = model.dAddr(model.sl.gdn_b),
@@ -69,17 +76,17 @@ pub fn run(model: anytype) !void {
                     .sync_addr = model.dAddr(model.sl.gdn_sync),
                     .S = S,
                     .flags = 7,
-                    .eps = w.RMS_EPS,
+                    .eps = q4_sw.RMS_EPS,
                 }, .g13x);
-                try model.recordQmm8(&gs[@intFromEnum(GIdx.gdn_out)], lw.out_proj_gdn, model.dAddr(model.sl.gdn_norm_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), w.DIM, w.GDN_VAL_DIM, S, 4, .g13x);
+                try model.recordQmm8(&gs[@intFromEnum(GIdx.gdn_out)], lw.out_proj_gdn, model.dAddr(model.sl.gdn_norm_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), q4_sw.DIM, q4_sw.GDN_VAL_DIM, S, 4, .g13x);
             } else {
                 const ac = model.attn_caches[lw.attn_slot];
                 const kv_base = model.attn_kv_buf.gpu_va;
-                try model.recordQmm8(&gs[@intFromEnum(GIdx.attn_qkv)], lw.q_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_qg), 0, w.ATTN_QG_DIM, w.DIM, S, 0, .none);
-                try model.recordQmm8(&gs[@intFromEnum(GIdx.attn_qkv)], lw.k_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_k), 0, w.ATTN_KV_DIM, w.DIM, S, 0, .none);
-                try model.recordQmm8(&gs[@intFromEnum(GIdx.attn_qkv)], lw.v_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_v), 0, w.ATTN_KV_DIM, w.DIM, S, 0, .g13x);
+                try model.recordQmm8(&gs[@intFromEnum(GIdx.attn_qkv)], lw.q_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_qg), 0, q4_sw.ATTN_QG_DIM, q4_sw.DIM, S, 0, .none);
+                try model.recordQmm8(&gs[@intFromEnum(GIdx.attn_qkv)], lw.k_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_k), 0, q4_sw.ATTN_KV_DIM, q4_sw.DIM, S, 0, .none);
+                try model.recordQmm8(&gs[@intFromEnum(GIdx.attn_qkv)], lw.v_proj, model.dAddr(model.sl.mixed), model.dAddr(model.sl.attn_v), 0, q4_sw.ATTN_KV_DIM, q4_sw.DIM, S, 0, .g13x);
                 try model.recordAttnQkRope(&gs[@intFromEnum(GIdx.attn_qkv)], kv_base, ac, model.dAddr(model.sl.attn_qg), model.dAddr(model.sl.attn_k), model.dAddr(model.sl.attn_v), lw.q_norm, lw.k_norm, model.dAddr(model.sl.attn_q), 64, S, 0);
-                try model.recordQmm8(&gs[@intFromEnum(GIdx.attn_qkv)], lw.o_proj, model.dAddr(model.sl.attn_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), w.DIM, w.ATTN_Q_DIM, S, 4, .g13x);
+                try model.recordQmm8(&gs[@intFromEnum(GIdx.attn_qkv)], lw.o_proj, model.dAddr(model.sl.attn_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), q4_sw.DIM, q4_sw.ATTN_Q_DIM, S, 4, .g13x);
 
                 try model.recordAttnSdpaOrFlash(&gs[@intFromEnum(GIdx.sdpa0)], kv_base, ac, model.dAddr(model.sl.attn_q), model.dAddr(model.sl.attn_qg), model.dAddr(model.sl.attn_out), 64, S, 0, 0);
                 if (model.max_ctx > 52000) {
@@ -87,16 +94,16 @@ pub fn run(model: anytype) !void {
                 }
             }
             const gsh = &gs[@intFromEnum(GIdx.moe_sh)];
-            try gsh.add(model.kernels.moe_router, .{ w.NUM_EXPERTS / 4, if (S == 2) 1 else S, 1 }, .{
+            try gsh.add(model.kernels.moe_router, .{ q4_sw.NUM_EXPERTS / 4, if (S == 2) 1 else S, 1 }, .{
                 .x_addr = model.dAddr(model.sl.mixed),
                 .w_addr = lw.router_w,
                 .idx_out_addr = model.dAddr(model.sl.router_logits),
-                .dim = w.DIM,
-                .num_experts = w.NUM_EXPERTS,
-                .top_k = w.TOP_K,
+                .dim = q4_sw.DIM,
+                .num_experts = q4_sw.NUM_EXPERTS,
+                .top_k = q4_sw.TOP_K,
                 .phase = if (S == 2) 2 else 0,
             }, .none);
-            const sh_args: q4_abi.ShGateUpArgs = .{
+            const sh_args: q4_glsl.ShGateUpArgs = .{
                 .x_addr = model.dAddr(model.sl.mixed),
                 .gw_addr = lw.sh_gate.w,
                 .gs_addr = lw.sh_gate.s,
@@ -105,25 +112,25 @@ pub fn run(model: anytype) !void {
                 .us_addr = lw.sh_up.s,
                 .ub_addr = lw.sh_up.b,
                 .out_addr = model.dAddr(model.sl.sh_mid),
-                .H = w.SHARED_INTER,
-                .K = w.DIM,
+                .H = q4_sw.SHARED_INTER,
+                .K = q4_sw.DIM,
             };
-            if (S == 2) try gsh.add(model.kernels.sh_gate_up_s2, .{ w.SHARED_INTER / 4, 1, 1 }, sh_args, .none) else try gsh.add(model.kernels.sh_gate_up, .{ w.SHARED_INTER / 4, 1, 1 }, sh_args, .none);
-            try model.recordQmm8(gsh, lw.sh_expert_gate, model.dAddr(model.sl.mixed), model.dAddr(model.sl.sh_egate), 0, 1, w.DIM, S, 0, .g13x);
+            if (S == 2) try gsh.add(model.kernels.sh_gate_up_s2, .{ q4_sw.SHARED_INTER / 4, 1, 1 }, sh_args, .none) else try gsh.add(model.kernels.sh_gate_up, .{ q4_sw.SHARED_INTER / 4, 1, 1 }, sh_args, .none);
+            try model.recordQmm8(gsh, lw.sh_expert_gate, model.dAddr(model.sl.mixed), model.dAddr(model.sl.sh_egate), 0, 1, q4_sw.DIM, S, 0, .g13x);
             try gsh.add(model.kernels.moe_router, .{ 1, 1, 1 }, .{
                 .x_addr = model.dAddr(model.sl.router_logits),
                 .w_addr = 0,
                 .idx_out_addr = model.dAddr(model.sl.top8_idx),
                 .w_out_addr = model.dAddr(model.sl.top8_w),
                 .dim = S,
-                .num_experts = w.NUM_EXPERTS,
-                .top_k = w.TOP_K,
+                .num_experts = q4_sw.NUM_EXPERTS,
+                .top_k = q4_sw.TOP_K,
                 .phase = 1,
             }, .none);
-            try model.recordQmm8(gsh, lw.sh_down, model.dAddr(model.sl.sh_mid), model.dAddr(model.sl.sh_out), 0, w.DIM, w.SHARED_INTER, S, 0, .g13x);
+            try model.recordQmm8(gsh, lw.sh_down, model.dAddr(model.sl.sh_mid), model.dAddr(model.sl.sh_out), 0, q4_sw.DIM, q4_sw.SHARED_INTER, S, 0, .g13x);
 
             if (S == 2) {
-                try gs[@intFromEnum(GIdx.moe_gu)].add(model.kernels.moe_gate_up_s2, .{ w.MOE_INTER / 4, 16, 1 }, .{
+                try gs[@intFromEnum(GIdx.moe_gu)].add(model.kernels.moe_gate_up_s2, .{ q4_sw.MOE_INTER / 4, 16, 1 }, .{
                     .x_addr = model.dAddr(model.sl.mixed),
                     .gw_addr = lw.exp_gate.w,
                     .gs_addr = lw.exp_gate.s,
@@ -133,14 +140,14 @@ pub fn run(model: anytype) !void {
                     .ub_addr = lw.exp_up.b,
                     .idx_addr = model.dAddr(model.sl.top8_idx),
                     .out_addr = model.dAddr(model.sl.moe_mid),
-                    .H = w.MOE_INTER,
-                    .K = w.DIM,
-                    .top_k = w.TOP_K,
+                    .H = q4_sw.MOE_INTER,
+                    .K = q4_sw.DIM,
+                    .top_k = q4_sw.TOP_K,
                     .group_size = 64,
                     .S = 2,
                 }, .g13x);
             } else {
-                try gs[@intFromEnum(GIdx.moe_gu)].add(model.kernels.moe_gate_up, .{ w.MOE_INTER / 4, w.TOP_K, 1 }, .{
+                try gs[@intFromEnum(GIdx.moe_gu)].add(model.kernels.moe_gate_up, .{ q4_sw.MOE_INTER / 4, q4_sw.TOP_K, 1 }, .{
                     .x_addr = model.dAddr(model.sl.mixed),
                     .gw_addr = lw.exp_gate.w,
                     .gs_addr = lw.exp_gate.s,
@@ -150,13 +157,13 @@ pub fn run(model: anytype) !void {
                     .ub_addr = lw.exp_up.b,
                     .idx_addr = model.dAddr(model.sl.top8_idx),
                     .out_addr = model.dAddr(model.sl.moe_mid),
-                    .H = w.MOE_INTER,
-                    .K = w.DIM,
-                    .top_k = w.TOP_K,
+                    .H = q4_sw.MOE_INTER,
+                    .K = q4_sw.DIM,
+                    .top_k = q4_sw.TOP_K,
                     .group_size = 64,
                 }, .g13x);
             }
-            try gs[@intFromEnum(GIdx.moe_dn)].add(model.kernels.moe_down_fused, .{ w.DIM / 4, S, 1 }, .{
+            try gs[@intFromEnum(GIdx.moe_dn)].add(model.kernels.moe_down_fused, .{ q4_sw.DIM / 4, S, 1 }, .{
                 .mid_addr = model.dAddr(model.sl.moe_mid),
                 .w_addr = lw.exp_down.w,
                 .s_addr = lw.exp_down.s,
@@ -167,18 +174,18 @@ pub fn run(model: anytype) !void {
                 .sh_egate_addr = model.dAddr(model.sl.sh_egate),
                 .hc_inject_addr = model.dAddr(model.sl.hc_inject),
                 .hyper_addr = model.dAddr(model.sl.hyper),
-                .M = w.DIM,
-                .K = w.MOE_INTER,
+                .M = q4_sw.DIM,
+                .K = q4_sw.MOE_INTER,
             }, .g13x);
         }
-        try gs[@intFromEnum(GIdx.head)].add(if (S == 2) model.kernels.qmm_affine6_s2 else model.kernels.qmm_affine6, .{ (w.VOCAB + 3) / 4, 1, 1 }, .{
+        try gs[@intFromEnum(GIdx.head)].add(if (S == 2) model.kernels.qmm_affine6_s2 else model.kernels.qmm_affine6, .{ (q4_sw.VOCAB + 3) / 4, 1, 1 }, .{
             .x_addr = model.dAddr(model.sl.mixed),
             .w_addr = model.lm_head.w,
             .s_addr = model.lm_head.s,
             .b_addr = model.lm_head.b,
             .y_addr = model.dAddr(model.sl.logits_bf16),
-            .M = w.VOCAB,
-            .K = w.DIM,
+            .M = q4_sw.VOCAB,
+            .K = q4_sw.DIM,
             .group_size = model.lm_head.group_size,
             .S = S,
         }, .g13x);
@@ -207,11 +214,11 @@ pub fn run(model: anytype) !void {
 
             const k_stride: u32 = (model.max_ctx + 31) & ~@as(u32, 31);
             const max_tiles: u32 = (model.max_ctx + 127) / 128;
-            const scale: f32 = 1.0 / @sqrt(@as(f32, w.ATTN_HD));
+            const scale: f32 = 1.0 / @sqrt(@as(f32, q4_sw.ATTN_HD));
             for (model.layers) |lw| {
                 if (!lw.is_full_attn) continue;
                 const ac = model.attn_caches[lw.attn_slot];
-                try g_sc.add(model.kernels.attn_sdpa_q8, .{ w.ATTN_NKV, S, nsp }, .{
+                try g_sc.add(model.kernels.attn_sdpa_q8, .{ q4_sw.ATTN_NKV, S, nsp }, .{
                     .q_addr = model.dAddr(model.sl.attn_q),
                     .qg_addr = model.dAddr(model.sl.attn_qg),
                     .k_cache_addr = kv_base + ac.k_off,
@@ -227,7 +234,7 @@ pub fn run(model: anytype) !void {
                     .phase = 1,
                     .s_total = S,
                 }, .g13x);
-                try g_sc.add(model.kernels.attn_sdpa_q8, .{ w.ATTN_NH, S, 1 }, .{
+                try g_sc.add(model.kernels.attn_sdpa_q8, .{ q4_sw.ATTN_NH, S, 1 }, .{
                     .q_addr = model.dAddr(model.sl.attn_q),
                     .qg_addr = model.dAddr(model.sl.attn_qg),
                     .k_cache_addr = kv_base + ac.k_off,
@@ -244,7 +251,7 @@ pub fn run(model: anytype) !void {
                     .s_total = S,
                 }, .g13x);
 
-                try g_dec[0].add(model.kernels.attn_qk_dec, .{ (51200 + S + 127) / 128, w.ATTN_NKV, 1 }, .{
+                try g_dec[0].add(model.kernels.attn_qk_dec, .{ (51200 + S + 127) / 128, q4_sw.ATTN_NKV, 1 }, .{
                     .q_addr = model.dAddr(model.sl.attn_q),
                     .k_cache_addr = kv_base + ac.k_off,
                     .k_scale_addr = kv_base + ac.ks_off,
@@ -257,7 +264,7 @@ pub fn run(model: anytype) !void {
                     .max_tiles = max_tiles,
                     .scale = scale,
                 }, .g13x);
-                try g_dec[1].add(model.kernels.attn_softmax_dec, .{ S * 8, w.ATTN_NKV, 16 }, .{
+                try g_dec[1].add(model.kernels.attn_softmax_dec, .{ S * 8, q4_sw.ATTN_NKV, 16 }, .{
                     .scores_addr = model.dAddr(model.sl.attn_scores),
                     .tile_max_addr = model.dAddr(model.sl.attn_o_acc),
                     .v_scale_addr = kv_base + ac.vs_off,
@@ -270,7 +277,7 @@ pub fn run(model: anytype) !void {
                     .max_tiles = max_tiles,
                     .sm_splits = 16,
                 }, .g13x);
-                try g_dec[2].add(model.kernels.attn_pv_dec, .{ 1, w.ATTN_NKV, 72 }, .{
+                try g_dec[2].add(model.kernels.attn_pv_dec, .{ 1, q4_sw.ATTN_NKV, 72 }, .{
                     .p_addr = model.dAddr(model.sl.attn_p),
                     .v_cache_addr = kv_base + ac.v_off,
                     .qg_addr = model.dAddr(model.sl.attn_qg),
@@ -285,7 +292,7 @@ pub fn run(model: anytype) !void {
                     .sm_splits = 16,
                     .phase = 0,
                 }, .g13x);
-                try g_dec[3].add(model.kernels.attn_pv_dec, .{ w.ATTN_NH, S, 1 }, .{
+                try g_dec[3].add(model.kernels.attn_pv_dec, .{ q4_sw.ATTN_NH, S, 1 }, .{
                     .p_addr = model.dAddr(model.sl.attn_p),
                     .v_cache_addr = kv_base + ac.v_off,
                     .qg_addr = model.dAddr(model.sl.attn_qg),
@@ -322,7 +329,7 @@ pub fn run(model: anytype) !void {
     }
 
     std.debug.print("\n=== QWEN4 AGX PREFILL S=512 BREAKDOWN ===\n", .{});
-    const S: u32 = w.MAX_BATCH;
+    const S: u32 = q4_sw.MAX_BATCH;
     if (model.ane_rig) |rig| {
         const cg = try q4_ane_graph.getOrBuildChunkGraphs(model, 0);
         const full_dense = (rig.mode == .full_dense);
@@ -337,7 +344,7 @@ pub fn run(model: anytype) !void {
         var t_apre: f64 = 0;
         var t_apost: f64 = 0;
         var t_moe: f64 = 0;
-        for (0..w.NUM_LAYERS) |l| {
+        for (0..q4_sw.NUM_LAYERS) |l| {
             const lw = model.layers[l];
             const lg = &cg.layers[l];
             if (!lw.is_full_attn) {
@@ -425,29 +432,29 @@ pub fn run(model: anytype) !void {
         for (&sub) |*g| g.* = replay.AgxReplayGraph.init(model.allocator);
         defer for (&sub) |*g| g.deinit(model.dev);
 
-        try sub[0].add(model.kernels.hc_fuse, .{ w.HC_COUNT, S, 1 }, .{ .a_addr = model.dAddr(model.sl.hyper), .b_addr = lw0.attn_hc.hc_norm, .c_addr = model.dAddr(model.sl.hc_normed), .dim = w.DIM, .lowrank = w.HC_LOWRANK, .eps = w.RMS_EPS, .mode = 0 }, .g13x);
-        try model.recordQmm8(&sub[1], lw0.attn_hc.down, model.dAddr(model.sl.hc_normed), model.dAddr(model.sl.hc_down), 0, w.HC_LOWRANK, w.HC_DIM, S, 2, .g13x);
-        try model.recordQmm8(&sub[2], lw0.attn_hc.inject, model.dAddr(model.sl.hc_normed), model.dAddr(model.sl.hc_inject), 0, w.HC_COUNT, w.HC_DIM, S, 3, .g13x);
-        try sub[3].add(model.kernels.hc_up_gemm, .{ (w.DIM + 63) / 64, (S + 63) / 64, 1 }, .{ .down_act_addr = model.dAddr(model.sl.hc_down), .up_w_addr = lw0.attn_hc.up.w, .up_s_addr = lw0.attn_hc.up.s, .up_b_addr = lw0.attn_hc.up.b, .normed_addr = model.dAddr(model.sl.hc_normed), .mixed_addr = model.dAddr(model.sl.mixed), .dim = w.DIM, .S = S, .eps = w.RMS_EPS }, .g13x);
+        try sub[0].add(model.kernels.hc_fuse, .{ q4_sw.HC_COUNT, S, 1 }, .{ .a_addr = model.dAddr(model.sl.hyper), .b_addr = lw0.attn_hc.hc_norm, .c_addr = model.dAddr(model.sl.hc_normed), .dim = q4_sw.DIM, .lowrank = q4_sw.HC_LOWRANK, .eps = q4_sw.RMS_EPS, .mode = 0 }, .g13x);
+        try model.recordQmm8(&sub[1], lw0.attn_hc.down, model.dAddr(model.sl.hc_normed), model.dAddr(model.sl.hc_down), 0, q4_sw.HC_LOWRANK, q4_sw.HC_DIM, S, 2, .g13x);
+        try model.recordQmm8(&sub[2], lw0.attn_hc.inject, model.dAddr(model.sl.hc_normed), model.dAddr(model.sl.hc_inject), 0, q4_sw.HC_COUNT, q4_sw.HC_DIM, S, 3, .g13x);
+        try sub[3].add(model.kernels.hc_up_gemm, .{ (q4_sw.DIM + 63) / 64, (S + 63) / 64, 1 }, .{ .down_act_addr = model.dAddr(model.sl.hc_down), .up_w_addr = lw0.attn_hc.up.w, .up_s_addr = lw0.attn_hc.up.s, .up_b_addr = lw0.attn_hc.up.b, .normed_addr = model.dAddr(model.sl.hc_normed), .mixed_addr = model.dAddr(model.sl.mixed), .dim = q4_sw.DIM, .S = S, .eps = q4_sw.RMS_EPS }, .g13x);
 
-        const max_tiles: u32 = w.NUM_EXPERTS + (S * w.TOP_K) / 32;
-        try sub[4].add(model.kernels.moe_router_gemm, .{ w.NUM_EXPERTS / 32, (S + 63) / 64, 1 }, .{ .x_addr = model.dAddr(model.sl.mixed), .w_addr = lw0.router_w, .out_addr = model.dAddr(model.sl.router_logits), .dim = w.DIM, .num_experts = w.NUM_EXPERTS, .S = S }, .none);
-        try model.recordQmm8(&sub[4], lw0.sh_expert_gate, model.dAddr(model.sl.mixed), model.dAddr(model.sl.sh_egate), 0, 1, w.DIM, S, 0, .g13x);
-        try sub[4].add(model.kernels.moe_router, .{ (S + 3) / 4, 1, 1 }, .{ .x_addr = model.dAddr(model.sl.router_logits), .w_addr = 0, .idx_out_addr = model.dAddr(model.sl.top8_idx), .w_out_addr = model.dAddr(model.sl.top8_w), .dim = S, .num_experts = w.NUM_EXPERTS, .top_k = w.TOP_K, .phase = 1 }, .g13x);
-        try sub[4].add(model.kernels.moe_group, .{ 1, 1, 1 }, .{ .idx_addr = model.dAddr(model.sl.top8_idx), .tile_expert_addr = model.dAddr(model.sl.tile_expert), .tile_count_addr = model.dAddr(model.sl.tile_count), .tile_sk_addr = model.dAddr(model.sl.tile_sk), .num_tiles_addr = model.dAddr(model.sl.num_tiles), .total_pairs = S * w.TOP_K, .max_tiles = max_tiles }, .g13x);
-        try sub[5].add(model.kernels.moe_gate_up_gemm, .{ w.MOE_INTER / 64, max_tiles, 1 }, .{ .x_addr = model.dAddr(model.sl.mixed), .gw_addr = lw0.exp_gate.w, .gs_addr = lw0.exp_gate.s, .gb_addr = lw0.exp_gate.b, .uw_addr = lw0.exp_up.w, .us_addr = lw0.exp_up.s, .ub_addr = lw0.exp_up.b, .tile_expert_addr = model.dAddr(model.sl.tile_expert), .tile_count_addr = model.dAddr(model.sl.tile_count), .tile_sk_addr = model.dAddr(model.sl.tile_sk), .num_tiles_addr = model.dAddr(model.sl.num_tiles), .out_addr = model.dAddr(model.sl.moe_mid), .H = w.MOE_INTER, .K = w.DIM }, .g13x);
-        try sub[6].add(model.kernels.moe_down_gemm, .{ w.DIM / 128, max_tiles, 1 }, .{ .mid_addr = model.dAddr(model.sl.moe_mid), .w_addr = lw0.exp_down.w, .s_addr = lw0.exp_down.s, .b_addr = lw0.exp_down.b, .tile_expert_addr = model.dAddr(model.sl.tile_expert), .tile_count_addr = model.dAddr(model.sl.tile_count), .tile_sk_addr = model.dAddr(model.sl.tile_sk), .num_tiles_addr = model.dAddr(model.sl.num_tiles), .out_addr = model.dAddr(model.sl.moe_down_tmp), .M = w.DIM, .K = w.MOE_INTER }, .g13x);
+        const max_tiles: u32 = q4_sw.NUM_EXPERTS + (S * q4_sw.TOP_K) / 32;
+        try sub[4].add(model.kernels.moe_router_gemm, .{ q4_sw.NUM_EXPERTS / 32, (S + 63) / 64, 1 }, .{ .x_addr = model.dAddr(model.sl.mixed), .w_addr = lw0.router_w, .out_addr = model.dAddr(model.sl.router_logits), .dim = q4_sw.DIM, .num_experts = q4_sw.NUM_EXPERTS, .S = S }, .none);
+        try model.recordQmm8(&sub[4], lw0.sh_expert_gate, model.dAddr(model.sl.mixed), model.dAddr(model.sl.sh_egate), 0, 1, q4_sw.DIM, S, 0, .g13x);
+        try sub[4].add(model.kernels.moe_router, .{ (S + 3) / 4, 1, 1 }, .{ .x_addr = model.dAddr(model.sl.router_logits), .w_addr = 0, .idx_out_addr = model.dAddr(model.sl.top8_idx), .w_out_addr = model.dAddr(model.sl.top8_w), .dim = S, .num_experts = q4_sw.NUM_EXPERTS, .top_k = q4_sw.TOP_K, .phase = 1 }, .g13x);
+        try sub[4].add(model.kernels.moe_group, .{ 1, 1, 1 }, .{ .idx_addr = model.dAddr(model.sl.top8_idx), .tile_expert_addr = model.dAddr(model.sl.tile_expert), .tile_count_addr = model.dAddr(model.sl.tile_count), .tile_sk_addr = model.dAddr(model.sl.tile_sk), .num_tiles_addr = model.dAddr(model.sl.num_tiles), .total_pairs = S * q4_sw.TOP_K, .max_tiles = max_tiles }, .g13x);
+        try sub[5].add(model.kernels.moe_gate_up_gemm, .{ q4_sw.MOE_INTER / 64, max_tiles, 1 }, .{ .x_addr = model.dAddr(model.sl.mixed), .gw_addr = lw0.exp_gate.w, .gs_addr = lw0.exp_gate.s, .gb_addr = lw0.exp_gate.b, .uw_addr = lw0.exp_up.w, .us_addr = lw0.exp_up.s, .ub_addr = lw0.exp_up.b, .tile_expert_addr = model.dAddr(model.sl.tile_expert), .tile_count_addr = model.dAddr(model.sl.tile_count), .tile_sk_addr = model.dAddr(model.sl.tile_sk), .num_tiles_addr = model.dAddr(model.sl.num_tiles), .out_addr = model.dAddr(model.sl.moe_mid), .H = q4_sw.MOE_INTER, .K = q4_sw.DIM }, .g13x);
+        try sub[6].add(model.kernels.moe_down_gemm, .{ q4_sw.DIM / 128, max_tiles, 1 }, .{ .mid_addr = model.dAddr(model.sl.moe_mid), .w_addr = lw0.exp_down.w, .s_addr = lw0.exp_down.s, .b_addr = lw0.exp_down.b, .tile_expert_addr = model.dAddr(model.sl.tile_expert), .tile_count_addr = model.dAddr(model.sl.tile_count), .tile_sk_addr = model.dAddr(model.sl.tile_sk), .num_tiles_addr = model.dAddr(model.sl.num_tiles), .out_addr = model.dAddr(model.sl.moe_down_tmp), .M = q4_sw.DIM, .K = q4_sw.MOE_INTER }, .g13x);
 
         try model.recordHcMix(&sub[7], lw0.attn_hc, model.dAddr(model.sl.hyper), S);
         try model.recordHcMix(&sub[7], lw0.mlp_hc, model.dAddr(model.sl.hyper), S);
-        try model.recordQmm8(&sub[8], lw0.in_proj_qkv, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_qkv), 0, w.GDN_CONV_DIM, w.DIM, S, 0, .none);
-        try model.recordQmm8(&sub[8], lw0.in_proj_z, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_z), 0, w.GDN_VAL_DIM, w.DIM, S, 0, .none);
-        try model.recordQmm8(&sub[8], lw0.in_proj_a, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_a), 0, w.GDN_NV, w.DIM, S, 0, .none);
-        try model.recordQmm8(&sub[8], lw0.in_proj_b, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_b), 0, w.GDN_NV, w.DIM, S, 0, .g13x);
-        try model.recordQmm8(&sub[8], lw0.out_proj_gdn, model.dAddr(model.sl.gdn_norm_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), w.DIM, w.GDN_VAL_DIM, S, 4, .g13x);
-        try sub[9].add(model.kernels.gdn_conv, .{ 64, (S + 7) / 8, 1 }, .{ .x_addr = model.dAddr(model.sl.gdn_qkv), .state_addr = model.gdnAddr(gc0.conv_off), .w_addr = lw0.gdn_conv_w, .out_addr = model.dAddr(model.sl.gdn_qkv_silu), .C = w.GDN_CONV_DIM, .key_dim = w.GDN_KEY_DIM, .S = S, .eps = w.RMS_EPS, .mode = 3 }, .g13x);
-        try sub[10].add(model.kernels.gdn_wy_prep, .{ (S + 15) / 16, w.GDN_NV, 1 }, .{ .qkv_addr = model.dAddr(model.sl.gdn_qkv_silu), .a_addr = model.dAddr(model.sl.gdn_a), .b_addr = model.dAddr(model.sl.gdn_b), .A_log_addr = lw0.gdn_A_log, .dt_bias_addr = lw0.gdn_dt_bias, .wy_addr = model.dAddr(model.sl.gdn_wy), .S = S }, .g13x);
-        try sub[11].add(model.kernels.gdn_chunk, .{ w.GDN_DV / 16, w.GDN_NV, 1 }, .{ .qkv_addr = model.dAddr(model.sl.gdn_qkv_silu), .wy_addr = model.dAddr(model.sl.gdn_wy), .state_addr = model.gdnStateAddr(gc0, 0), .state_out_addr = model.gdnStateAddr(gc0, 0), .y_addr = model.dAddr(model.sl.gdn_y), .S = S, .flags = 3 }, .g13x);
+        try model.recordQmm8(&sub[8], lw0.in_proj_qkv, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_qkv), 0, q4_sw.GDN_CONV_DIM, q4_sw.DIM, S, 0, .none);
+        try model.recordQmm8(&sub[8], lw0.in_proj_z, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_z), 0, q4_sw.GDN_VAL_DIM, q4_sw.DIM, S, 0, .none);
+        try model.recordQmm8(&sub[8], lw0.in_proj_a, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_a), 0, q4_sw.GDN_NV, q4_sw.DIM, S, 0, .none);
+        try model.recordQmm8(&sub[8], lw0.in_proj_b, model.dAddr(model.sl.mixed), model.dAddr(model.sl.gdn_b), 0, q4_sw.GDN_NV, q4_sw.DIM, S, 0, .g13x);
+        try model.recordQmm8(&sub[8], lw0.out_proj_gdn, model.dAddr(model.sl.gdn_norm_out), model.dAddr(model.sl.hyper), model.dAddr(model.sl.hc_inject), q4_sw.DIM, q4_sw.GDN_VAL_DIM, S, 4, .g13x);
+        try sub[9].add(model.kernels.gdn_conv, .{ 64, (S + 7) / 8, 1 }, .{ .x_addr = model.dAddr(model.sl.gdn_qkv), .state_addr = model.gdnAddr(gc0.conv_off), .w_addr = lw0.gdn_conv_w, .out_addr = model.dAddr(model.sl.gdn_qkv_silu), .C = q4_sw.GDN_CONV_DIM, .key_dim = q4_sw.GDN_KEY_DIM, .S = S, .eps = q4_sw.RMS_EPS, .mode = 3 }, .g13x);
+        try sub[10].add(model.kernels.gdn_wy_prep, .{ (S + 15) / 16, q4_sw.GDN_NV, 1 }, .{ .qkv_addr = model.dAddr(model.sl.gdn_qkv_silu), .a_addr = model.dAddr(model.sl.gdn_a), .b_addr = model.dAddr(model.sl.gdn_b), .A_log_addr = lw0.gdn_A_log, .dt_bias_addr = lw0.gdn_dt_bias, .wy_addr = model.dAddr(model.sl.gdn_wy), .S = S }, .g13x);
+        try sub[11].add(model.kernels.gdn_chunk, .{ q4_sw.GDN_DV / 16, q4_sw.GDN_NV, 1 }, .{ .qkv_addr = model.dAddr(model.sl.gdn_qkv_silu), .wy_addr = model.dAddr(model.sl.gdn_wy), .state_addr = model.gdnStateAddr(gc0, 0), .state_out_addr = model.gdnStateAddr(gc0, 0), .y_addr = model.dAddr(model.sl.gdn_y), .S = S, .flags = 3 }, .g13x);
 
         _ = try timeGraph(model.dev, &cg.layers[0].moe_routed_gpu, 3);
         var ts: [12]f64 = undefined;
@@ -459,7 +466,7 @@ pub fn run(model: anytype) !void {
 
     const kv_base = model.attn_kv_buf.gpu_va;
     const ac = model.attn_caches[0];
-    const scale: f32 = 1.0 / @sqrt(@as(f32, w.ATTN_HD));
+    const scale: f32 = 1.0 / @sqrt(@as(f32, q4_sw.ATTN_HD));
     for ([_]u32{ 0, 20480, 51200 }) |p0| {
         if (p0 + S > model.max_ctx) continue;
         const total_keys: u32 = p0 + S;
@@ -471,16 +478,16 @@ pub fn run(model: anytype) !void {
         const tc0 = agx_dev.clockMonotonicNs();
         var ks: u32 = 0;
         while (ks < total_keys) {
-            const kl = @min(w.ATTN_K_SUPER, total_keys - ks);
-            try ag[0].add(model.kernels.attn_qk_gemm, .{ (kl + 63) / 64, (q_rows_total + 127) / 128, w.ATTN_NKV }, .{ .q_addr = model.dAddr(model.sl.attn_q), .k_cache_addr = kv_base + ac.k_off, .k_scale_addr = kv_base + ac.ks_off, .scores_addr = model.dAddr(model.sl.attn_scores), .pos0 = p0, .max_ctx = model.max_ctx, .S = S, .k_start = ks, .k_len = kl, .k_stride = w.ATTN_K_SUPER, .scale = scale }, .g13x);
-            try ag[1].add(model.kernels.attn_softmax, .{ (q_rows_total + 7) / 8, w.ATTN_NKV, 1 }, .{ .scores_addr = model.dAddr(model.sl.attn_scores), .v_scale_addr = kv_base + ac.vs_off, .p_addr = model.dAddr(model.sl.attn_p), .ml_addr = model.dAddr(model.sl.attn_ml), .alpha_addr = model.dAddr(model.sl.attn_alpha), .pos0 = p0, .max_ctx = model.max_ctx, .S = S, .k_start = ks, .k_len = kl, .k_stride = w.ATTN_K_SUPER }, .g13x);
-            try ag[2].add(model.kernels.attn_pv_gemm, .{ w.ATTN_HD / 64, (q_rows_total + 127) / 128, w.ATTN_NKV }, .{ .p_addr = model.dAddr(model.sl.attn_p), .v_cache_addr = kv_base + ac.v_off, .qg_addr = model.dAddr(model.sl.attn_qg), .o_acc_addr = model.dAddr(model.sl.attn_o_acc), .ml_addr = model.dAddr(model.sl.attn_ml), .alpha_addr = model.dAddr(model.sl.attn_alpha), .out_addr = model.dAddr(model.sl.attn_out), .pos0 = p0, .max_ctx = model.max_ctx, .S = S, .k_start = ks, .k_len = kl, .k_stride = w.ATTN_K_SUPER, .is_last = if (ks + kl >= total_keys) 1 else 0 }, .g13x);
+            const kl = @min(q4_sw.ATTN_K_SUPER, total_keys - ks);
+            try ag[0].add(model.kernels.attn_qk_gemm, .{ (kl + 63) / 64, (q_rows_total + 127) / 128, q4_sw.ATTN_NKV }, .{ .q_addr = model.dAddr(model.sl.attn_q), .k_cache_addr = kv_base + ac.k_off, .k_scale_addr = kv_base + ac.ks_off, .scores_addr = model.dAddr(model.sl.attn_scores), .pos0 = p0, .max_ctx = model.max_ctx, .S = S, .k_start = ks, .k_len = kl, .k_stride = q4_sw.ATTN_K_SUPER, .scale = scale }, .g13x);
+            try ag[1].add(model.kernels.attn_softmax, .{ (q_rows_total + 7) / 8, q4_sw.ATTN_NKV, 1 }, .{ .scores_addr = model.dAddr(model.sl.attn_scores), .v_scale_addr = kv_base + ac.vs_off, .p_addr = model.dAddr(model.sl.attn_p), .ml_addr = model.dAddr(model.sl.attn_ml), .alpha_addr = model.dAddr(model.sl.attn_alpha), .pos0 = p0, .max_ctx = model.max_ctx, .S = S, .k_start = ks, .k_len = kl, .k_stride = q4_sw.ATTN_K_SUPER }, .g13x);
+            try ag[2].add(model.kernels.attn_pv_gemm, .{ q4_sw.ATTN_HD / 64, (q_rows_total + 127) / 128, q4_sw.ATTN_NKV }, .{ .p_addr = model.dAddr(model.sl.attn_p), .v_cache_addr = kv_base + ac.v_off, .qg_addr = model.dAddr(model.sl.attn_qg), .o_acc_addr = model.dAddr(model.sl.attn_o_acc), .ml_addr = model.dAddr(model.sl.attn_ml), .alpha_addr = model.dAddr(model.sl.attn_alpha), .out_addr = model.dAddr(model.sl.attn_out), .pos0 = p0, .max_ctx = model.max_ctx, .S = S, .k_start = ks, .k_len = kl, .k_stride = q4_sw.ATTN_K_SUPER, .is_last = if (ks + kl >= total_keys) 1 else 0 }, .g13x);
             ks += kl;
         }
         for (0..3) |i| try ag[i].compile(model.dev, &model.kmod, false);
         const t_compile_10l = @as(f64, @floatFromInt(agx_dev.clockMonotonicNs() - tc0)) / 1e6 * 10.0;
 
-        try ag[3].add(model.kernels.attn_flash_q8, .{ w.ATTN_NH, (S + 15) / 16, 1 }, .{ .q_addr = model.dAddr(model.sl.attn_q), .qg_addr = model.dAddr(model.sl.attn_qg), .k_cache_addr = kv_base + ac.k_off, .v_cache_addr = kv_base + ac.v_off, .k_scale_addr = kv_base + ac.ks_off, .v_scale_addr = kv_base + ac.vs_off, .out_addr = model.dAddr(model.sl.attn_out), .pos0 = p0, .max_ctx = model.max_ctx, .scale = scale, .S = S }, .g13x);
+        try ag[3].add(model.kernels.attn_flash_q8, .{ q4_sw.ATTN_NH, (S + 15) / 16, 1 }, .{ .q_addr = model.dAddr(model.sl.attn_q), .qg_addr = model.dAddr(model.sl.attn_qg), .k_cache_addr = kv_base + ac.k_off, .v_cache_addr = kv_base + ac.v_off, .k_scale_addr = kv_base + ac.ks_off, .v_scale_addr = kv_base + ac.vs_off, .out_addr = model.dAddr(model.sl.attn_out), .pos0 = p0, .max_ctx = model.max_ctx, .scale = scale, .S = S }, .g13x);
         try ag[3].compile(model.dev, &model.kmod, false);
 
         var ta: [4]f64 = undefined;

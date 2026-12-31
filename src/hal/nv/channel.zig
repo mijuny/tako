@@ -8,8 +8,8 @@ const abi = @import("abi.zig");
 const rm = @import("rm.zig");
 const uvm = @import("uvm.zig");
 const memory = @import("memory.zig");
-const buffer = @import("../buffer.zig");
-const completion = @import("../completion.zig");
+const buffer = @import("buffer.zig");
+const completion = @import("completion.zig");
 
 pub const ChannelError = error{
     InvalidChannelConfig,

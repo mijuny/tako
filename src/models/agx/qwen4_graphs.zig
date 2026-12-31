@@ -2,62 +2,51 @@
 
 const std = @import("std");
 const replay = @import("../../hal/apple/replay.zig");
-const q4_abi = @import("../../kernels/apple/qwen4_abi.zig");
-const q4_w = @import("qwen4_weights.zig");
+const q4_glsl = @import("../../kernels/glsl/qwen4_abi.zig");
+const q4_sw = @import("../paged_kv/qwen4_weights.zig");
+const shared_g = @import("../paged_kv/qwen4_graphs.zig");
 const q4_mod = @import("../qwen4_agx.zig");
 
 const Qwen4Agx = q4_mod.Qwen4Agx;
 const bucketNumSplits = Qwen4Agx.bucketNumSplits;
 const GdnCacheEntry = q4_mod.GdnCacheEntry;
 const AttnCacheEntry = q4_mod.AttnCacheEntry;
-const QuantLinear = q4_w.QuantLinear;
-const HcWeights = q4_w.HcWeights;
-const LayerWeights = q4_w.LayerWeights;
-const MtpWeights = q4_w.MtpWeights;
+const QuantLinear = q4_sw.QuantLinear;
+const HcWeights = q4_sw.HcWeights;
+const LayerWeights = q4_sw.LayerWeights;
+const MtpWeights = q4_sw.MtpWeights;
 
-const DIM = q4_w.DIM;
-const HC_COUNT = q4_w.HC_COUNT;
-const HC_DIM = q4_w.HC_DIM;
-const HC_LOWRANK = q4_w.HC_LOWRANK;
-const NUM_LAYERS = q4_w.NUM_LAYERS;
-const GDN_NK = q4_w.GDN_NK;
-const GDN_NV = q4_w.GDN_NV;
-const GDN_DK = q4_w.GDN_DK;
-const GDN_DV = q4_w.GDN_DV;
-const GDN_KEY_DIM = q4_w.GDN_KEY_DIM;
-const GDN_VAL_DIM = q4_w.GDN_VAL_DIM;
-const GDN_CONV_DIM = q4_w.GDN_CONV_DIM;
-const ATTN_NH = q4_w.ATTN_NH;
-const ATTN_NKV = q4_w.ATTN_NKV;
-const ATTN_HD = q4_w.ATTN_HD;
-const ATTN_Q_DIM = q4_w.ATTN_Q_DIM;
-const ATTN_QG_DIM = q4_w.ATTN_QG_DIM;
-const ATTN_KV_DIM = q4_w.ATTN_KV_DIM;
-const NUM_EXPERTS = q4_w.NUM_EXPERTS;
-const TOP_K = q4_w.TOP_K;
-const MOE_INTER = q4_w.MOE_INTER;
-const SHARED_INTER = q4_w.SHARED_INTER;
-const VOCAB = q4_w.VOCAB;
-const RMS_EPS = q4_w.RMS_EPS;
-const ROPE_THETA = q4_w.ROPE_THETA;
-const MAX_SPLIT_SLOTS = q4_w.MAX_SPLIT_SLOTS;
-const ATTN_K_SUPER = q4_w.ATTN_K_SUPER;
-const MAX_MOE_TILES = q4_w.MAX_MOE_TILES;
-const MAX_CANDS = q4_w.MAX_CANDS;
-const PLE_HEADS = q4_w.PLE_HEADS;
-const PLE_HEAD_DIM = q4_w.PLE_HEAD_DIM;
+const DIM = q4_sw.DIM;
+const HC_COUNT = q4_sw.HC_COUNT;
+const HC_DIM = q4_sw.HC_DIM;
+const HC_LOWRANK = q4_sw.HC_LOWRANK;
+const NUM_LAYERS = q4_sw.NUM_LAYERS;
+const GDN_NV = q4_sw.GDN_NV;
+const GDN_DK = q4_sw.GDN_DK;
+const GDN_DV = q4_sw.GDN_DV;
+const GDN_KEY_DIM = q4_sw.GDN_KEY_DIM;
+const GDN_VAL_DIM = q4_sw.GDN_VAL_DIM;
+const GDN_CONV_DIM = q4_sw.GDN_CONV_DIM;
+const ATTN_NH = q4_sw.ATTN_NH;
+const ATTN_NKV = q4_sw.ATTN_NKV;
+const ATTN_HD = q4_sw.ATTN_HD;
+const ATTN_Q_DIM = q4_sw.ATTN_Q_DIM;
+const ATTN_QG_DIM = q4_sw.ATTN_QG_DIM;
+const ATTN_KV_DIM = q4_sw.ATTN_KV_DIM;
+const NUM_EXPERTS = q4_sw.NUM_EXPERTS;
+const TOP_K = q4_sw.TOP_K;
+const MOE_INTER = q4_sw.MOE_INTER;
+const SHARED_INTER = q4_sw.SHARED_INTER;
+const VOCAB = q4_sw.VOCAB;
+const RMS_EPS = q4_sw.RMS_EPS;
+const ROPE_THETA = q4_sw.ROPE_THETA;
+const MAX_SPLIT_SLOTS = q4_sw.MAX_SPLIT_SLOTS;
+const ATTN_K_SUPER = q4_sw.ATTN_K_SUPER;
+const MAX_MOE_TILES = q4_sw.MAX_MOE_TILES;
+const MAX_CANDS = q4_sw.MAX_CANDS;
 
 pub fn recordEmbed(self: *const Qwen4Agx, g: *replay.AgxReplayGraph, tok_ids_addr: u64, out_addr: u64, S: u32, tile_count: u32) !void {
-    try g.add(self.kernels.embed_affine8, .{ S, 1, 1 }, .{
-        .w_addr = self.embed_tokens.w,
-        .s_addr = self.embed_tokens.s,
-        .b_addr = self.embed_tokens.b,
-        .out_bf16 = out_addr,
-        .tok_ids_addr = tok_ids_addr,
-        .dim = DIM,
-        .group_size = self.embed_tokens.group_size,
-        .tile_count = tile_count,
-    }, .g13x);
+    return shared_g.recordEmbed(.g13x, self, g, tok_ids_addr, out_addr, S, tile_count);
 }
 
 pub fn recordQmm8(
@@ -73,7 +62,7 @@ pub fn recordQmm8(
     out_mode: u32,
     barrier_after: replay.BarrierKind,
 ) !void {
-    const args: q4_abi.QmmAffine8Args = .{
+    const args: q4_glsl.QmmAffine8Args = .{
         .x_addr = x_addr,
         .w_addr = lin.w,
         .s_addr = lin.s,
@@ -104,34 +93,7 @@ pub fn recordQmm8(
 }
 
 pub fn recordPleLayer1(self: *const Qwen4Agx, g: *replay.AgxReplayGraph, S: u32, save_hist: bool) !void {
-    try self.recordQmm8(g, self.ple.key_proj, self.dAddr(self.sl.ple_emb), self.dAddr(self.sl.ple_key), 0, HC_DIM, DIM, S, 0, .none);
-    try self.recordQmm8(g, self.ple.value_proj, self.dAddr(self.sl.ple_emb), self.dAddr(self.sl.ple_val), 0, DIM, DIM, S, 0, .g13x);
-    try g.add(self.kernels.ple_post, .{ HC_COUNT, S, 1 }, .{
-        .a_addr = self.dAddr(self.sl.ple_key),
-        .b_addr = self.dAddr(self.sl.hyper),
-        .c_addr = self.dAddr(self.sl.ple_val),
-        .d_addr = self.ple.norm_key,
-        .e_addr = self.ple.norm_query,
-        .f_addr = self.ple.norm_conv,
-        .g_addr = self.dAddr(self.sl.ple_gated),
-        .h_addr = self.dAddr(self.sl.ple_conv_in),
-        .dim = DIM,
-        .S = S,
-        .eps = RMS_EPS,
-        .mode = 0,
-    }, .g13x);
-    try g.add(self.kernels.ple_post, .{ (HC_DIM + 255) / 256, 1, 1 }, .{
-        .a_addr = self.dAddr(self.sl.ple_conv_in),
-        .b_addr = self.dAddr(self.sl.ple_gated),
-        .c_addr = self.dAddr(self.sl.hyper),
-        .d_addr = self.ple.conv1d_w,
-        .e_addr = self.dAddr(self.sl.ple_conv_state),
-        .f_addr = if (save_hist) self.dAddr(self.sl.ple_conv_hist) else 0,
-        .dim = HC_DIM,
-        .S = S,
-        .eps = RMS_EPS,
-        .mode = 1,
-    }, .g13x);
+    return shared_g.recordPleLayer1(.g13x, self, g, S, save_hist);
 }
 
 pub fn recordHcMix(self: *const Qwen4Agx, g: *replay.AgxReplayGraph, hc: HcWeights, hyper_addr: u64, S: u32) !void {
@@ -151,7 +113,7 @@ pub fn recordHcMix(self: *const Qwen4Agx, g: *replay.AgxReplayGraph, hc: HcWeigh
             .inj_out_addr = if (has_inj) self.dAddr(self.sl.hc_inject) else 0,
             .eps = RMS_EPS,
         }, .g13x);
-        const up: q4_abi.HcFuseArgs = .{
+        const up: q4_glsl.HcFuseArgs = .{
             .a_addr = self.dAddr(self.sl.hc_down),
             .b_addr = hc.up.w,
             .c_addr = hc.up.s,
@@ -218,7 +180,7 @@ pub fn recordGdnPrefillCore(
     S: u32,
     with_z: bool,
 ) !void {
-    const cv_base: q4_abi.GdnConvArgs = .{
+    const cv_base: q4_glsl.GdnConvArgs = .{
         .x_addr = self.dAddr(self.sl.gdn_qkv),
         .state_addr = self.gdnAddr(gc.conv_off),
         .w_addr = lw.gdn_conv_w,
@@ -336,7 +298,7 @@ pub fn recordMoeBlock(self: *const Qwen4Agx, g: *replay.AgxReplayGraph, lw: Laye
         }, .none);
     }
 
-    const sh_gu: q4_abi.ShGateUpArgs = .{
+    const sh_gu: q4_glsl.ShGateUpArgs = .{
         .x_addr = self.dAddr(self.sl.mixed),
         .gw_addr = lw.sh_gate.w,
         .gs_addr = lw.sh_gate.s,
@@ -437,23 +399,7 @@ pub fn recordAttnQkRope(
     S: u32,
     pos_addr: u64,
 ) !void {
-    try g.add(self.kernels.attn_qk_rope_q8, .{ 20, S, 1 }, .{
-        .qg_in_addr = qg_addr,
-        .k_in_addr = k_addr,
-        .v_in_addr = v_addr,
-        .q_norm_addr = q_norm,
-        .k_norm_addr = k_norm,
-        .q_out_addr = q_out_addr,
-        .k_cache_addr = kv_base + ac.k_off,
-        .v_cache_addr = kv_base + ac.v_off,
-        .k_scale_addr = kv_base + ac.ks_off,
-        .v_scale_addr = kv_base + ac.vs_off,
-        .pos0 = pos0,
-        .max_ctx = self.max_ctx,
-        .rope_theta = ROPE_THETA,
-        .eps = RMS_EPS,
-        .pos_addr = pos_addr,
-    }, .g13x);
+    return shared_g.recordAttnQkRope(.g13x, self, g, kv_base, ac, qg_addr, k_addr, v_addr, q_norm, k_norm, q_out_addr, pos0, S, pos_addr);
 }
 
 pub fn recordAttnSdpaOrFlash(
@@ -579,7 +525,7 @@ pub fn recordAttnSdpaOrFlash(
             .sm_splits = sm_splits,
         }, .g13x);
         const pv_splits: u32 = if (bk == 4) 48 else 72;
-        var pvd: q4_abi.AttnPvDecArgs = .{
+        var pvd: q4_glsl.AttnPvDecArgs = .{
             .p_addr = self.dAddr(self.sl.attn_p),
             .v_cache_addr = kv_base + ac.v_off,
             .qg_addr = qg_addr,
@@ -602,7 +548,7 @@ pub fn recordAttnSdpaOrFlash(
     }
 
     const num_splits = bucketNumSplits(bk, S);
-    var sdpa: q4_abi.AttnSdpaQ8Args = .{
+    var sdpa: q4_glsl.AttnSdpaQ8Args = .{
         .q_addr = q_addr,
         .qg_addr = qg_addr,
         .k_cache_addr = kv_base + ac.k_off,
@@ -674,7 +620,7 @@ pub fn recordMtpStep(
         .group_size = self.lm_head.group_size,
         .S = 1,
     }, .g13x);
-    var am: q4_abi.ArgmaxFastArgs = .{
+    var am: q4_glsl.ArgmaxFastArgs = .{
         .logits_bf16 = self.dAddr(self.sl.mtp_logits_bf16),
         .part_val_addr = self.dAddr(self.sl.argmax_part_val),
         .part_idx_addr = self.dAddr(self.sl.argmax_part_idx),
@@ -688,58 +634,11 @@ pub fn recordMtpStep(
 }
 
 pub fn recordPrefillMtpObserve(self: *const Qwen4Agx, g: *replay.AgxReplayGraph, S: u32, is_first: bool, mtp_pos0: u32) !void {
-    if (!is_first) {
-        try g.add(self.kernels.mtp_prep, .{ HC_DIM / 256, 1, 1 }, .{ .a_addr = self.dAddr(self.sl.mtp_prev_tail), .c_addr = self.dAddr(self.sl.mtp_hidden_in), .dim = HC_DIM, .eps = 0.0, .mode = 2 }, .g13x);
-    }
-    if (S > 1) {
-        const shift: u64 = if (!is_first) 1 else 0;
-        try g.add(self.kernels.mtp_prep, .{ (HC_DIM * (S - 1)) / 256, 1, 1 }, .{ .a_addr = self.dAddr(self.sl.hyper), .c_addr = self.dAddr(self.sl.mtp_hidden_in) + shift * HC_DIM * 2, .dim = HC_DIM * (S - 1), .eps = 0.0, .mode = 2 }, .none);
-    }
-    try g.add(self.kernels.mtp_prep, .{ HC_DIM / 256, 1, 1 }, .{ .a_addr = self.dAddr(self.sl.hyper) + @as(u64, S - 1) * HC_DIM * 2, .c_addr = self.dAddr(self.sl.mtp_prev_tail), .dim = HC_DIM, .eps = 0.0, .mode = 2 }, .g13x);
-    const obs_count: u32 = if (is_first) (S - 1) else S;
-    if (obs_count > 0) {
-        const obs_tok_addr = self.ioAddr(self.io_layout.tok_ids) + (if (is_first) @as(u64, 4) else @as(u64, 0));
-        try self.recordMtpStep(g, self.mtp.?, obs_tok_addr, self.dAddr(self.sl.mtp_hidden_in), obs_count, mtp_pos0, 0, 0, false, 0, 0);
-    }
+    return shared_g.recordPrefillMtpObserve(.g13x, self, g, S, is_first, mtp_pos0);
 }
 
 pub fn recordStandardHead(self: *const Qwen4Agx, g: *replay.AgxReplayGraph, S: u32) !void {
-    try self.recordHcMix(g, self.final_mixer, self.dAddr(self.sl.hyper) + @as(u64, S - 1) * HC_DIM * 2, 1);
-    try g.add(self.kernels.qmm_affine6, .{ (VOCAB + 3) / 4, 1, 1 }, .{
-        .x_addr = self.dAddr(self.sl.mixed),
-        .w_addr = self.lm_head.w,
-        .s_addr = self.lm_head.s,
-        .b_addr = self.lm_head.b,
-        .y_addr = self.dAddr(self.sl.logits_bf16),
-        .M = VOCAB,
-        .K = DIM,
-        .group_size = self.lm_head.group_size,
-        .S = 1,
-    }, .g13x);
-    var am: q4_abi.ArgmaxFastArgs = .{
-        .logits_bf16 = self.dAddr(self.sl.logits_bf16),
-        .part_val_addr = self.dAddr(self.sl.argmax_part_val),
-        .part_idx_addr = self.dAddr(self.sl.argmax_part_idx),
-        .out_tok_addr = self.ioAddr(self.io_layout.out_tok),
-        .out_val_addr = self.ioAddr(self.io_layout.out_val),
-        .vocab_size = VOCAB,
-        .phase = 0,
-    };
-    try g.add(self.kernels.argmax_fast, .{ 64, 1, 1 }, am, .g13x);
-    am.phase = 1;
-    am.cand_cnt_addr = self.dAddr(self.sl.cand_cnt);
-    try g.add(self.kernels.argmax_fast, .{ 1, 1, 1 }, am, .g13x);
-    try g.add(self.kernels.cand_compact, .{ 64, 1, 1 }, .{
-        .logits_bf16 = self.dAddr(self.sl.logits_bf16),
-        .out_val_addr = self.ioAddr(self.io_layout.out_val),
-        .cand_cnt_addr = self.dAddr(self.sl.cand_cnt),
-        .cand_ids_addr = self.ioAddr(self.io_layout.cand_ids),
-        .cand_vals_addr = self.ioAddr(self.io_layout.cand_vals),
-        .vocab_size = VOCAB,
-        .max_cands = MAX_CANDS,
-        .delta = 0.0,
-        .delta_addr = self.ioAddr(self.io_layout.cand_delta),
-    }, .g13x);
+    return shared_g.recordStandardHead(.g13x, self, g, S);
 }
 
 pub fn recordForward(
@@ -852,7 +751,7 @@ pub fn recordForward(
         }, .none);
         try g.add(self.kernels.mtp_prep, .{ (HC_DIM * 2) / 256, 1, 1 }, .{ .a_addr = self.dAddr(self.sl.hyper), .c_addr = self.dAddr(self.sl.mtp_hidden_in), .dim = HC_DIM * 2, .eps = 0.0, .mode = 2 }, .g13x);
 
-        var am: q4_abi.ArgmaxFastArgs = .{
+        var am: q4_glsl.ArgmaxFastArgs = .{
             .logits_bf16 = self.dAddr(self.sl.logits_bf16),
             .part_val_addr = self.dAddr(self.sl.argmax_part_val),
             .part_idx_addr = self.dAddr(self.sl.argmax_part_idx),

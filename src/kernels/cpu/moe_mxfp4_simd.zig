@@ -7,7 +7,11 @@
 //! concurrently, exchanging only 1.5 KiB BF16 latent inputs and 3 KiB FP32 latent outputs!
 
 const std = @import("std");
-const kabi = @import("../abi.zig");
+pub const M5_EXP_OFF_W1: u64 = 0;
+pub const M5_EXP_OFF_W1S: u64 = 1_572_864;
+pub const M5_EXP_OFF_W2: u64 = 1_671_168;
+pub const M5_EXP_OFF_W2S: u64 = 3_244_032;
+pub const M5_EXP_TOTAL_BYTES: u64 = 3_342_336;
 const pool_mod = @import("futex_pool.zig");
 
 pub const LATENT_DIM: usize = 768;
@@ -308,8 +312,8 @@ fn runPhase1Work(st: *JobState) void {
 
         if (!st.s2_mode) {
             const blk = st.jobs[e].block_ptr;
-            const w1: [*]const u32 = @ptrCast(@alignCast(blk + kabi.M5_EXP_OFF_W1));
-            const w1s: [*]const u8 = blk + kabi.M5_EXP_OFF_W1S;
+            const w1: [*]const u32 = @ptrCast(@alignCast(blk + M5_EXP_OFF_W1));
+            const w1s: [*]const u8 = blk + M5_EXP_OFF_W1S;
 
             var any_nz: bool = false;
             var h: usize = r0;
@@ -331,8 +335,8 @@ fn runPhase1Work(st: *JobState) void {
             st.mid_nz[e][blk_idx] = @intFromBool(any_nz);
         } else {
             const job = st.jobs_s2[e];
-            const w1: [*]const u32 = @ptrCast(@alignCast(job.block_ptr + kabi.M5_EXP_OFF_W1));
-            const w1s: [*]const u8 = job.block_ptr + kabi.M5_EXP_OFF_W1S;
+            const w1: [*]const u32 = @ptrCast(@alignCast(job.block_ptr + M5_EXP_OFF_W1));
+            const w1s: [*]const u8 = job.block_ptr + M5_EXP_OFF_W1S;
             if (job.mask == 3) {
                 var nz0: bool = false;
                 var nz1: bool = false;
@@ -398,8 +402,8 @@ fn runPhase2Work(st: *JobState) void {
 
         if (!st.s2_mode) {
             const blk = st.jobs[e].block_ptr;
-            const w2: [*]const u32 = @ptrCast(@alignCast(blk + kabi.M5_EXP_OFF_W2));
-            const w2s: [*]const u8 = blk + kabi.M5_EXP_OFF_W2S;
+            const w2: [*]const u32 = @ptrCast(@alignCast(blk + M5_EXP_OFF_W2));
+            const w2s: [*]const u8 = blk + M5_EXP_OFF_W2S;
 
             var m: usize = m0;
             while (m < m0 + CHUNK) : (m += 4) {
@@ -416,8 +420,8 @@ fn runPhase2Work(st: *JobState) void {
             }
         } else {
             const job = st.jobs_s2[e];
-            const w2: [*]const u32 = @ptrCast(@alignCast(job.block_ptr + kabi.M5_EXP_OFF_W2));
-            const w2s: [*]const u8 = job.block_ptr + kabi.M5_EXP_OFF_W2S;
+            const w2: [*]const u32 = @ptrCast(@alignCast(job.block_ptr + M5_EXP_OFF_W2));
+            const w2s: [*]const u8 = job.block_ptr + M5_EXP_OFF_W2S;
             if (job.mask == 3) {
                 var m: usize = m0;
                 while (m < m0 + CHUNK) : (m += 4) {
@@ -586,16 +590,16 @@ test "OCP FP4 E2M1 + UE8M0 + SquaredReLU(clamp=16) bit-exactness" {
 
 test "CpuMxfp4MoePool exact parity against scalar reference" {
     const alloc = std.testing.allocator;
-    const blk = try alloc.alignedAlloc(u8, .fromByteUnits(64), @intCast(kabi.M5_EXP_TOTAL_BYTES));
+    const blk = try alloc.alignedAlloc(u8, .fromByteUnits(64), @intCast(M5_EXP_TOTAL_BYTES));
     defer alloc.free(blk);
 
     // Deterministic synthetic MXFP4 expert
     var prng = std.Random.DefaultPrng.init(0x55AA1234);
     const rng = prng.random();
-    const w1_slice = blk[kabi.M5_EXP_OFF_W1..kabi.M5_EXP_OFF_W1S];
-    const w1s_slice = blk[kabi.M5_EXP_OFF_W1S..kabi.M5_EXP_OFF_W2];
-    const w2_slice = blk[kabi.M5_EXP_OFF_W2..kabi.M5_EXP_OFF_W2S];
-    const w2s_slice = blk[kabi.M5_EXP_OFF_W2S..kabi.M5_EXP_TOTAL_BYTES];
+    const w1_slice = blk[M5_EXP_OFF_W1..M5_EXP_OFF_W1S];
+    const w1s_slice = blk[M5_EXP_OFF_W1S..M5_EXP_OFF_W2];
+    const w2_slice = blk[M5_EXP_OFF_W2..M5_EXP_OFF_W2S];
+    const w2s_slice = blk[M5_EXP_OFF_W2S..M5_EXP_TOTAL_BYTES];
     rng.bytes(w1_slice);
     rng.bytes(w2_slice);
     for (w1s_slice) |*s| s.* = 123 + rng.uintLessThan(u8, 6);

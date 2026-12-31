@@ -1,10 +1,11 @@
-//! Apple AGX Mistral 5 Nano micro-benchmarks, DVFS probe, live MTP parity suite,
+//! Apple AGX Mistral 5 Nano micro-benchmarks, live MTP parity suite,
 //! and shared BO-arena / dispatch helpers used by `m5_kernel_test.zig`.
 
 const std = @import("std");
 const agx_dev = @import("../hal/apple/agx_device.zig");
 const agx_replay = @import("../hal/apple/replay.zig");
 const m5_abi = @import("../kernels/apple/mistral5_abi.zig");
+const m5_glsl = @import("../kernels/glsl/mistral5_abi.zig");
 const mistral5_agx = @import("../models/mistral5_agx.zig");
 const tokenizer = @import("../tokenizer.zig");
 
@@ -99,105 +100,6 @@ pub fn benchKernel(
     return benchGraph(dev, &g, iters);
 }
 
-fn readSmallFile(path_z: [*:0]const u8, buf: []u8) ?[]const u8 {
-    const linux = std.os.linux;
-    const fd_rc: isize = @bitCast(linux.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0));
-    if (fd_rc < 0) return null;
-    const fd: i32 = @intCast(fd_rc);
-    defer _ = linux.close(fd);
-    const n_rc: isize = @bitCast(linux.read(fd, buf.ptr, buf.len));
-    if (n_rc <= 0) return null;
-    return std.mem.trim(u8, buf[0..@intCast(n_rc)], " \t\r\n");
-}
-
-fn readSystemPowerW() f64 {
-    var pbuf: [96]u8 = undefined;
-    var fbuf: [64]u8 = undefined;
-    for (0..8) |hi| {
-        const name_path = std.fmt.bufPrintZ(&pbuf, "/sys/class/hwmon/hwmon{d}/name", .{hi}) catch continue;
-        const name = readSmallFile(name_path, &fbuf) orelse continue;
-        if (!std.mem.eql(u8, name, "macsmc_hwmon")) continue;
-        for (1..9) |pi| {
-            const lbl_path = std.fmt.bufPrintZ(&pbuf, "/sys/class/hwmon/hwmon{d}/power{d}_label", .{ hi, pi }) catch continue;
-            const lbl = readSmallFile(lbl_path, &fbuf) orelse continue;
-            if (std.mem.indexOf(u8, lbl, "Total System") == null) continue;
-            const inp_path = std.fmt.bufPrintZ(&pbuf, "/sys/class/hwmon/hwmon{d}/power{d}_input", .{ hi, pi }) catch continue;
-            const val_s = readSmallFile(inp_path, &fbuf) orelse return -1.0;
-            const uw = std.fmt.parseInt(u64, val_s, 10) catch return -1.0;
-            return @as(f64, @floatFromInt(uw)) / 1e6;
-        }
-    }
-    return -1.0;
-}
-
-pub fn cmdAgxDvfsProbe(allocator: std.mem.Allocator, render_node: ?[]const u8, uma_mb: u64) !void {
-    const cap_mb: u64 = if (uma_mb > 0) uma_mb else 1024;
-    std.debug.print("tako agx-dvfs-probe (fp8_gemm_64 4096x3072x256, steady-state submit cadence, PRIORITY_LOW)\n", .{});
-
-    const cases = [_]struct { label: []const u8, disps: usize, submits: usize }{
-        .{ .label = "1 disp/submit   (~1ms) ", .disps = 1, .submits = 3000 },
-        .{ .label = "20 disp/submit  (~20ms)", .disps = 20, .submits = 200 },
-        .{ .label = "100 disp/sub   (~100ms)", .disps = 100, .submits = 50 },
-        .{ .label = "500 disp/sub   (~500ms)", .disps = 500, .submits = 10 },
-        .{ .label = "1000 disp/sub (~1000ms)", .disps = 1000, .submits = 6 },
-    };
-
-    for (cases) |c| {
-        var dev = try agx_dev.AgxDevice.init(allocator, .{ .render_node = render_node, .uma_mb = cap_mb });
-        defer dev.deinit();
-        var mod = try agx_replay.AgxKernelModule.load(allocator, &dev, m5_abi.MISTRAL5_G13X_AGXBIN);
-        defer mod.deinit(&dev);
-        const ks = try m5_abi.M5AgxKernels.bind(&mod);
-
-        var bos = BoScope.init(allocator, &dev);
-        defer bos.deinit();
-        const x_b = try bos.alloc(256 * 3072 * 2, false, false);
-        const w_b = try bos.alloc(4096 * 3072, false, false);
-        const s_b = try bos.alloc(4096 * 96, false, false);
-        const y_b = try bos.alloc(256 * 4096 * 2, true, false);
-
-        var g = agx_replay.AgxReplayGraph.init(allocator);
-        defer g.deinit(&dev);
-        g.leading_barrier = .g13x;
-        const ag: m5_abi.Fp8MatmulArgs = .{
-            .x_addr = x_b.gpu_va,
-            .w_addr = w_b.gpu_va,
-            .s_addr = s_b.gpu_va,
-            .y_addr = y_b.gpu_va,
-            .M = 4096,
-            .K = 3072,
-            .S = 256,
-            .out_mode = 0,
-        };
-        for (0..c.disps) |_| try g.add(ks.fp8_gemm_64, .{ 4096 / 64, 256 / 64, 1 }, ag, .g13x);
-        try g.compile(&dev, &mod, true);
-
-        const warm = c.submits / 2;
-        var sum_gpu_ns: f64 = 0.0;
-        var sum_wall_ns: f64 = 0.0;
-        var min_disp_ms: f64 = 1e9;
-        var max_w: f64 = 0.0;
-        var last_w: f64 = 0.0;
-        for (0..c.submits) |it| {
-            const t = try g.submitAndWait(&dev, TIMEOUT_NS);
-            if (it >= warm) {
-                sum_gpu_ns += t.gpu_ns;
-                sum_wall_ns += @as(f64, @floatFromInt(t.wall_ns));
-                min_disp_ms = @min(min_disp_ms, (t.gpu_ns / 1e6) / @as(f64, @floatFromInt(c.disps)));
-                last_w = readSystemPowerW();
-                max_w = @max(max_w, last_w);
-            }
-        }
-        const meas_disps = @as(f64, @floatFromInt((c.submits - warm) * c.disps));
-        const avg_gpu_ms = (sum_gpu_ns / 1e6) / meas_disps;
-        const avg_wall_ms = (sum_wall_ns / 1e6) / meas_disps;
-        const tflops = (2.0 * 4096.0 * 3072.0 * 256.0) / (avg_gpu_ms * 1e9);
-        std.debug.print("  {s} | avg_gpu={d:6.3}ms (min={d:6.3}ms) | avg_wall={d:6.3}ms | {d:5.2} TFLOPS | W last={d:5.1} max={d:5.1}\n", .{
-            c.label, avg_gpu_ms, min_disp_ms, avg_wall_ms, tflops, last_w, max_w,
-        });
-    }
-}
-
 pub fn cmdAgxM5Bench(allocator: std.mem.Allocator, render_node: ?[]const u8, uma_mb: u64) !void {
     const cap_mb: u64 = if (uma_mb > 0) uma_mb else 4096;
     var dev = try agx_dev.AgxDevice.init(allocator, .{ .render_node = render_node, .uma_mb = cap_mb });
@@ -255,7 +157,7 @@ pub fn cmdAgxM5Bench(allocator: std.mem.Allocator, render_node: ?[]const u8, uma
         std.debug.print("  fp8_gemv_s2 (12288x3072, S=2, 36 MiB once)        : {d:6.3} ms ({d:5.1} GB/s W)\n", .{ ms_s2, bytes36 / (ms_s2 * 1e6) });
         std.debug.print("  fp8_gemv_s4 (12288x3072, S=4, 36 MiB once)        : {d:6.3} ms ({d:5.1} GB/s W)\n", .{ ms_s4, bytes36 / (ms_s4 * 1e6) });
 
-        const ag128: m5_abi.Fp8MatmulArgs = .{ .x_addr = x_b.gpu_va, .w_addr = w_b.gpu_va, .s_addr = s_b.gpu_va, .y_addr = y_b.gpu_va, .M = 4096, .K = 3072, .S = 128, .out_mode = 0 };
+        const ag128: m5_glsl.Fp8MatmulArgs = .{ .x_addr = x_b.gpu_va, .w_addr = w_b.gpu_va, .s_addr = s_b.gpu_va, .y_addr = y_b.gpu_va, .M = 4096, .K = 3072, .S = 128, .out_mode = 0 };
         const ms_g = try benchKernel(allocator, &dev, &mod, ks.fp8_gemm, .{ 4096 / 64, 128 / 32, 1 }, ag128, 10);
         const ms_g64 = try benchKernel(allocator, &dev, &mod, ks.fp8_gemm_64, .{ 4096 / 64, 128 / 64, 1 }, ag128, 10);
         var ag256 = ag128;
@@ -272,7 +174,7 @@ pub fn cmdAgxM5Bench(allocator: std.mem.Allocator, render_node: ?[]const u8, uma
     {
         var bos = BoScope.init(allocator, &dev);
         defer bos.deinit();
-        const exp_b = try bos.alloc(10 * m5_abi.EXP_TOTAL_BYTES, false, false);
+        const exp_b = try bos.alloc(10 * m5_glsl.EXP_TOTAL_BYTES, false, false);
         const x_b = try bos.alloc(768 * 2, false, false);
         const idx_b = try bos.allocTyped(u32, 16, false);
         const rw_b = try bos.allocTyped(f32, 16, false);
@@ -302,7 +204,7 @@ pub fn cmdAgxM5Bench(allocator: std.mem.Allocator, render_node: ?[]const u8, uma
         const S_MAX_B: u32 = 512;
         const N_EXP_BENCH: u32 = 128;
         const MAX_TILES_B: u32 = 1536;
-        const exp_pre_b = try bos.alloc(N_EXP_BENCH * m5_abi.EXP_TOTAL_BYTES, false, false);
+        const exp_pre_b = try bos.alloc(N_EXP_BENCH * m5_glsl.EXP_TOTAL_BYTES, false, false);
         const xp_b = try bos.alloc(S_MAX_B * 768 * 2, false, false);
         const midp_b = try bos.alloc(S_MAX_B * 10 * 4096 * 2, true, false);
         const w2p_b = try bos.alloc(S_MAX_B * 10 * 768 * 4, true, false);
@@ -375,7 +277,7 @@ pub fn cmdAgxM5Bench(allocator: std.mem.Allocator, render_node: ?[]const u8, uma
         const st_b = try bos.alloc(24 * 64 * 128 * 4, true, false);
         const out_b = try bos.alloc(S_GDP * 24 * 64 * 2, true, false);
         const yg_b = try bos.alloc(S_GDP * 24 * 64 * 4, true, false);
-        const da: m5_abi.GdpDeltaH3Args = .{
+        const da: m5_glsl.GdpDeltaH3Args = .{
             .q_addr = q_b.gpu_va,
             .k_addr = k_b.gpu_va,
             .v_addr = v_b.gpu_va,
@@ -437,7 +339,7 @@ pub fn cmdAgxM5Bench(allocator: std.mem.Allocator, render_node: ?[]const u8, uma
             var g32 = agx_replay.AgxReplayGraph.init(allocator);
             defer g32.deinit(&dev);
             g32.leading_barrier = .g13x;
-            var ta: m5_abi.DsaTopkArgs = .{
+            var ta: m5_glsl.DsaTopkArgs = .{
                 .scores_addr = sc_b.va,
                 .topk_addr = tk_b.gpu_va,
                 .tmp_addr = tk_tmp.gpu_va,
@@ -477,7 +379,7 @@ pub fn cmdAgxM5Bench(allocator: std.mem.Allocator, render_node: ?[]const u8, uma
                 var gs1 = agx_replay.AgxReplayGraph.init(allocator);
                 defer gs1.deinit(&dev);
                 gs1.leading_barrier = .g13x;
-                var sa: m5_abi.SparseMqaSdpaArgs = .{
+                var sa: m5_glsl.SparseMqaSdpaArgs = .{
                     .q_addr = q_sdpa.gpu_va,
                     .k_cache_addr = k_sdpa.gpu_va,
                     .v_cache_addr = v_sdpa.gpu_va,
@@ -515,7 +417,7 @@ pub fn cmdAgxM5Bench(allocator: std.mem.Allocator, render_node: ?[]const u8, uma
         const q_idx48 = try bos.alloc(48 * 4 * 128 * 2, false, false);
         const w_idx48 = try bos.alloc(48 * 4 * 4, false, false);
         const sc48 = try bos.alloc(48 * STRIDE * 4, true, false);
-        const dsa48: m5_abi.DsaScoreArgs = .{
+        const dsa48: m5_glsl.DsaScoreArgs = .{
             .q_idx_addr = q_idx48.gpu_va,
             .k_idx_cache = k_idx.gpu_va,
             .w_idx_addr = w_idx48.gpu_va,
@@ -707,75 +609,20 @@ pub fn cmdAgxM5MtpTest(
         }
     }
 
-    // 3. Native S=4 (depth=3) MTP speculative greedy decode
-    try model.resetState();
-    const p4 = try model.prefillForMtp(prompt);
-    const s4_toks = try allocator.alloc(u32, gen_cnt);
-    defer allocator.free(s4_toks);
-    s4_toks[0] = p4.next_tok;
-    var s4_emitted: usize = 1;
-    var s4_anchor: u32 = p4.next_tok;
-    var s4_drafts = (try model.mtpDraft3Initial(s4_anchor)).drafts;
-    var s4_rounds: usize = 0;
-    var s4_acc_d = [3]usize{ 0, 0, 0 };
-
-    const t_s4_0 = agx_dev.clockMonotonicNs();
-    while (s4_emitted < gen_cnt) {
-        const pos0 = model.pos;
-        const vr = try model.stepVerifyS4(s4_anchor, s4_drafts);
-        s4_rounds += 1;
-
-        const rem_budget: u32 = @intCast(@min(@as(usize, 4), gen_cnt - s4_emitted));
-        var k: u32 = 1;
-        var bonus: u32 = vr.toks[0];
-        for (0..3) |d| {
-            if (rem_budget >= d + 2 and vr.toks[d] == s4_drafts[d]) {
-                s4_acc_d[d] += 1;
-                k = @intCast(d + 2);
-                bonus = vr.toks[d + 1];
-            } else break;
-        }
-        for (0..k - 1) |di| {
-            s4_toks[s4_emitted] = s4_drafts[di];
-            s4_emitted += 1;
-        }
-        s4_toks[s4_emitted] = bonus;
-        s4_emitted += 1;
-        const dr = try model.commitS4AndDraft3(pos0, k, s4_drafts[0 .. k - 1], bonus, s4_emitted < gen_cnt);
-        s4_anchor = bonus;
-        s4_drafts = dr.drafts;
-    }
-    const s4_ms = @as(f64, @floatFromInt(agx_dev.clockMonotonicNs() - t_s4_0)) / 1e6;
-    const s4_tok_s = @as(f64, @floatFromInt(gen_cnt - 1)) / (s4_ms / 1000.0);
-    var s4_mismatches: usize = 0;
-    var s2_vs_s4_mismatches: usize = 0;
-    for (0..gen_cnt) |i| {
-        if (ref_toks[i] != s4_toks[i]) {
-            if (s4_mismatches < 8) std.debug.print("  S4 MISMATCH @ {d}: s1={d} s4={d}\n", .{ i, ref_toks[i], s4_toks[i] });
-            s4_mismatches += 1;
-        }
-        if (mtp_toks[i] != s4_toks[i]) s2_vs_s4_mismatches += 1;
-    }
-
     const r2f: f64 = @floatFromInt(@max(s2.rounds, 1));
-    const r4f: f64 = @floatFromInt(@max(s4_rounds, 1));
     std.debug.print(
         "agx-m5-mtp-test (swap_eh={}, gen={d}):\n" ++
             "  S=1 plain : {d:6.2} tok/s ({d:.1} ms, {d:.2} ms/tok)\n" ++
             "  S=2 MTP   : {d:6.2} tok/s ({d:.1} ms, {d:.2} ms/round, speedup={d:.2}x)\n" ++
-            "  S=2 stats : accepts={d}/{d} ({d:.1}%), avg_toks={d:.2}, s1_diff={d}, s2_vs_s4={d}\n" ++
-            "  S=4 MTP   : {d:6.2} tok/s ({d:.1} ms, {d:.2} ms/round, speedup={d:.2}x)\n" ++
-            "  S=4 stats : d0={d:.1}% d1={d:.1}% d2={d:.1}% ({d} rounds), avg_toks={d:.2}, s1_diff={d}\n" ++
+            "  S=2 stats : accepts={d}/{d} ({d:.1}%), avg_toks={d:.2}, s1_diff={d}\n" ++
             "  Barriers  : S1(fast vs all_bar)={d}, S2(fast vs all_bar)={d}, force_full_repair=PASS\n" ++
             "  LM 2stage : calls={d}, fallbacks={d}\n",
         .{
-            swap_eh,                                            gen_cnt,                                            s1_tok_s,                                   s1_ms,                                      s1_ms / @as(f64, @floatFromInt(gen_cnt - 1)),
-            mtp_tok_s,                                          s2.wall_ms,                                         s2.wall_ms / r2f,                           mtp_tok_s / s1_tok_s,                       s2.accepts,
-            s2.rounds,                                          100.0 * @as(f64, @floatFromInt(s2.accepts)) / r2f,  @as(f64, @floatFromInt(gen_cnt - 1)) / r2f, mismatches,                                 s2_vs_s4_mismatches,
-            s4_tok_s,                                           s4_ms,                                              s4_ms / r4f,                                s4_tok_s / s1_tok_s,                        100.0 * @as(f64, @floatFromInt(s4_acc_d[0])) / r4f,
-            100.0 * @as(f64, @floatFromInt(s4_acc_d[1])) / r4f, 100.0 * @as(f64, @floatFromInt(s4_acc_d[2])) / r4f, s4_rounds,                                  @as(f64, @floatFromInt(gen_cnt - 1)) / r4f, s4_mismatches,
-            bar_s1_mismatches,                                  bar_s2_mismatches,                                  model.lm_2stage_calls,                      model.lm_2stage_fallbacks,
+            swap_eh,           gen_cnt,                                           s1_tok_s,                                   s1_ms,                s1_ms / @as(f64, @floatFromInt(gen_cnt - 1)),
+            mtp_tok_s,         s2.wall_ms,                                        s2.wall_ms / r2f,                           mtp_tok_s / s1_tok_s, s2.accepts,
+            s2.rounds,         100.0 * @as(f64, @floatFromInt(s2.accepts)) / r2f, @as(f64, @floatFromInt(gen_cnt - 1)) / r2f, mismatches,           bar_s1_mismatches,
+            bar_s2_mismatches, model.lm_2stage_calls,                             model.lm_2stage_fallbacks,
         },
     );
-    if (mismatches > 0 or s4_mismatches > 0 or bar_s1_mismatches > 0 or bar_s2_mismatches > 0 or s2_vs_s4_mismatches > 0) return error.OracleMismatch;
+    if (mismatches > 0 or bar_s1_mismatches > 0 or bar_s2_mismatches > 0) return error.OracleMismatch;
 }

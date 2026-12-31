@@ -2,10 +2,11 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const hal = @import("hal/device.zig");
+const hal = @import("hal/nv/device.zig");
 const nv_memory = hal.nv_memory;
 const nv_replay = hal.nv_replay;
-const kabi = @import("kernels/abi.zig");
+const kabi = @import("kernels/nv/abi.zig");
+const sabi = @import("kernels/abi.zig");
 const reg = @import("kernels/nv/registry.zig");
 
 fn monotonicNs() u64 {
@@ -31,18 +32,6 @@ fn f32ToBf16Rne(x: f32) u16 {
 
 fn bf16ToF32(h: u16) f32 {
     return @bitCast(@as(u32, h) << 16);
-}
-
-fn sortU64(slice: []u64) void {
-    var i: usize = 1;
-    while (i < slice.len) : (i += 1) {
-        const key = slice[i];
-        var j = i;
-        while (j > 0 and slice[j - 1] > key) : (j -= 1) {
-            slice[j] = slice[j - 1];
-        }
-        slice[j] = key;
-    }
 }
 
 pub fn cmdReplayTest(allocator: std.mem.Allocator, gpu_selector: ?[]const u8) !void {
@@ -135,7 +124,7 @@ pub fn cmdReplayTest(allocator: std.mem.Allocator, gpu_selector: ?[]const u8) !v
             try dev.copySync(&d_s, 0, &h_s, 0, sb_bytes, 2_000_000_000);
             try dev.copySync(&d_b, 0, &h_b, 0, sb_bytes, 2_000_000_000);
 
-            const rms_args: kabi.RmsNormArgs = .{
+            const rms_args: sabi.RmsNormArgs = .{
                 .x_addr = d_x.gpu_va,
                 .w_addr = d_rw.gpu_va,
                 .out_addr = d_mid.gpu_va,
@@ -304,7 +293,7 @@ pub fn cmdReplayTest(allocator: std.mem.Allocator, gpu_selector: ?[]const u8) !v
                     try dev.nv.compute.chan.wait(last_c, 5_000_000_000);
                     imm_times[it] = monotonicNs() - t0;
                 }
-                sortU64(&imm_times);
+                std.mem.sort(u64, &imm_times, {}, std.sort.asc(u64));
 
                 // --- Flat replay & Chained QMD replay ---
                 var flat_med_ns: u64 = 0;
@@ -341,8 +330,8 @@ pub fn cmdReplayTest(allocator: std.mem.Allocator, gpu_selector: ?[]const u8) !v
                         times[it] = monotonicNs() - t0;
                         sub_times[it] = t_sub;
                     }
-                    sortU64(&times);
-                    sortU64(&sub_times);
+                    std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+                    std.mem.sort(u64, &sub_times, {}, std.sort.asc(u64));
 
                     try dev.copySync(&h_out, 0, final_buf, 0, bytes, 2_000_000_000);
                     const out_s = h_out.hostSliceAs(u32).?;
@@ -400,6 +389,63 @@ pub fn cmdReplayTest(allocator: std.mem.Allocator, gpu_selector: ?[]const u8) !v
             try dev.freeBufferChecked(&h_out);
             try dev.freeBufferChecked(&h_zero);
             try dev.freeBufferChecked(&h_in);
+        }
+
+        // =========================================================================
+        // Test 3: GPFIFO+PB ring wraparound (>2x 64 KiB PB wrap) & 64-bit timeline
+        // semaphore rollover across 2^32 (proves torn-read filter in NvChannel).
+        // =========================================================================
+        {
+            const wrap_iters: usize = 1100;
+            const wrap_stride: usize = 256;
+            const buf_bytes: u64 = 320 * 1024;
+            var h_src = try dev.allocBuffer(buf_bytes, .host_upload_wc, .bulk, true);
+            defer dev.freeBuffer(&h_src);
+            var d_vram = try dev.allocBuffer(buf_bytes, .vram_local, .bulk, false);
+            defer dev.freeBuffer(&d_vram);
+            var h_dst = try dev.allocBuffer(buf_bytes, .host_readback_cached, .bulk, true);
+            defer dev.freeBuffer(&h_dst);
+
+            const src_s = h_src.hostSlice().?;
+            const dst_s = h_dst.hostSlice().?;
+            for (0..wrap_iters) |it| {
+                @memset(src_s[it * wrap_stride .. (it + 1) * wrap_stride], @truncate((it *% 7) +% 3));
+            }
+            nv_memory.cpuStoreFence();
+            for (0..wrap_iters) |it| {
+                const off: u64 = @as(u64, it) * wrap_stride;
+                _ = try dev.copyAsync(&d_vram, off, &h_src, off, wrap_stride);
+                _ = try dev.copyAsync(&h_dst, off, &d_vram, off, wrap_stride);
+            }
+            try dev.nv.copy.chan.drain(5_000_000_000);
+            for (0..wrap_iters) |it| {
+                const expected_m: u8 = @truncate((it *% 7) +% 3);
+                for (dst_s[it * wrap_stride .. (it + 1) * wrap_stride]) |b| {
+                    if (b != expected_m) return error.WrapVerificationFailed;
+                }
+            }
+            std.debug.print("  [OK] GPFIFO+PB wraparound ({d}x2={d} kicks, >2x PB wrap, seq={d})\n", .{
+                wrap_iters, wrap_iters * 2, dev.nv.copy.chan.completed_seq,
+            });
+
+            try dev.nv.copy.chan.setSeqBaseline(0x0000_0000_ffff_fffe);
+            for (0..5) |it| {
+                const marker: u8 = @truncate(0x50 + it);
+                @memset(src_s[0..256], marker);
+                nv_memory.cpuStoreFence();
+                try dev.copySync(&d_vram, 0, &h_src, 0, 256, 2_000_000_000);
+                try dev.copySync(&h_dst, 0, &d_vram, 0, 256, 2_000_000_000);
+                for (dst_s[0..256]) |b| {
+                    if (b != marker) return error.RolloverVerificationFailed;
+                }
+            }
+            const final_seq = dev.nv.copy.chan.readCompletedSeq();
+            if (final_seq != 0x0000_0001_0000_0008) return error.RolloverSeqMismatch;
+            std.debug.print("  [OK] 64-bit semaphore rollover across 2^32 (completed_seq=0x{x})\n", .{final_seq});
+
+            try dev.freeBufferChecked(&h_dst);
+            try dev.freeBufferChecked(&d_vram);
+            try dev.freeBufferChecked(&h_src);
         }
 
         try dev.unloadKernelChecked(&k_aff);

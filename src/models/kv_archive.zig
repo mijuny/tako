@@ -44,6 +44,109 @@ pub const SlotView = struct {
     mtp_pos: u32,
 };
 
+pub const Qwen4ClonedLiveSnap = struct {
+    snap: Qwen4PrefixSnapshot,
+    session_tag: u64,
+};
+
+/// Recurrent state checkpoint for instant multi-turn prefix reuse (FullAttn KV stays in VRAM).
+pub const Qwen4PrefixSnapshot = struct {
+    tokens: []u32,
+    pos: u32,
+    mtp_pos: u32,
+    mtp_ready: bool,
+    gdn_state_buf_idx: u1,
+    ple_prev_toks: [2]u32,
+    ple_conv_state: []u8,
+    gdn_conv_slab: []u8,
+    gdn_state_bank: []u8,
+    mtp_prev_tail: []u8,
+    kv_gen: u64 = 0,
+    model_tag: usize = 0,
+
+    pub fn clone(self: *const Qwen4PrefixSnapshot, allocator: std.mem.Allocator) !Qwen4PrefixSnapshot {
+        const toks = try allocator.dupe(u32, self.tokens);
+        errdefer {
+            std.crypto.secureZero(u8, std.mem.sliceAsBytes(toks));
+            allocator.free(toks);
+        }
+        const ple_b = try allocator.dupe(u8, self.ple_conv_state);
+        errdefer {
+            std.crypto.secureZero(u8, ple_b);
+            allocator.free(ple_b);
+        }
+        const conv_b = try allocator.dupe(u8, self.gdn_conv_slab);
+        errdefer {
+            std.crypto.secureZero(u8, conv_b);
+            allocator.free(conv_b);
+        }
+        const st_b = try allocator.dupe(u8, self.gdn_state_bank);
+        errdefer {
+            std.crypto.secureZero(u8, st_b);
+            allocator.free(st_b);
+        }
+        const tail_b = try allocator.dupe(u8, self.mtp_prev_tail);
+        return .{
+            .tokens = toks,
+            .pos = self.pos,
+            .mtp_pos = self.mtp_pos,
+            .mtp_ready = self.mtp_ready,
+            .gdn_state_buf_idx = self.gdn_state_buf_idx,
+            .ple_prev_toks = self.ple_prev_toks,
+            .ple_conv_state = ple_b,
+            .gdn_conv_slab = conv_b,
+            .gdn_state_bank = st_b,
+            .mtp_prev_tail = tail_b,
+            .kv_gen = self.kv_gen,
+            .model_tag = self.model_tag,
+        };
+    }
+
+    pub fn deinit(self: *Qwen4PrefixSnapshot, allocator: std.mem.Allocator) void {
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.tokens));
+        std.crypto.secureZero(u8, self.ple_conv_state);
+        std.crypto.secureZero(u8, self.gdn_conv_slab);
+        std.crypto.secureZero(u8, self.gdn_state_bank);
+        std.crypto.secureZero(u8, self.mtp_prev_tail);
+        allocator.free(self.tokens);
+        allocator.free(self.ple_conv_state);
+        allocator.free(self.gdn_conv_slab);
+        allocator.free(self.gdn_state_bank);
+        allocator.free(self.mtp_prev_tail);
+    }
+};
+
+pub fn buildSlotViews(entries: anytype) [MAX_SLOTS]?SlotView {
+    var views: [MAX_SLOTS]?SlotView = .{null} ** MAX_SLOTS;
+    for (entries, 0..) |opt, i| {
+        if (opt) |e| {
+            views[i] = .{
+                .tokens = e.snap.tokens,
+                .session_tag = e.session_tag,
+                .last_used_seq = e.last_used_seq,
+                .mtp_ready = e.snap.mtp_ready,
+                .pos = e.snap.pos,
+                .mtp_pos = e.snap.mtp_pos,
+            };
+        }
+    }
+    return views;
+}
+
+pub fn findBestArchiveMatch(
+    entries: anytype,
+    max_slots: usize,
+    prompt_ids: []const u32,
+    require_mtp: bool,
+    session_tag: u64,
+) ?ArchiveMatch {
+    if (max_slots == 0) return null;
+    const views = buildSlotViews(entries);
+    const idx = findBestMatch(views[0..max_slots], prompt_ids, require_mtp, session_tag) orelse return null;
+    const e = entries[idx] orelse return null;
+    return .{ .slot = idx, .len = e.snap.tokens.len };
+}
+
 inline fn align256(v: u64) u64 {
     return (v + 255) & ~@as(u64, 255);
 }

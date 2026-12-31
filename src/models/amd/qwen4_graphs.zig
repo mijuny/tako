@@ -2,7 +2,8 @@
 
 const std = @import("std");
 const replay = @import("../../hal/amd/replay.zig");
-const kabi = @import("../../kernels/abi.zig");
+const kabi = @import("../../kernels/amd/abi.zig");
+const sabi = @import("../../kernels/abi.zig");
 const qw = @import("qwen4_weights.zig");
 const q4_mod = @import("../qwen4_amd.zig");
 
@@ -54,7 +55,7 @@ pub fn recordQmm8(
     S: u32,
     out_mode: u32,
 ) !void {
-    const args = kabi.Qwen4QmmAffine8Args{
+    const args = sabi.Qwen4QmmAffine8Args{
         .x_addr = x_addr,
         .w_addr = q.w,
         .s_addr = q.s,
@@ -77,7 +78,7 @@ pub fn recordQmm8(
 }
 
 pub fn recordHcMix(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, hc: HcWeights, hyper_addr: u64, S: u32) !void {
-    const norm_args = kabi.Qwen4HcFuseArgs{
+    const norm_args = sabi.Qwen4HcFuseArgs{
         .a_addr = hyper_addr,
         .b_addr = hc.hc_norm,
         .c_addr = self.dAddr(self.sl.hc_normed),
@@ -102,7 +103,7 @@ pub fn recordHcMix(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, hc: HcWeigh
         // WMMA HC up-projection into scratch `gdn_qkv` (unused during HC mix) + mode=2 sigmoid combine!
         try recordQmm8(self, g, hc.up, self.dAddr(self.sl.hc_down_act), self.dAddr(self.sl.gdn_qkv), 0, HC_DIM, HC_LOWRANK, 64, S, 0);
         g.addBarrier();
-        const comb_args = kabi.Qwen4HcFuseArgs{
+        const comb_args = sabi.Qwen4HcFuseArgs{
             .a_addr = self.dAddr(self.sl.gdn_qkv),
             .b_addr = 0,
             .c_addr = 0,
@@ -117,7 +118,7 @@ pub fn recordHcMix(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, hc: HcWeigh
         try g.addDispatch(self.kernels.hc_fuse, .{ (DIM + 127) / 128, S, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&comb_args));
         g.addBarrier();
     } else if (S == 2) {
-        const up_args = kabi.Qwen4HcFuseArgs{
+        const up_args = sabi.Qwen4HcFuseArgs{
             .a_addr = self.dAddr(self.sl.hc_down_act),
             .b_addr = hc.up.w,
             .c_addr = hc.up.s,
@@ -132,7 +133,7 @@ pub fn recordHcMix(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, hc: HcWeigh
         try g.addDispatch(self.kernels.hc_fuse, .{ (DIM + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&up_args));
         g.addBarrier();
     } else {
-        const up_args = kabi.Qwen4HcFuseArgs{
+        const up_args = sabi.Qwen4HcFuseArgs{
             .a_addr = self.dAddr(self.sl.hc_down_act),
             .b_addr = hc.up.w,
             .c_addr = hc.up.s,
@@ -161,7 +162,7 @@ pub fn recordMoeBlock(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, lw: Laye
         };
         try g.addDispatch(self.kernels.moe_router_wmma, .{ (NUM_EXPERTS + 63) / 64, (S + 15) / 16, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&rpw));
     } else {
-        const rp0 = kabi.Qwen4MoeRouterArgs{
+        const rp0 = sabi.Qwen4MoeRouterArgs{
             .x_addr = self.dAddr(self.sl.mixed),
             .w_addr = lw.router_w,
             .idx_out_addr = self.dAddr(self.sl.router_logits),
@@ -192,7 +193,7 @@ pub fn recordMoeBlock(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, lw: Laye
         };
         try g.addDispatch(self.kernels.sh_gate_up_wmma, .{ (SHARED_INTER + 63) / 64, (S + 15) / 16, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&sh_gu_w));
     } else if (S == 2) {
-        const sh_gu = kabi.Qwen4ShGateUpArgs{
+        const sh_gu = sabi.Qwen4ShGateUpArgs{
             .x_addr = self.dAddr(self.sl.mixed),
             .gw_addr = lw.sh_gate.w,
             .gs_addr = lw.sh_gate.s,
@@ -206,7 +207,7 @@ pub fn recordMoeBlock(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, lw: Laye
         };
         try g.addDispatch(self.kernels.sh_gate_up_s2, .{ SHARED_INTER / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&sh_gu));
     } else {
-        const sh_gu = kabi.Qwen4ShGateUpArgs{
+        const sh_gu = sabi.Qwen4ShGateUpArgs{
             .x_addr = self.dAddr(self.sl.mixed),
             .gw_addr = lw.sh_gate.w,
             .gs_addr = lw.sh_gate.s,
@@ -229,7 +230,7 @@ pub fn recordMoeBlock(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, lw: Laye
     else
         self.dAddr(self.sl.top8_idx);
 
-    const rp1 = kabi.Qwen4MoeRouterArgs{
+    const rp1 = sabi.Qwen4MoeRouterArgs{
         .x_addr = self.dAddr(self.sl.router_logits),
         .w_addr = 0,
         .idx_out_addr = top8_idx_addr,
@@ -296,7 +297,7 @@ pub fn recordMoeBlock(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, lw: Laye
         try g.addDispatch(self.kernels.moe_down_wmma_tier, .{ (DIM + 63) / 64, max_tiles, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&dn_w));
         g.addBarrier();
 
-        const comb = kabi.Qwen4MoeCombineArgs{
+        const comb = sabi.Qwen4MoeCombineArgs{
             .moe_out_addr = self.dAddr(self.sl.moe_down_out),
             .rw_addr = self.dAddr(self.sl.top8_w),
             .sh_out_addr = self.dAddr(self.sl.sh_out),
@@ -355,7 +356,7 @@ pub fn recordAttnQkRope(
     S: u32,
     pos_addr: u64,
 ) !void {
-    const qkr = kabi.Qwen4AttnQkRopeQ8Args{
+    const qkr = sabi.Qwen4AttnQkRopeQ8Args{
         .qg_in_addr = qg_addr,
         .k_in_addr = k_addr,
         .v_in_addr = v_addr,
@@ -389,7 +390,7 @@ pub fn recordAttnSdpa(
 ) !void {
     const num_splits: u32 = Qwen4Amd.bucketNumSplits(bk, S);
     const use_split = (num_splits > 1);
-    var sdpa = kabi.Qwen4AttnSdpaQ8Args{
+    var sdpa = sabi.Qwen4AttnSdpaQ8Args{
         .q_addr = q_addr,
         .qg_addr = qg_addr,
         .k_cache_addr = ac.k_addr,
@@ -430,7 +431,7 @@ pub fn recordMtpStep(
     pos_addr_sdpa: u64,
 ) !void {
     // 1. Embed affine8 (1 stream -> sl.ple_emb_vram[S, 2048])
-    const emb = kabi.Qwen4EmbedAffine8Args{
+    const emb = sabi.Qwen4EmbedAffine8Args{
         .w_addr = self.embed_tokens.w,
         .s_addr = self.embed_tokens.s,
         .b_addr = self.embed_tokens.b,
@@ -447,8 +448,8 @@ pub fn recordMtpStep(
     g.addBarrier();
 
     // 2. Concurrent pre_fc_norm_embedding & pre_fc_norm_hidden
-    const ne = kabi.Qwen4MtpPrepArgs{ .a_addr = self.dAddr(self.sl.ple_emb_vram), .b_addr = mtp.pre_fc_norm_embedding, .c_addr = self.dAddr(self.sl.ple_val), .dim = DIM, .eps = RMS_EPS, .mode = 0 };
-    const nh = kabi.Qwen4MtpPrepArgs{ .a_addr = hidden_in_addr, .b_addr = mtp.pre_fc_norm_hidden, .c_addr = self.dAddr(self.sl.hc_normed), .dim = HC_DIM, .eps = RMS_EPS, .mode = 0 };
+    const ne = sabi.Qwen4MtpPrepArgs{ .a_addr = self.dAddr(self.sl.ple_emb_vram), .b_addr = mtp.pre_fc_norm_embedding, .c_addr = self.dAddr(self.sl.ple_val), .dim = DIM, .eps = RMS_EPS, .mode = 0 };
+    const nh = sabi.Qwen4MtpPrepArgs{ .a_addr = hidden_in_addr, .b_addr = mtp.pre_fc_norm_hidden, .c_addr = self.dAddr(self.sl.hc_normed), .dim = HC_DIM, .eps = RMS_EPS, .mode = 0 };
     try g.addDispatch(self.kernels.mtp_prep, .{ S, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&ne));
     try g.addDispatch(self.kernels.mtp_prep, .{ S, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&nh));
     g.addBarrier();
@@ -459,7 +460,7 @@ pub fn recordMtpStep(
     g.addBarrier();
 
     // 4. Unit-weight combine into 4 HC streams -> sl.hyper[S, 8192]
-    const cb = kabi.Qwen4MtpPrepArgs{ .a_addr = self.dAddr(self.sl.ple_key), .b_addr = self.dAddr(self.sl.block_out), .c_addr = self.dAddr(self.sl.hyper), .dim = DIM, .eps = RMS_EPS, .mode = 1 };
+    const cb = sabi.Qwen4MtpPrepArgs{ .a_addr = self.dAddr(self.sl.ple_key), .b_addr = self.dAddr(self.sl.block_out), .c_addr = self.dAddr(self.sl.hyper), .dim = DIM, .eps = RMS_EPS, .mode = 1 };
     try g.addDispatch(self.kernels.mtp_prep, .{ DIM / 256, S, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&cb));
     g.addBarrier();
 
@@ -518,7 +519,7 @@ pub fn recordMtpStep(
 
     // 6. Final HC mixer + 6-bit LM head + 2-stage Argmax -> out_tok_addr
     try recordHcMix(self, g, mtp.final_mixer, last_h_addr, 1);
-    const lm = kabi.Qwen4QmmAffine6Args{
+    const lm = sabi.Qwen4QmmAffine6Args{
         .x_addr = self.dAddr(self.sl.mixed),
         .w_addr = self.lm_head.w,
         .s_addr = self.lm_head.s,
@@ -532,7 +533,7 @@ pub fn recordMtpStep(
     try g.addDispatch(self.kernels.qmm_affine6, .{ (VOCAB + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&lm));
     g.addBarrier();
 
-    const am0 = kabi.Qwen4ArgmaxFastArgs{
+    const am0 = sabi.Qwen4ArgmaxFastArgs{
         .logits_bf16 = self.dAddr(self.sl.mtp_logits_bf16),
         .part_val_addr = self.dAddr(self.sl.argmax_part_val),
         .part_idx_addr = self.dAddr(self.sl.argmax_part_idx),
@@ -559,7 +560,7 @@ pub fn recordPrefillMtpObserve(
 ) !void {
     g.addBarrier();
     if (!is_first) {
-        const cp_tail = kabi.Qwen4MtpPrepArgs{
+        const cp_tail = sabi.Qwen4MtpPrepArgs{
             .a_addr = self.dAddr(self.sl.mtp_prev_tail),
             .b_addr = 0,
             .c_addr = self.dAddr(self.sl.mtp_hidden_in),
@@ -571,7 +572,7 @@ pub fn recordPrefillMtpObserve(
     }
     if (S > 1) {
         const shift: u64 = if (!is_first) 1 else 0;
-        const cp_mid = kabi.Qwen4MtpPrepArgs{
+        const cp_mid = sabi.Qwen4MtpPrepArgs{
             .a_addr = self.dAddr(self.sl.hyper),
             .b_addr = 0,
             .c_addr = self.dAddr(self.sl.mtp_hidden_in) + shift * HC_DIM * 2,
@@ -582,7 +583,7 @@ pub fn recordPrefillMtpObserve(
         try g.addDispatch(self.kernels.mtp_prep, .{ (HC_DIM * (S - 1)) / 256, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&cp_mid));
     }
     g.addBarrier();
-    const cp_save = kabi.Qwen4MtpPrepArgs{
+    const cp_save = sabi.Qwen4MtpPrepArgs{
         .a_addr = self.dAddr(self.sl.hyper) + @as(u64, S - 1) * HC_DIM * 2,
         .b_addr = 0,
         .c_addr = self.dAddr(self.sl.mtp_prev_tail),
@@ -621,7 +622,7 @@ pub fn recordLmHeadAndArgmax(
 ) !void {
     try recordHcMix(self, g, self.final_mixer, hyper_addr, head_s);
 
-    const lm = kabi.Qwen4QmmAffine6Args{
+    const lm = sabi.Qwen4QmmAffine6Args{
         .x_addr = self.dAddr(self.sl.mixed),
         .w_addr = self.lm_head.w,
         .s_addr = self.lm_head.s,
@@ -637,7 +638,7 @@ pub fn recordLmHeadAndArgmax(
 
     if (for_spec_mtp) {
         // Concurrently with LM Head, snapshot trunk hyper[0..2] -> mtp_hidden_in[0..2]
-        const cp_h = kabi.Qwen4MtpPrepArgs{
+        const cp_h = sabi.Qwen4MtpPrepArgs{
             .a_addr = hyper_addr,
             .b_addr = 0,
             .c_addr = self.dAddr(self.sl.mtp_hidden_in),
@@ -649,7 +650,7 @@ pub fn recordLmHeadAndArgmax(
     }
     g.addBarrier();
 
-    const am0 = kabi.Qwen4ArgmaxFastArgs{
+    const am0 = sabi.Qwen4ArgmaxFastArgs{
         .logits_bf16 = self.dAddr(self.sl.logits_bf16),
         .part_val_addr = self.dAddr(self.sl.argmax_part_val),
         .part_idx_addr = self.dAddr(self.sl.argmax_part_idx),
@@ -669,7 +670,7 @@ pub fn recordLmHeadAndArgmax(
     g.addBarrier();
 
     if (for_spec_mtp) {
-        const mk_toks = kabi.Qwen4MtpPrepArgs{
+        const mk_toks = sabi.Qwen4MtpPrepArgs{
             .a_addr = self.ioAddr(self.io_layout.tok_ids),
             .b_addr = self.ioAddr(self.io_layout.out_tok),
             .c_addr = self.dAddr(self.sl.mtp_tok_ids),
@@ -680,7 +681,7 @@ pub fn recordLmHeadAndArgmax(
         try g.addDispatch(self.kernels.mtp_prep, .{ 1, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&mk_toks));
     }
 
-    const cc = kabi.Qwen4CandCompactArgs{
+    const cc = sabi.Qwen4CandCompactArgs{
         .logits_bf16 = self.dAddr(self.sl.logits_bf16),
         .out_val_addr = self.ioAddr(self.io_layout.out_val),
         .cand_cnt_addr = self.dAddr(self.sl.cand_cnt),
@@ -701,7 +702,7 @@ pub fn recordForward(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, S: u32, b
     const mtp_pos_sdpa_addr = pos_ctrl_addr + 128;
 
     // 1. Embed affine8 + 4x HC tile (+ optional PLE staging)
-    const emb = kabi.Qwen4EmbedAffine8Args{
+    const emb = sabi.Qwen4EmbedAffine8Args{
         .w_addr = self.embed_tokens.w,
         .s_addr = self.embed_tokens.s,
         .b_addr = self.embed_tokens.b,
@@ -726,7 +727,7 @@ pub fn recordForward(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, S: u32, b
             try recordQmm8(self, g, self.ple.value_proj, self.dAddr(self.sl.ple_emb_vram), self.dAddr(self.sl.ple_val), 0, DIM, DIM, 64, S, 0);
             g.addBarrier();
 
-            const pg = kabi.Qwen4PlePostArgs{
+            const pg = sabi.Qwen4PlePostArgs{
                 .a_addr = self.dAddr(self.sl.ple_key),
                 .b_addr = self.dAddr(self.sl.hyper),
                 .c_addr = self.dAddr(self.sl.ple_val),
@@ -743,7 +744,7 @@ pub fn recordForward(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, S: u32, b
             try g.addDispatch(self.kernels.ple_gate, .{ HC_COUNT, S, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&pg));
             g.addBarrier();
 
-            const pc = kabi.Qwen4PlePostArgs{
+            const pc = sabi.Qwen4PlePostArgs{
                 .a_addr = self.dAddr(self.sl.ple_conv_in),
                 .b_addr = self.dAddr(self.sl.ple_gated),
                 .c_addr = self.dAddr(self.sl.hyper),
@@ -776,7 +777,7 @@ pub fn recordForward(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, S: u32, b
             try recordQmm8(self, g, lw.in_proj_b, self.dAddr(self.sl.mixed), b_addr, 0, GDN_NV, DIM, 64, S, 0);
             g.addBarrier();
 
-            const cv = kabi.Qwen4GdnConvArgs{
+            const cv = sabi.Qwen4GdnConvArgs{
                 .x_addr = self.dAddr(self.sl.gdn_qkv),
                 .state_addr = gc.conv_addr,
                 .w_addr = lw.gdn_conv_w,
@@ -794,7 +795,7 @@ pub fn recordForward(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, S: u32, b
             const cur_st = self.gdnStateAddrFor(gc, gdn_bank);
             const out_st = if (spec_verify_mtp) self.gdnStateAddrFor(gc, alt_bank) else cur_st;
             // Overlap `in_proj_z` with `gdn_delta` (`flags=3` skips reading `gdn_z`; `rmsnorm_gated` consumes both after barrier!)
-            const dl = kabi.Qwen4GdnDeltaArgs{
+            const dl = sabi.Qwen4GdnDeltaArgs{
                 .qkv_addr = qkv_silu_addr,
                 .a_addr = a_addr,
                 .b_addr = b_addr,
@@ -815,7 +816,7 @@ pub fn recordForward(self: *const Qwen4Amd, g: *replay.AmdReplayGraph, S: u32, b
             try recordQmm8(self, g, lw.in_proj_z, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_z), 0, GDN_VAL_DIM, DIM, 64, S, 0);
             g.addBarrier();
 
-            const rn = kabi.Qwen4RmsNormGatedArgs{
+            const rn = sabi.Qwen4RmsNormGatedArgs{
                 .x_addr = self.dAddr(self.sl.gdn_y),
                 .z_addr = self.dAddr(self.sl.gdn_z),
                 .w_addr = lw.gdn_norm_w,

@@ -635,7 +635,7 @@ pub const ChunkedDecoder = struct {
     }
 };
 
-pub fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8, max_body_bytes: usize) ![]u8 {
+fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8, max_body_bytes: usize) ![]u8 {
     var dec = ChunkedDecoder{ .max_body_bytes = max_body_bytes };
     errdefer dec.deinit(allocator);
     const done = try dec.feed(allocator, raw);

@@ -118,31 +118,17 @@ fn readStruct(comptime T: type, bytes: []const u8, off: usize) !T {
     return out;
 }
 
-fn vaRangeInLoadSegment(elf: []const u8, ehdr: Elf64Ehdr, va: u64, len: u64) bool {
+fn vaRangeInLoadSegment(elf: []const u8, ehdr: Elf64Ehdr, va: u64, len: u64, file_backed: bool) bool {
     const phoff_u = std.math.cast(usize, ehdr.e_phoff) orelse return false;
     for (0..ehdr.e_phnum) |i| {
         const ph_stride = std.math.mul(usize, i, @as(usize, ehdr.e_phentsize)) catch return false;
         const off = std.math.add(usize, phoff_u, ph_stride) catch return false;
         const ph = readStruct(Elf64Phdr, elf, off) catch return false;
-        if (ph.p_type != PT_LOAD or ph.p_memsz == 0) continue;
+        const seg_sz = if (file_backed) ph.p_filesz else ph.p_memsz;
+        if (ph.p_type != PT_LOAD or seg_sz == 0) continue;
         if (va >= ph.p_vaddr) {
             const rel = va - ph.p_vaddr;
-            if (rel <= ph.p_memsz and ph.p_memsz - rel >= len) return true;
-        }
-    }
-    return false;
-}
-
-fn vaRangeInFileBackedLoadSegment(elf: []const u8, ehdr: Elf64Ehdr, va: u64, len: u64) bool {
-    const phoff_u = std.math.cast(usize, ehdr.e_phoff) orelse return false;
-    for (0..ehdr.e_phnum) |i| {
-        const ph_stride = std.math.mul(usize, i, @as(usize, ehdr.e_phentsize)) catch return false;
-        const off = std.math.add(usize, phoff_u, ph_stride) catch return false;
-        const ph = readStruct(Elf64Phdr, elf, off) catch return false;
-        if (ph.p_type != PT_LOAD or ph.p_filesz == 0) continue;
-        if (va >= ph.p_vaddr) {
-            const rel = va - ph.p_vaddr;
-            if (rel <= ph.p_filesz and ph.p_filesz - rel >= len) return true;
+            if (rel <= seg_sz and seg_sz - rel >= len) return true;
         }
     }
     return false;
@@ -214,7 +200,7 @@ pub fn inspectImage(elf: []const u8) !ParsedImage {
                 const rtype: u32 = @truncate(rela.r_info);
                 if (rtype != R_AMDGPU_NONE and rtype != R_AMDGPU_RELATIVE64) return HsacoError.UnsupportedRelocation;
                 if (rtype == R_AMDGPU_RELATIVE64) {
-                    if (!vaRangeInLoadSegment(elf, ehdr, rela.r_offset, 8)) return HsacoError.InvalidElf;
+                    if (!vaRangeInLoadSegment(elf, ehdr, rela.r_offset, 8, false)) return HsacoError.InvalidElf;
                 }
             }
         }
@@ -268,7 +254,7 @@ pub fn loadSegments(elf: []const u8, img: ParsedImage, dst: []u8, load_bias: u64
                 const rela = try readStruct(Elf64Rela, elf, roff);
                 const rtype: u32 = @truncate(rela.r_info);
                 if (rtype == R_AMDGPU_RELATIVE64) {
-                    if (!vaRangeInLoadSegment(elf, ehdr, rela.r_offset, 8)) return HsacoError.InvalidElf;
+                    if (!vaRangeInLoadSegment(elf, ehdr, rela.r_offset, 8, false)) return HsacoError.InvalidElf;
                     if (rela.r_offset < img.min_vaddr) return HsacoError.InvalidElf;
                     const dst_off_u64 = rela.r_offset - img.min_vaddr;
                     if (dst_off_u64 > img.load_span or img.load_span - dst_off_u64 < 8) return HsacoError.InvalidElf;
@@ -316,7 +302,7 @@ pub fn findKernel(elf: []const u8, img: ParsedImage, loaded_image: []const u8, n
                 const rel = sym.st_value - img.min_vaddr;
                 if ((rel & 63) != 0) return HsacoError.InvalidKernelDescriptor;
                 if (rel > loaded_image.len or loaded_image.len - rel < 64) return HsacoError.InvalidKernelDescriptor;
-                if (!vaRangeInFileBackedLoadSegment(elf, ehdr, sym.st_value, 64)) return HsacoError.InvalidKernelDescriptor;
+                if (!vaRangeInLoadSegment(elf, ehdr, sym.st_value, 64, true)) return HsacoError.InvalidKernelDescriptor;
                 var desc: abi.AmdHsaKernelDescriptor = undefined;
                 @memcpy(std.mem.asBytes(&desc), loaded_image[@intCast(rel)..@intCast(rel + 64)]);
 

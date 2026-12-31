@@ -96,7 +96,7 @@ pub fn setBits(words: []u32, comptime lo: u32, comptime hi: u32, val: u64) QmdEr
 }
 
 /// Extract inclusive bit range `[lo..hi]` (helper for unit tests & verification).
-pub fn getBits(words: []const u32, comptime lo: u32, comptime hi: u32) u64 {
+fn getBits(words: []const u32, comptime lo: u32, comptime hi: u32) u64 {
     comptime std.debug.assert(hi >= lo);
     const width: u32 = hi - lo + 1;
     comptime std.debug.assert(width <= 64);

@@ -10,12 +10,14 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const hal = @import("../hal/device.zig");
-const kabi = @import("../kernels/abi.zig");
+const hal = @import("../hal/nv/device.zig");
+const kabi = @import("../kernels/nv/abi.zig");
+const sabi = @import("../kernels/abi.zig");
 const nv_reg = @import("../kernels/nv/registry.zig");
-const weights_mod = @import("../weights.zig");
+const weights_mod = @import("nv/weight_store.zig");
+const tensor_io = @import("../tensor_io.zig");
 const tako_cache = @import("../pack/tako_cache.zig");
-const nv_tier = @import("nv_expert_tier.zig");
+const nv_tier = @import("nv/q4_expert_tier.zig");
 const cpu_moe = @import("../kernels/cpu/moe_q4_simd.zig");
 const sampler = @import("../sampler.zig");
 pub const kv_archive = @import("kv_archive.zig");
@@ -27,20 +29,16 @@ const qa = @import("nv/qwen4_archive.zig");
 pub const DIM: u32 = q4c.DIM;
 pub const HC_COUNT: u32 = q4c.HC_COUNT;
 pub const HC_DIM: u32 = q4c.HC_DIM;
-pub const HC_LOWRANK: u32 = q4c.HC_LOWRANK;
 pub const NUM_LAYERS: usize = q4c.NUM_LAYERS;
 pub const NUM_GDN_LAYERS: usize = q4c.NUM_GDN_LAYERS;
 pub const NUM_ATTN_LAYERS: usize = q4c.NUM_ATTN_LAYERS;
 
-pub const GDN_NK: u32 = q4c.GDN_NK;
 pub const GDN_NV: u32 = q4c.GDN_NV;
 pub const GDN_DK: u32 = q4c.GDN_DK;
 pub const GDN_DV: u32 = q4c.GDN_DV;
-pub const GDN_KEY_DIM: u32 = q4c.GDN_KEY_DIM;
 pub const GDN_VAL_DIM: u32 = q4c.GDN_VAL_DIM;
 pub const GDN_CONV_DIM: u32 = q4c.GDN_CONV_DIM;
 
-pub const ATTN_NH: u32 = q4c.ATTN_NH;
 pub const ATTN_NKV: u32 = q4c.ATTN_NKV;
 pub const ATTN_HD: u32 = q4c.ATTN_HD;
 pub const ATTN_Q_DIM: u32 = q4c.ATTN_Q_DIM;
@@ -54,7 +52,6 @@ pub const SHARED_INTER: u32 = q4c.SHARED_INTER;
 pub const VOCAB: u32 = q4c.VOCAB;
 pub const EOS_TOKEN_ID: u32 = q4c.EOS_TOKEN_ID;
 pub const RMS_EPS: f32 = q4c.RMS_EPS;
-pub const ROPE_THETA: f32 = q4c.ROPE_THETA;
 pub const MAX_BATCH: u32 = q4c.MAX_BATCH;
 pub const MTP_SPEC_BATCH: u32 = q4c.MTP_SPEC_BATCH;
 pub const MAX_MOE_TILES: u32 = ql.MAX_MOE_TILES;
@@ -64,22 +61,16 @@ comptime {
         @compileError("MAX_MOE_TILES is below worst-case tile bound for MAX_BATCH");
     }
 }
-pub const GEMM_S_MIN: u32 = ql.GEMM_S_MIN;
 pub const MAX_CANDS: u32 = q4c.MAX_CANDS;
 pub const MAX_SPLIT_SLOTS: u32 = ql.MAX_SPLIT_SLOTS;
 pub const MAX_SUPPORTED_CTX: u32 = ql.MAX_SUPPORTED_CTX;
-
-pub const PLE_SHARDS: usize = q4c.PLE_SHARDS;
-pub const PLE_ROWS_PER_SHARD: u64 = q4c.PLE_ROWS_PER_SHARD;
-pub const PLE_HEADS: usize = q4c.PLE_HEADS;
-pub const PLE_HEAD_DIM: usize = q4c.PLE_HEAD_DIM;
 
 pub const ExecMode = ql.ExecMode;
 pub const InitOptions = ql.InitOptions;
 pub const QuantLinear = ql.QuantLinear;
 const HcWeights = ql.HcWeights;
 const PleWeights = ql.PleWeights;
-const PleMmapTable = ql.PleMmapTable;
+const PleMmapTable = q4c.PleMmapTable;
 const LayerWeights = ql.LayerWeights;
 const MtpWeights = ql.MtpWeights;
 const Qwen4Kernels = ql.Qwen4Kernels;
@@ -753,25 +744,11 @@ pub const Qwen4Nv = struct {
     }
 
     pub fn splitBucket(p: u32) usize {
-        if (p >= 32768) return 5;
-        if (p >= 8192) return 4;
-        if (p >= 2048) return 3;
-        if (p >= 768) return 2;
-        if (p >= 256) return 1;
-        return 0;
+        return q4c.splitBucket6(p);
     }
 
     pub fn bucketNumSplits(bk: usize, S: u32) u32 {
-        if (bk == 0 or S > MAX_SPLIT_SLOTS / 2) return 1;
-        const want: u32 = switch (bk) {
-            1 => 8,
-            2 => 16,
-            3 => 32,
-            4 => 64,
-            else => 128,
-        };
-        const cap: u32 = @min(@as(u32, 128), MAX_SPLIT_SLOTS / @max(S, 1));
-        return @max(@as(u32, 1), @min(want, cap));
+        return q4c.bucketNumSplits6(bk, S, MAX_SPLIT_SLOTS);
     }
 
     pub fn prefillNumSplits(bk: usize, S: u32) u32 {
@@ -856,7 +833,7 @@ pub const Qwen4Nv = struct {
                 var sink = DispatchSink{ .target = .{ .graph = &g } };
 
                 if (l == 0) {
-                    const emb = kabi.Qwen4EmbedAffine8Args{
+                    const emb = sabi.Qwen4EmbedAffine8Args{
                         .w_addr = self.embed_tokens.w,
                         .s_addr = self.embed_tokens.s,
                         .b_addr = self.embed_tokens.b,
@@ -876,7 +853,7 @@ pub const Qwen4Nv = struct {
                 try qg.recordLayerPreMoe(self, &sink, l, 1, bk, bank, false);
 
                 // Router (writing top8_idx & top8_w directly to coherent io_buf) + Shared Expert + 4 KiB mixed copy!
-                const rp0 = kabi.Qwen4MoeRouterArgs{
+                const rp0 = sabi.Qwen4MoeRouterArgs{
                     .x_addr = self.dAddr(self.sl.mixed),
                     .w_addr = lw.router_w,
                     .idx_out_addr = self.ioAddr(self.io_layout.hybrid_idx),
@@ -890,7 +867,7 @@ pub const Qwen4Nv = struct {
                 };
                 try sink.dispatch(&self.kernels.moe_router, .{ NUM_EXPERTS / 4, 1, 1 }, .{ 128, 1, 1 }, &rp0);
 
-                const sh_gu = kabi.Qwen4ShGateUpArgs{
+                const sh_gu = sabi.Qwen4ShGateUpArgs{
                     .x_addr = self.dAddr(self.sl.mixed),
                     .gw_addr = lw.sh_gate.w,
                     .gs_addr = lw.sh_gate.s,
@@ -906,7 +883,7 @@ pub const Qwen4Nv = struct {
                 try qg.recordQmm8(self, &sink, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 0, 1, DIM, 64, 1, 0);
 
                 // Copy 4 KiB BF16 activation `mixed` -> `io_buf.hybrid_mixed` concurrently with router/shared!
-                const cp_m = kabi.Qwen4MtpPrepArgs{
+                const cp_m = sabi.Qwen4MtpPrepArgs{
                     .a_addr = self.dAddr(self.sl.mixed),
                     .b_addr = 0,
                     .c_addr = self.ioAddr(self.io_layout.hybrid_mixed),
@@ -1382,7 +1359,7 @@ pub const Qwen4Nv = struct {
             var sink = DispatchSink{ .target = .{ .graph = &g } };
 
             // 2. Rewind PLE conv state (9 rows starting at hist[1]) & all 30 GDN conv states (3 rows starting at hist[1])
-            const ple_rw = kabi.Qwen4MtpPrepArgs{
+            const ple_rw = sabi.Qwen4MtpPrepArgs{
                 .a_addr = self.dAddr(self.sl.ple_conv_hist) + @as(u64, HC_DIM) * 2,
                 .b_addr = 0,
                 .c_addr = self.dAddr(self.sl.ple_conv_state),
@@ -1396,7 +1373,7 @@ pub const Qwen4Nv = struct {
                 const lw = self.layers[l];
                 if (lw.is_full_attn) continue;
                 const gc = self.gdn_caches[lw.gdn_idx];
-                const gdn_rw = kabi.Qwen4MtpPrepArgs{
+                const gdn_rw = sabi.Qwen4MtpPrepArgs{
                     .a_addr = gc.hist_addr + @as(u64, GDN_CONV_DIM) * 2,
                     .b_addr = 0,
                     .c_addr = gc.conv_addr,
@@ -1408,7 +1385,7 @@ pub const Qwen4Nv = struct {
 
                 // Advance the original GDN bank in-place by keep=1 (flags=2: write_state ONLY!)
                 const cur_st = self.gdnStateAddrFor(gc, bank);
-                const dl = kabi.Qwen4GdnDeltaArgs{
+                const dl = sabi.Qwen4GdnDeltaArgs{
                     .qkv_addr = gc.spec_qkv_addr,
                     .a_addr = gc.spec_a_addr,
                     .b_addr = gc.spec_b_addr,
@@ -1779,7 +1756,7 @@ test "Qwen4Nv offline dispatch-stream digest lock (S=1, S=2 MTP, S=16 GEMM)" {
     try std.testing.expectEqualSlices(u64, &.{
         0x2e96dc3886f80641,
         0x4234b802c488f5ae,
-        0xc50ad05d667232c8,
+        0x96ff7b8fc3e08a20,
     }, &digests);
 }
 

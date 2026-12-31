@@ -13,17 +13,35 @@
 const std = @import("std");
 const linux = std.os.linux;
 const safetensors = @import("../safetensors.zig");
-const weights_mod = @import("../weights.zig");
+const weights_mod = @import("../tensor_io.zig");
 
 pub const MAGIC = "TAKO0001".*;
 pub const FORMAT_VERSION: u32 = 1;
 pub const LAYOUT_QWEN4_35B_A3B_OQ4E: u32 = 1;
+pub const LAYOUT_MISTRAL5_NANO_95B_MXFP4: u32 = 2;
 pub const PAGE_ALIGN: u64 = 4096;
 
 pub const FLAG_NORM_FOLDED_ONE: u32 = 1 << 0;
 pub const FLAG_CONTIGUOUS_EXPERTS: u32 = 1 << 1;
 pub const FLAG_HAS_MTP: u32 = 1 << 2;
 pub const FLAG_HAS_PAYLOAD_CRC: u32 = 1 << 3;
+/// Per-expert IEEE CRC32 table stored immediately after `strtab` (offset in `header.reserved[0..8]`).
+pub const FLAG_HAS_EXPERT_CRC: u32 = 1 << 4;
+
+// Canonical Mistral 5 Nano 95B-A7B MXFP4 expert block geometry (4 KiB aligned for O_DIRECT!):
+//   w1 (gate+up): [4096, 768/2] = 1,572,864 B, w1_s: [4096, 24] = 98,304 B
+//   w2 (down):    [768, 4096/2] = 1,572,864 B, w2_s: [768, 128] = 98,304 B
+//   Total = 3,342,336 B (816 * 4096 B exact -> zero bounce padding under O_DIRECT!)
+pub const M5_EXP_OFF_W1: u64 = 0;
+pub const M5_EXP_OFF_W1S: u64 = 1_572_864;
+pub const M5_EXP_OFF_W2: u64 = 1_671_168;
+pub const M5_EXP_OFF_W2S: u64 = 3_244_032;
+pub const M5_EXP_TOTAL_BYTES: u64 = 3_342_336;
+pub const M5_NUM_EXPERTS: u32 = 512;
+pub const M5_MAX_EXPERT_LAYERS: usize = 32;
+comptime {
+    if (M5_EXP_TOTAL_BYTES % PAGE_ALIGN != 0) @compileError("M5 expert block must be 4 KiB aligned for O_DIRECT");
+}
 
 pub const TENSOR_FLAG_FOLDED_ONE: u16 = 1 << 0;
 pub const TENSOR_FLAG_HOST_ONLY: u16 = 1 << 1;
@@ -146,16 +164,7 @@ comptime {
     if (@sizeOf(TakoExpertLayerEntry) != 32) @compileError("TakoExpertLayerEntry must be 32 bytes");
 }
 
-pub fn shouldFoldOne(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".hc_norm.weight") or
-        std.mem.endsWith(u8, name, ".ple.norm_key.weight") or
-        std.mem.endsWith(u8, name, ".ple.norm_query.weight") or
-        std.mem.endsWith(u8, name, ".ple.norm_conv.weight") or
-        std.mem.endsWith(u8, name, ".self_attn.q_norm.weight") or
-        std.mem.endsWith(u8, name, ".self_attn.k_norm.weight") or
-        std.mem.endsWith(u8, name, "pre_fc_norm_embedding.weight") or
-        std.mem.endsWith(u8, name, "pre_fc_norm_hidden.weight");
-}
+pub const shouldFoldOne = @import("../models/qwen4_common.zig").shouldFoldOne;
 
 pub fn shouldKeepHostOnly(name: []const u8) bool {
     return std.mem.indexOf(u8, name, ".ple.ple_embedding.") != null or
@@ -786,6 +795,8 @@ pub const TakoCache = struct {
     tensors: []OpenedTensor,
     tensor_map: std.StringHashMap(usize),
     expert_layers: []TakoExpertLayerEntry,
+    expert_crcs_off: u64 = 0,
+    expert_crcs_count: u64 = 0,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8, expected_fingerprint: ?[32]u8) !TakoCache {
         const path_z = try allocator.dupeZ(u8, path);
@@ -812,8 +823,10 @@ pub const TakoCache = struct {
         if (!std.mem.eql(u8, &hdr.magic, &MAGIC)) return error.InvalidTakoMagic;
         if (hdr.version != FORMAT_VERSION or hdr.header_bytes != @sizeOf(TakoHeader)) return error.UnsupportedTakoVersion;
         if (hdr.header_crc32 != headerCrc(&hdr)) return error.CorruptTakoHeader;
-        if (hdr.layout_id != LAYOUT_QWEN4_35B_A3B_OQ4E) return error.UnsupportedTakoLayout;
-        const known_flags = FLAG_NORM_FOLDED_ONE | FLAG_CONTIGUOUS_EXPERTS | FLAG_HAS_MTP | FLAG_HAS_PAYLOAD_CRC;
+        if (hdr.layout_id != LAYOUT_QWEN4_35B_A3B_OQ4E and hdr.layout_id != LAYOUT_MISTRAL5_NANO_95B_MXFP4) {
+            return error.UnsupportedTakoLayout;
+        }
+        const known_flags = FLAG_NORM_FOLDED_ONE | FLAG_CONTIGUOUS_EXPERTS | FLAG_HAS_MTP | FLAG_HAS_PAYLOAD_CRC | FLAG_HAS_EXPERT_CRC;
         if ((hdr.flags & ~known_flags) != 0) return error.UnsupportedTakoFlags;
         if (hdr.expert_layer_count > 0 and (hdr.flags & FLAG_CONTIGUOUS_EXPERTS) == 0) return error.InvalidTakoCache;
         if (hdr.total_file_bytes != file_size) return error.TruncatedTakoCache;
@@ -893,28 +906,50 @@ pub const TakoCache = struct {
 
         const expert_layers = try allocator.alloc(TakoExpertLayerEntry, hdr.expert_layer_count);
         errdefer allocator.free(expert_layers);
+        const is_m5 = (hdr.layout_id == LAYOUT_MISTRAL5_NANO_95B_MXFP4);
+        const max_layers: usize = if (is_m5) M5_MAX_EXPERT_LAYERS else NUM_DECODER_LAYERS;
+        const exp_count_expected: u32 = if (is_m5) M5_NUM_EXPERTS else NUM_EXPERTS;
+        const exp_stride_expected: u64 = if (is_m5) M5_EXP_TOTAL_BYTES else EXP_TOTAL_BYTES;
         var seen_layers = [_]bool{false} ** NUM_DECODER_LAYERS;
         var seen_mtp = false;
+        var total_exp_slots: u64 = 0;
         for (0..hdr.expert_layer_count) |i| {
             var ent: TakoExpertLayerEntry = undefined;
             @memcpy(std.mem.asBytes(&ent), ed_raw[i * @sizeOf(TakoExpertLayerEntry) ..][0..@sizeOf(TakoExpertLayerEntry)]);
             if (ent.layer_id == MTP_LAYER_ID) {
                 if (seen_mtp) return error.DuplicateExpertLayer;
                 seen_mtp = true;
-            } else if (ent.layer_id < NUM_DECODER_LAYERS) {
+            } else if (ent.layer_id < max_layers) {
                 if (seen_layers[ent.layer_id]) return error.DuplicateExpertLayer;
                 seen_layers[ent.layer_id] = true;
             } else {
                 return error.InvalidTakoCache;
             }
-            if (ent.num_experts != NUM_EXPERTS or ent.expert_stride_bytes != EXP_TOTAL_BYTES) return error.InvalidTakoCache;
+            if (is_m5) {
+                if (ent.num_experts == 0 or ent.num_experts > exp_count_expected) return error.InvalidTakoCache;
+                if (ent.expert_stride_bytes == 0 or (ent.expert_stride_bytes % PAGE_ALIGN) != 0) return error.InvalidTakoCache;
+                if (ent.num_experts == exp_count_expected and ent.expert_stride_bytes != exp_stride_expected) return error.InvalidTakoCache;
+            } else {
+                if (ent.num_experts != exp_count_expected or ent.expert_stride_bytes != exp_stride_expected) return error.InvalidTakoCache;
+            }
             const l_bytes = std.math.mul(u64, ent.num_experts, ent.expert_stride_bytes) catch return error.InvalidTakoCache;
             const l_end = std.math.add(u64, ent.data_offset, l_bytes) catch return error.InvalidTakoCache;
             if (ent.data_offset < prev_end or (ent.data_offset % PAGE_ALIGN) != 0 or l_end > hdr.dir_offset) {
                 return error.InvalidTakoCache;
             }
             prev_end = l_end;
+            total_exp_slots += ent.num_experts;
             expert_layers[i] = ent;
+        }
+
+        var expert_crcs_off: u64 = 0;
+        var expert_crcs_count: u64 = 0;
+        if ((hdr.flags & FLAG_HAS_EXPERT_CRC) != 0) {
+            expert_crcs_off = std.mem.readInt(u64, hdr.reserved[0..8], .little);
+            expert_crcs_count = total_exp_slots;
+            const crc_bytes = std.math.mul(u64, expert_crcs_count, 4) catch return error.InvalidTakoCache;
+            const crc_end = std.math.add(u64, expert_crcs_off, crc_bytes) catch return error.InvalidTakoCache;
+            if (expert_crcs_off < str_end or crc_end > file_size) return error.InvalidTakoCache;
         }
 
         return .{
@@ -925,6 +960,8 @@ pub const TakoCache = struct {
             .tensors = tensors,
             .tensor_map = tmap,
             .expert_layers = expert_layers,
+            .expert_crcs_off = expert_crcs_off,
+            .expert_crcs_count = expert_crcs_count,
         };
     }
 
@@ -954,12 +991,32 @@ pub const TakoCache = struct {
         return null;
     }
 
-    /// Return zero-copy slice to a single contiguous `1,769,472 B` (`1.6875 MiB`) expert block!
+    /// Return zero-copy slice to a single contiguous expert block!
     pub fn expertBytes(self: *const TakoCache, layer: TakoExpertLayerEntry, expert_id: u32) ![]const u8 {
         if (expert_id >= layer.num_experts) return error.InvalidExpertId;
         const off: usize = @intCast(layer.data_offset + @as(u64, expert_id) * layer.expert_stride_bytes);
         const len: usize = @intCast(layer.expert_stride_bytes);
         return self.mapped[off .. off + len];
+    }
+
+    /// Return the exact file byte offset (4 KiB-aligned) of `(layer_idx, expert_id)` for O_DIRECT reads.
+    pub fn expertFileOffset(self: *const TakoCache, layer_idx: usize, expert_id: u32) !u64 {
+        if (layer_idx >= self.expert_layers.len) return error.InvalidLayerIndex;
+        const el = self.expert_layers[layer_idx];
+        if (expert_id >= el.num_experts) return error.InvalidExpertId;
+        return el.data_offset + @as(u64, expert_id) * el.expert_stride_bytes;
+    }
+
+    /// Return the stored per-expert IEEE CRC32 if `FLAG_HAS_EXPERT_CRC` is present.
+    pub fn expertCrc32(self: *const TakoCache, layer_idx: usize, expert_id: u32) ?u32 {
+        if ((self.header.flags & FLAG_HAS_EXPERT_CRC) == 0 or layer_idx >= self.expert_layers.len) return null;
+        var flat: u64 = 0;
+        for (0..layer_idx) |i| flat += self.expert_layers[i].num_experts;
+        if (expert_id >= self.expert_layers[layer_idx].num_experts) return null;
+        flat += expert_id;
+        if (flat >= self.expert_crcs_count) return null;
+        const off: usize = @intCast(self.expert_crcs_off + flat * 4);
+        return std.mem.readInt(u32, self.mapped[off..][0..4], .little);
     }
 
     pub fn hasPayloadCrcs(self: *const TakoCache) bool {
@@ -1034,6 +1091,42 @@ pub fn cmdPack(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var ts0: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts0);
     const t0 = @as(u64, @intCast(ts0.sec)) * 1_000_000_000 + @as(u64, @intCast(ts0.nsec));
+
+    // Auto-detect Mistral 5 Nano 95B-A7B (`params.json` + `consolidated.safetensors.index.json`) -> Layout 2!
+    const m5_idx_path = try std.fmt.allocPrint(allocator, "{s}/consolidated.safetensors.index.json", .{model_dir});
+    defer allocator.free(m5_idx_path);
+    const m5_idx_z = try allocator.dupeZ(u8, m5_idx_path);
+    defer allocator.free(m5_idx_z);
+    const m5_probe = linux.open(m5_idx_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(m5_probe) == .SUCCESS) {
+        _ = linux.close(@intCast(m5_probe));
+        const m5_stats = try packMistral5ModelDir(allocator, model_dir, out_path);
+        var ts1: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts1);
+        const t1 = @as(u64, @intCast(ts1.sec)) * 1_000_000_000 + @as(u64, @intCast(ts1.nsec));
+        const secs = @as(f64, @floatFromInt(t1 - t0)) / 1e9;
+        const gib = @as(f64, @floatFromInt(m5_stats.total_file_bytes)) / (1024.0 * 1024.0 * 1024.0);
+        var fp_hex: [64]u8 = undefined;
+        std.debug.print(
+            "tako pack (mistral5 layout=2) complete: {s}\n  expert_layers={d} ({d} contiguous 3.1875 MiB MXFP4 experts) | size={d:.2} GiB | time={d:.2}s ({d:.2} GiB/s)\n  fingerprint={s}\n",
+            .{
+                out_path,
+                m5_stats.expert_layers,
+                m5_stats.total_experts,
+                gib,
+                secs,
+                if (secs > 0.0) gib / secs else 0.0,
+                formatHex32(m5_stats.source_fingerprint, &fp_hex),
+            },
+        );
+        if (do_verify) {
+            var cache = try TakoCache.open(allocator, out_path, m5_stats.source_fingerprint);
+            defer cache.deinit();
+            try cache.verifyPayloadCrcs();
+            std.debug.print("  [OK] verified Layout 2 header CRC32, directory SHA-256, source fingerprint, and all payload CRC32s\n", .{});
+        }
+        return;
+    }
 
     const stats = try packModelDir(allocator, model_dir, out_path, opts);
 
@@ -1246,4 +1339,420 @@ test "TakoCache round-trip packing, norm-fold flag guard, contiguous experts, an
     for (0..sample.len + 1) |len| {
         try std.testing.expectEqual(std.hash.Crc32.hash(sample[0..len]), FastCrc32.hash(sample[0..len]));
     }
+}
+
+/// Bounded-RAM streaming writer for `LAYOUT_MISTRAL5_NANO_95B_MXFP4 = 2` (`.tako` v1 `TAKO0001`).
+/// Streams one expert block at a time (never allocating 44.6 GiB in RAM), keeps every expert block
+/// 4 KiB-aligned for `O_DIRECT` NVMe reads, and records per-expert IEEE CRC32 checksums!
+pub fn writeMistral5TakoStreaming(
+    allocator: std.mem.Allocator,
+    out_path: []const u8,
+    fingerprint: [32]u8,
+    num_layers: u32,
+    num_experts: u32,
+    expert_stride_bytes: u64,
+    fillExpertFn: *const fn (ctx: *anyopaque, layer_id: u32, expert_id: u32, dst: []u8) anyerror!void,
+    ctx: *anyopaque,
+) !void {
+    if (num_layers == 0 or num_layers > M5_MAX_EXPERT_LAYERS) return error.InvalidLayerIndex;
+    if (num_experts == 0 or num_experts > M5_NUM_EXPERTS) return error.InvalidExpertId;
+    if (expert_stride_bytes == 0 or (expert_stride_bytes % PAGE_ALIGN) != 0) return error.MisalignedExpertStride;
+
+    const out_z = try allocator.dupeZ(u8, out_path);
+    defer allocator.free(out_z);
+
+    // Atomic same-directory temp-file publication (matches layout-1 `packModelDir`):
+    // never truncates an existing cache or corrupts live mmap readers on mid-stream failure!
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const pid = linux.getpid();
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}.{d}", .{ out_path, pid, ts.nsec });
+    defer allocator.free(tmp_path);
+    const tmp_z = try allocator.dupeZ(u8, tmp_path);
+    defer allocator.free(tmp_z);
+
+    const fd_rc = linux.open(tmp_z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o644);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.FileOpenFailed;
+    var fd: i32 = @intCast(fd_rc);
+    var published = false;
+    errdefer {
+        if (fd >= 0) _ = linux.close(fd);
+        if (!published) _ = linux.unlink(tmp_z.ptr);
+    }
+
+    const zeros = [_]u8{0} ** PAGE_ALIGN;
+    try writeAllFd(fd, &zeros);
+    var cur: u64 = PAGE_ALIGN;
+
+    const exp_buf = try allocator.alloc(u8, @intCast(expert_stride_bytes));
+    defer allocator.free(exp_buf);
+    const layer_ents = try allocator.alloc(TakoExpertLayerEntry, num_layers);
+    defer allocator.free(layer_ents);
+    const per_exp_crcs = try allocator.alloc(u32, @as(usize, num_layers) * @as(usize, num_experts));
+    defer allocator.free(per_exp_crcs);
+
+    for (0..num_layers) |l| {
+        const l_off = cur;
+        var l_crc = FastCrc32.init();
+        for (0..num_experts) |e| {
+            @memset(exp_buf, 0);
+            try fillExpertFn(ctx, @intCast(l), @intCast(e), exp_buf);
+            const ecrc = FastCrc32.hash(exp_buf);
+            per_exp_crcs[l * num_experts + e] = ecrc;
+            l_crc.update(exp_buf);
+            try writeAllFd(fd, exp_buf);
+            cur += expert_stride_bytes;
+        }
+        layer_ents[l] = .{
+            .layer_id = @intCast(l),
+            .num_experts = num_experts,
+            .expert_stride_bytes = expert_stride_bytes,
+            .data_offset = l_off,
+            .layer_crc32 = l_crc.final(),
+        };
+    }
+
+    const dir_off = cur;
+    const ed_off = cur;
+    const ed_bytes = std.mem.sliceAsBytes(layer_ents);
+    try writeAllFd(fd, ed_bytes);
+    cur += ed_bytes.len;
+    const str_off = cur;
+    const crc_off = cur;
+    const crc_bytes = std.mem.sliceAsBytes(per_exp_crcs);
+    try writeAllFd(fd, crc_bytes);
+    cur += crc_bytes.len;
+    try padToAlign(fd, &cur, PAGE_ALIGN);
+
+    var dh = std.crypto.hash.sha2.Sha256.init(.{});
+    dh.update(ed_bytes);
+    var dsha: [32]u8 = undefined;
+    dh.final(&dsha);
+
+    var hdr = TakoHeader{
+        .flags = FLAG_CONTIGUOUS_EXPERTS | FLAG_HAS_PAYLOAD_CRC | FLAG_HAS_EXPERT_CRC,
+        .layout_id = LAYOUT_MISTRAL5_NANO_95B_MXFP4,
+        .source_fingerprint = fingerprint,
+        .dir_offset = dir_off,
+        .dir_count = 0,
+        .expert_layer_count = num_layers,
+        .expert_dir_offset = ed_off,
+        .strtab_offset = str_off,
+        .strtab_bytes = 0,
+        .data_offset = PAGE_ALIGN,
+        .total_file_bytes = cur,
+        .dir_sha256 = dsha,
+    };
+    std.mem.writeInt(u64, hdr.reserved[0..8], crc_off, .little);
+    hdr.header_crc32 = headerCrc(&hdr);
+    try pwriteAllFd(fd, std.mem.asBytes(&hdr), 0);
+
+    const sync_rc = linux.fsync(fd);
+    const sync_err = linux.errno(sync_rc);
+    if (sync_err != .SUCCESS and sync_err != .INVAL and sync_err != .ROFS) return error.FsyncFailed;
+    _ = linux.close(fd);
+    fd = -1;
+
+    const ren_rc = linux.rename(tmp_z.ptr, out_z.ptr);
+    if (linux.errno(ren_rc) != .SUCCESS) return error.RenameFailed;
+    published = true;
+
+    const parent_dir = std.fs.path.dirname(out_path) orelse ".";
+    const parent_z = try allocator.dupeZ(u8, parent_dir);
+    defer allocator.free(parent_z);
+    const dir_rc = linux.open(parent_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(dir_rc) == .SUCCESS) {
+        const dir_fd: i32 = @intCast(dir_rc);
+        defer _ = linux.close(dir_fd);
+        const dir_sync_rc = linux.fsync(dir_fd);
+        const dir_sync_err = linux.errno(dir_sync_rc);
+        if (dir_sync_err != .SUCCESS and dir_sync_err != .INVAL and dir_sync_err != .ROFS) {
+            return error.FsyncFailed;
+        }
+    }
+}
+
+/// Compute the deterministic `TAKO_M5_FP_V1` SHA-256 fingerprint for a Mistral 5 Nano
+/// checkpoint directory (`params.json` + `consolidated.safetensors.index.json` + sorted shard sizes).
+pub fn computeMistral5SourceFingerprint(allocator: std.mem.Allocator, model_dir: []const u8) ![32]u8 {
+    const params_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{model_dir});
+    defer allocator.free(params_path);
+    const params_bytes = try weights_mod.readAllFileLinux(allocator, params_path);
+    defer allocator.free(params_bytes);
+
+    const idx_path = try std.fmt.allocPrint(allocator, "{s}/consolidated.safetensors.index.json", .{model_dir});
+    defer allocator.free(idx_path);
+    const idx_bytes = try weights_mod.readAllFileLinux(allocator, idx_path);
+    defer allocator.free(idx_bytes);
+
+    const idx_parsed = try std.json.parseFromSlice(std.json.Value, allocator, idx_bytes, .{});
+    defer idx_parsed.deinit();
+    const idx_root = switch (idx_parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidModelIndex,
+    };
+    const wmap = switch (idx_root.get("weight_map") orelse return error.InvalidModelIndex) {
+        .object => |o| o,
+        else => return error.InvalidModelIndex,
+    };
+
+    var seen_shards = std.StringHashMap(void).init(allocator);
+    defer seen_shards.deinit();
+    var shard_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer shard_names.deinit(allocator);
+    var wit = wmap.iterator();
+    while (wit.next()) |e| {
+        const sname = switch (e.value_ptr.*) {
+            .string => |s| s,
+            else => return error.InvalidModelIndex,
+        };
+        if (!seen_shards.contains(sname)) {
+            try seen_shards.put(sname, {});
+            try shard_names.append(allocator, sname);
+        }
+    }
+    std.mem.sort([]const u8, shard_names.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    var fp_hash = std.crypto.hash.sha2.Sha256.init(.{});
+    fp_hash.update("TAKO_M5_FP_V1");
+    fp_hash.update(params_bytes);
+    fp_hash.update(idx_bytes);
+    for (shard_names.items) |sname| {
+        const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, sname });
+        defer allocator.free(full);
+        const full_z = try allocator.dupeZ(u8, full);
+        defer allocator.free(full_z);
+        var stx: linux.Statx = undefined;
+        const rc = linux.statx(linux.AT.FDCWD, full_z.ptr, 0, .{ .SIZE = true }, &stx);
+        if (linux.errno(rc) != .SUCCESS) return error.StatFailed;
+        fp_hash.update(sname);
+        const sz_u64: u64 = stx.size;
+        fp_hash.update(std.mem.asBytes(&sz_u64));
+    }
+    var fingerprint: [32]u8 = undefined;
+    fp_hash.final(&fingerprint);
+    return fingerprint;
+}
+
+/// Bounded-RAM streaming packer for Mistral 5 Nano 95B-A7B (`LAYOUT_MISTRAL5_NANO_95B_MXFP4 = 2`).
+/// Reads `params.json` (`hybrid_layer_pattern`) + `consolidated.safetensors.index.json`, streams all
+/// MXFP4 routed experts (`w1|w1s|w2|w2s`, 3,342,336 B = 816 x 4 KiB/expert) directly into a 4 KiB
+/// `O_DIRECT`-aligned `.tako` cache with per-expert IEEE CRC32, dropping shard page cache per layer.
+pub fn packMistral5ModelDir(allocator: std.mem.Allocator, model_dir: []const u8, out_path: []const u8) !PackStats {
+    const params_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{model_dir});
+    defer allocator.free(params_path);
+    const params_bytes = try weights_mod.readAllFileLinux(allocator, params_path);
+    defer allocator.free(params_bytes);
+    const p_parsed = try std.json.parseFromSlice(std.json.Value, allocator, params_bytes, .{});
+    defer p_parsed.deinit();
+    const p_obj = switch (p_parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidHybridPattern,
+    };
+    const pattern = switch (p_obj.get("hybrid_layer_pattern") orelse return error.MissingHybridPattern) {
+        .string => |s| s,
+        else => return error.InvalidHybridPattern,
+    };
+
+    var moe_st_ids: [M5_MAX_EXPERT_LAYERS]u32 = undefined;
+    var num_moe: usize = 0;
+    var pos: usize = 0;
+    while (pos < pattern.len) {
+        const ch = pattern[pos];
+        const next_is_e = (pos + 1 < pattern.len) and (pattern[pos + 1] == 'E');
+        if ((ch == 'M' or ch == '*') and next_is_e) {
+            if (num_moe >= M5_MAX_EXPERT_LAYERS) return error.TooManyMoeLayers;
+            moe_st_ids[num_moe] = @intCast(pos);
+            num_moe += 1;
+            pos += 2;
+        } else {
+            pos += 1;
+        }
+    }
+    if (num_moe == 0) return error.NoMoeLayersFound;
+
+    const idx_path = try std.fmt.allocPrint(allocator, "{s}/consolidated.safetensors.index.json", .{model_dir});
+    defer allocator.free(idx_path);
+    const idx_bytes = try weights_mod.readAllFileLinux(allocator, idx_path);
+    defer allocator.free(idx_bytes);
+    const idx_parsed = try std.json.parseFromSlice(std.json.Value, allocator, idx_bytes, .{});
+    defer idx_parsed.deinit();
+    const idx_root = switch (idx_parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidModelIndex,
+    };
+    const wmap = switch (idx_root.get("weight_map") orelse return error.InvalidModelIndex) {
+        .object => |o| o,
+        else => return error.InvalidModelIndex,
+    };
+
+    var seen_shards = std.StringHashMap(void).init(allocator);
+    defer seen_shards.deinit();
+    var shard_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer shard_names.deinit(allocator);
+    var wit = wmap.iterator();
+    while (wit.next()) |e| {
+        const sname = switch (e.value_ptr.*) {
+            .string => |s| s,
+            else => return error.InvalidModelIndex,
+        };
+        if (!seen_shards.contains(sname)) {
+            try seen_shards.put(sname, {});
+            try shard_names.append(allocator, sname);
+        }
+    }
+    std.mem.sort([]const u8, shard_names.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    var shards = try allocator.alloc(safetensors.SafetensorsFile, shard_names.items.len);
+    var opened: usize = 0;
+    defer {
+        for (0..opened) |i| {
+            _ = linux.madvise(@constCast(shards[i].mapped.ptr), shards[i].mapped.len, linux.MADV.DONTNEED);
+            _ = linux.syscall4(.fadvise64, @intCast(shards[i].fd), 0, 0, 4);
+            shards[i].deinit();
+        }
+        allocator.free(shards);
+    }
+    var fp_hash = std.crypto.hash.sha2.Sha256.init(.{});
+    fp_hash.update("TAKO_M5_FP_V1");
+    fp_hash.update(params_bytes);
+    fp_hash.update(idx_bytes);
+    for (shard_names.items, 0..) |sname, i| {
+        const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, sname });
+        defer allocator.free(full);
+        shards[i] = try safetensors.SafetensorsFile.open(allocator, full);
+        opened += 1;
+        fp_hash.update(sname);
+        const sz_u64: u64 = shards[i].mapped.len;
+        fp_hash.update(std.mem.asBytes(&sz_u64));
+    }
+    var fingerprint: [32]u8 = undefined;
+    fp_hash.final(&fingerprint);
+
+    const TensorRef = struct { shard_idx: usize, meta: safetensors.TensorMeta };
+    var tmap = std.StringHashMap(TensorRef).init(allocator);
+    defer tmap.deinit();
+    for (shards, 0..) |*sf, si| {
+        for (sf.tensors) |t| {
+            if (std.mem.indexOf(u8, t.name, ".experts.") != null) {
+                try tmap.put(t.name, .{ .shard_idx = si, .meta = t });
+            }
+        }
+    }
+
+    const PackCtx = struct {
+        shards: []const safetensors.SafetensorsFile,
+        tmap: *const std.StringHashMap(TensorRef),
+        moe_st_ids: []const u32,
+        last_layer: u32 = std.math.maxInt(u32),
+
+        fn fillExpert(raw_ctx: *anyopaque, layer_id: u32, expert_id: u32, dst: []u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            if (self.last_layer != std.math.maxInt(u32) and self.last_layer != layer_id) {
+                for (self.shards) |*sf| {
+                    _ = linux.madvise(@constCast(sf.mapped.ptr), sf.mapped.len, linux.MADV.DONTNEED);
+                    _ = linux.syscall4(.fadvise64, @intCast(sf.fd), 0, 0, 4);
+                }
+            }
+            self.last_layer = layer_id;
+            const st_l = self.moe_st_ids[layer_id];
+            const Part = struct { leaf: []const u8, off: u64, len: u64 };
+            const parts = [_]Part{
+                .{ .leaf = "w1.weight", .off = M5_EXP_OFF_W1, .len = 1_572_864 },
+                .{ .leaf = "w1.weight_scale", .off = M5_EXP_OFF_W1S, .len = 98_304 },
+                .{ .leaf = "w2.weight", .off = M5_EXP_OFF_W2, .len = 1_572_864 },
+                .{ .leaf = "w2.weight_scale", .off = M5_EXP_OFF_W2S, .len = 98_304 },
+            };
+            var nbuf: [96]u8 = undefined;
+            for (parts) |pt| {
+                const tname = try std.fmt.bufPrint(&nbuf, "layers.{d}.experts.{d}.{s}", .{ st_l, expert_id, pt.leaf });
+                const ref = self.tmap.get(tname) orelse return error.MissingExpertTensor;
+                const src = self.shards[ref.shard_idx].tensorBytes(ref.meta);
+                if (src.len != pt.len) return error.InvalidExpertTensorSize;
+                @memcpy(dst[@intCast(pt.off)..][0..src.len], src);
+            }
+        }
+    };
+
+    var pctx: PackCtx = .{
+        .shards = shards,
+        .tmap = &tmap,
+        .moe_st_ids = moe_st_ids[0..num_moe],
+    };
+    try writeMistral5TakoStreaming(
+        allocator,
+        out_path,
+        fingerprint,
+        @intCast(num_moe),
+        M5_NUM_EXPERTS,
+        M5_EXP_TOTAL_BYTES,
+        PackCtx.fillExpert,
+        &pctx,
+    );
+
+    const out_z = try allocator.dupeZ(u8, out_path);
+    defer allocator.free(out_z);
+    var stx: linux.Statx = std.mem.zeroes(linux.Statx);
+    const total_bytes: u64 = if (linux.errno(linux.statx(linux.AT.FDCWD, out_z.ptr, 0, .{ .SIZE = true }, &stx)) == .SUCCESS) stx.size else 0;
+    return .{
+        .dense_tensors = 0,
+        .expert_layers = @intCast(num_moe),
+        .total_experts = @intCast(num_moe * M5_NUM_EXPERTS),
+        .total_file_bytes = total_bytes,
+        .source_fingerprint = fingerprint,
+    };
+}
+
+test "tako_cache LAYOUT_MISTRAL5_NANO_95B_MXFP4 streaming write, per-expert CRC32 & 4 KiB O_DIRECT alignment" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const out_path = try std.fmt.bufPrint(&path_buf, "/tmp/tako_m5_layout2_unit_{d}.tako", .{linux.getpid()});
+    const out_z = try alloc.dupeZ(u8, out_path);
+    defer alloc.free(out_z);
+    defer _ = linux.unlink(out_z.ptr);
+
+    const FillCtx = struct {
+        fn fill(_: *anyopaque, layer_id: u32, expert_id: u32, dst: []u8) !void {
+            for (dst, 0..) |*b, i| b.* = @truncate((layer_id * 131 + expert_id * 17 + i) & 0xFF);
+        }
+    };
+    var dummy: u8 = 0;
+    const fp = [_]u8{0x5A} ** 32;
+    try writeMistral5TakoStreaming(alloc, out_path, fp, 2, 4, 8192, FillCtx.fill, &dummy);
+
+    var cache = try TakoCache.open(alloc, out_path, fp);
+    defer cache.deinit();
+    try std.testing.expectEqual(LAYOUT_MISTRAL5_NANO_95B_MXFP4, cache.header.layout_id);
+    try std.testing.expectEqual(@as(usize, 2), cache.expert_layers.len);
+    try cache.verifyPayloadCrcs();
+
+    for (0..2) |l| {
+        for (0..4) |e| {
+            const off = try cache.expertFileOffset(l, @intCast(e));
+            try std.testing.expectEqual(@as(u64, 0), off % PAGE_ALIGN);
+            const eb = try cache.expertBytes(cache.expert_layers[l], @intCast(e));
+            const stored_crc = cache.expertCrc32(l, @intCast(e)).?;
+            try std.testing.expectEqual(FastCrc32.hash(eb), stored_crc);
+        }
+    }
+
+    // Verify mid-stream failure preserves the previously published valid cache atomically!
+    const FailCtx = struct {
+        fn fill(_: *anyopaque, layer_id: u32, _: u32, _: []u8) !void {
+            if (layer_id == 1) return error.SimulatedWriteAbort;
+        }
+    };
+    const fp2 = [_]u8{0xBB} ** 32;
+    try std.testing.expectError(error.SimulatedWriteAbort, writeMistral5TakoStreaming(alloc, out_path, fp2, 2, 4, 8192, FailCtx.fill, &dummy));
+    var preserved = try TakoCache.open(alloc, out_path, fp);
+    defer preserved.deinit();
+    try preserved.verifyPayloadCrcs();
 }

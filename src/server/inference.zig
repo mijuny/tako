@@ -66,6 +66,7 @@ fn reportEngineError(st: anytype, fd: i32, allocator: std.mem.Allocator, fault_m
 
 fn handlePreStreamFault(st: anytype, fd: i32, allocator: std.mem.Allocator, msg: []const u8) void {
     st.prefix_cache.clear();
+    st.engine.pruneUnsharedLiveBlocks();
     st.unhealthy = true;
     sendJsonError(fd, allocator, "503 Service Unavailable", msg, st.cfg.cors_origin);
     if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
@@ -394,6 +395,7 @@ fn resolvePrefixCache(
                         return null;
                     }
                     st.prefix_cache.clear();
+                    st.engine.pruneUnsharedLiveBlocks();
                     out.cached_tokens = 0;
                 }
             }
@@ -475,6 +477,7 @@ fn runPrefillWithCheckpoints(
             }
             if (st.engine.capturePrefixSnapshot(st.allocator, prompt_ids[0..cut], observe_mtp)) |snap| {
                 st.prefix_cache.saveSystemPrompt(snap);
+                st.engine.pruneUnsharedLiveBlocks();
             } else |_| {
                 if (st.engine.isDeviceFaulted()) {
                     reportEngineError(st, fd, allocator, "GPU fault during prefix snapshot", null);
@@ -521,6 +524,7 @@ fn runPrefillWithCheckpoints(
             if (want_penult) {
                 if (st.engine.capturePrefixSnapshot(st.allocator, prompt_ids[0 .. prompt_ids.len - m5_tail_len], observe_mtp)) |snap| {
                     st.prefix_cache.saveForSession(snap, session_tag);
+                    st.engine.pruneUnsharedLiveBlocks();
                     saved_m5_penultimate = true;
                 } else |_| {
                     if (st.engine.isDeviceFaulted()) {
@@ -572,6 +576,7 @@ fn runPrefillWithCheckpoints(
     if (st.cfg.enable_prefix_cache and prompt_ids.len >= 16 and !saved_m5_penultimate and !(st.engine.selfContainedSnapshots() and suffix.len <= m5_tail_len)) {
         if (st.engine.capturePrefixSnapshot(st.allocator, prompt_ids, observe_mtp)) |snap| {
             st.prefix_cache.saveForSession(snap, session_tag);
+            st.engine.pruneUnsharedLiveBlocks();
         } else |_| {
             if (st.engine.isDeviceFaulted()) {
                 reportEngineError(st, fd, allocator, "GPU fault during prefix snapshot", null);
@@ -915,6 +920,7 @@ pub fn handleInferenceRequest(st: anytype, fd: i32, req_body: []const u8, mode: 
 
     if (dec.decode_failed) {
         st.prefix_cache.clear();
+        st.engine.pruneUnsharedLiveBlocks();
         if (st.engine.isDeviceFaulted()) {
             st.unhealthy = true;
             if (st.cfg.exit_on_fault) g_stop_requested.store(true, .release);
@@ -948,6 +954,7 @@ pub fn handleInferenceRequest(st: anytype, fd: i32, req_body: []const u8, mode: 
                 } else {
                     snap.deinit(st.allocator);
                 }
+                st.engine.pruneUnsharedLiveBlocks();
             } else |_| {}
         }
     }

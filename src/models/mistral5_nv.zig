@@ -16,14 +16,16 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const hal = @import("../hal/device.zig");
-const kabi = @import("../kernels/abi.zig");
+const hal = @import("../hal/nv/device.zig");
+const kabi = @import("../kernels/nv/abi.zig");
 const nv_reg = @import("../kernels/nv/registry.zig");
-const weights_mod = @import("../weights.zig");
-const m5_tier = @import("m5_expert_tier.zig");
+const weights_mod = @import("nv/weight_store.zig");
+const tensor_io = @import("../tensor_io.zig");
+const m5_tier = @import("nv/m5_expert_tier.zig");
 const cpu_mxfp4 = @import("../kernels/cpu/moe_mxfp4_simd.zig");
 const sampler = @import("../sampler.zig");
 const m5l = @import("nv/m5_layout.zig");
+const m5c = @import("mistral5_common.zig");
 const m5g = @import("nv/m5_graphs.zig");
 const m5s = @import("nv/m5_snapshot.zig");
 
@@ -33,63 +35,53 @@ fn monoNs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
-pub const DIM = m5l.DIM;
-pub const NUM_STREAMS = m5l.NUM_STREAMS;
-pub const DENSE_FFN_INTER = m5l.DENSE_FFN_INTER;
-pub const GDP_NH = m5l.GDP_NH;
-pub const GDP_DK = m5l.GDP_DK;
-pub const GDP_DV = m5l.GDP_DV;
-pub const GDP_R = m5l.GDP_R;
-pub const GDP_Q_DIM = m5l.GDP_Q_DIM;
-pub const GDP_K_DIM = m5l.GDP_K_DIM;
-pub const GDP_V_DIM = m5l.GDP_V_DIM;
-pub const GDP_O_DIM = m5l.GDP_O_DIM;
-pub const GDP_BETA_DIM = m5l.GDP_BETA_DIM;
-pub const MQA_NH = m5l.MQA_NH;
-pub const MQA_NKV = m5l.MQA_NKV;
-pub const MQA_HD = m5l.MQA_HD;
-pub const MQA_Q_DIM = m5l.MQA_Q_DIM;
-pub const MQA_KV_DIM = m5l.MQA_KV_DIM;
-pub const DSA_NH = m5l.DSA_NH;
-pub const DSA_HD = m5l.DSA_HD;
-pub const DSA_Q_DIM = m5l.DSA_Q_DIM;
-pub const DSA_TOPK = m5l.DSA_TOPK;
-pub const DSA_NORM_EPS = m5l.DSA_NORM_EPS;
-pub const MOE_NUM_EXPERTS = m5l.MOE_NUM_EXPERTS;
-pub const MOE_TOP_K = m5l.MOE_TOP_K;
-pub const MOE_LATENT = m5l.MOE_LATENT;
-pub const MOE_INTER = m5l.MOE_INTER;
-pub const MOE_SHARED_INTER = m5l.MOE_SHARED_INTER;
-pub const MOE_ROUTED_SCALE = m5l.MOE_ROUTED_SCALE;
-pub const VOCAB = m5l.VOCAB;
-pub const EOS_TOKEN_ID = m5l.EOS_TOKEN_ID;
-pub const NORM_EPS = m5l.NORM_EPS;
-pub const MAX_FORGET = m5l.MAX_FORGET;
+pub const DIM = m5c.DIM;
+pub const NUM_STREAMS = m5c.NUM_STREAMS;
+pub const DENSE_FFN_INTER = m5c.DENSE_FFN_INTER;
+pub const GDP_NH = m5c.GDP_NH;
+pub const GDP_DK = m5c.GDP_DK;
+pub const GDP_DV = m5c.GDP_DV;
+pub const GDP_Q_DIM = m5c.GDP_Q_DIM;
+pub const GDP_K_DIM = m5c.GDP_K_DIM;
+pub const GDP_V_DIM = m5c.GDP_V_DIM;
+pub const GDP_O_DIM = m5c.GDP_O_DIM;
+pub const MQA_NH = m5c.MQA_NH;
+pub const MQA_Q_DIM = m5c.MQA_Q_DIM;
+pub const MQA_KV_DIM = m5c.MQA_KV_DIM;
+pub const DSA_NH = m5c.DSA_NH;
+pub const DSA_HD = m5c.DSA_HD;
+pub const DSA_Q_DIM = m5c.DSA_Q_DIM;
+pub const DSA_TOPK = m5c.DSA_TOPK;
+pub const DSA_NORM_EPS = m5c.DSA_NORM_EPS;
+pub const MOE_NUM_EXPERTS = m5c.MOE_NUM_EXPERTS;
+pub const MOE_TOP_K = m5c.MOE_TOP_K;
+pub const MOE_LATENT = m5c.MOE_LATENT;
+pub const MOE_INTER = m5c.MOE_INTER;
+pub const MOE_SHARED_INTER = m5c.MOE_SHARED_INTER;
+pub const MOE_ROUTED_SCALE = m5c.MOE_ROUTED_SCALE;
+pub const VOCAB = m5c.VOCAB;
+pub const EOS_TOKEN_ID = m5c.EOS_TOKEN_ID;
+pub const NORM_EPS = m5c.NORM_EPS;
 pub const MAX_BATCH = m5l.MAX_BATCH;
-pub const DSA_SCORE_BATCH = m5l.DSA_SCORE_BATCH;
 pub const MAX_MOE_TILES = m5l.MAX_MOE_TILES;
-pub const GEMM_S_MIN = m5l.GEMM_S_MIN;
 pub const MAX_CANDS = m5l.MAX_CANDS;
-pub const MAX_CS_RESCORE = m5l.MAX_CS_RESCORE;
-pub const MAX_LAYER_ENTRIES = m5l.MAX_LAYER_ENTRIES;
-pub const MAX_GDP_LAYERS = m5l.MAX_GDP_LAYERS;
-pub const MAX_MQA_LAYERS = m5l.MAX_MQA_LAYERS;
-pub const MAX_MOE_LAYERS = m5l.MAX_MOE_LAYERS;
+pub const MAX_LAYER_ENTRIES = m5c.MAX_LAYER_ENTRIES;
+pub const MAX_GDP_LAYERS = m5c.MAX_GDP_LAYERS;
+pub const MAX_MQA_LAYERS = m5c.MAX_MQA_LAYERS;
+pub const MAX_MOE_LAYERS = m5c.MAX_MOE_LAYERS;
 
 const STEP_TIMEOUT_NS = m5l.STEP_TIMEOUT_NS;
 pub const InitOptions = m5l.InitOptions;
-pub const StepTiming = m5l.StepTiming;
+pub const StepTiming = m5c.StepTiming;
 pub const MtpVerifyResult = m5l.MtpVerifyResult;
 pub const ProfileStats = m5l.ProfileStats;
-pub const LayerKind = m5l.LayerKind;
-pub const LayerDesc = m5l.LayerDesc;
+pub const LayerKind = m5c.LayerKind;
+pub const LayerDesc = m5c.LayerDesc;
 const DenseLinear = m5l.DenseLinear;
 const requireBf16Addr = m5l.requireBf16Addr;
 const WideReadCoeff = m5l.WideReadCoeff;
 const WideWriteCoeff = m5l.WideWriteCoeff;
-const GdpWeights = m5l.GdpWeights;
 const MqaWeights = m5l.MqaWeights;
-const DenseFfnWeights = m5l.DenseFfnWeights;
 const MoeWeights = m5l.MoeWeights;
 const LayerWeights = m5l.LayerWeights;
 const MtpWeights = m5l.MtpWeights;
@@ -104,7 +96,7 @@ pub const PrefixSnapshot = m5s.PrefixSnapshot;
 const readHostBf16Vec24 = m5l.readHostBf16Vec24;
 const readReadCoeff = m5l.readReadCoeff;
 const readWriteCoeff = m5l.readWriteCoeff;
-pub const parseHybridPattern = m5l.parseHybridPattern;
+pub const parseHybridPattern = m5c.parseHybridPattern;
 const mistral5HostOnlyPred = m5l.mistral5HostOnlyPred;
 const mistral5Fp8Pred = m5l.mistral5Fp8Pred;
 
@@ -185,7 +177,7 @@ pub const Mistral5Nv = struct {
     pub fn init(allocator: std.mem.Allocator, dev: *hal.Device, model_dir: []const u8, opts: InitOptions) !Mistral5Nv {
         const params_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{model_dir});
         defer allocator.free(params_path);
-        const params_bytes = try weights_mod.readAllFileLinux(allocator, params_path);
+        const params_bytes = try tensor_io.readAllFileLinux(allocator, params_path);
         defer allocator.free(params_bytes);
 
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, params_bytes, .{});
@@ -328,7 +320,7 @@ pub const Mistral5Nv = struct {
             const src_bf16 = host_slab[src_off .. src_off + @as(usize, @intCast(out_w_t_pre.bytes))];
             const err_f32: []f32 = @as([*]f32, @ptrCast(@alignCast(tmp_cs.ptr + err_off)))[0..VOCAB];
 
-            try weights_mod.quantizeBf16ToFp8Block32WithRowErrParallel(
+            try tensor_io.quantizeBf16ToFp8Block32WithRowErrParallel(
                 src_bf16,
                 tmp_cs[0..fp8_bytes],
                 tmp_cs[sc_off .. sc_off + sc_bytes],

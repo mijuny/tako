@@ -2,7 +2,7 @@
 //! BF16/FP16 saturation-checked conversion helpers.
 
 const std = @import("std");
-const weights_mod = @import("../../weights.zig");
+const weights_mod = @import("../../tensor_io.zig");
 
 pub const INTER: usize = 512;
 const SAT_LIMIT: f32 = 32768.0; // Half of FP16 max (65504); disable ANE & fall back to GPU on approach!

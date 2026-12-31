@@ -1,7 +1,7 @@
 //! Bare-Metal NVIDIA (`sm_86`/`sm_120`) Qwen4-35B-A3B Types, Kernels, Scratch Layouts & DispatchSink.
 
 const std = @import("std");
-const hal = @import("../../hal/device.zig");
+const hal = @import("../../hal/nv/device.zig");
 const nv_reg = @import("../../kernels/nv/registry.zig");
 const kv_archive = @import("../kv_archive.zig");
 const q4c = @import("../qwen4_common.zig");
@@ -11,9 +11,7 @@ pub const HC_COUNT: u32 = q4c.HC_COUNT;
 pub const HC_DIM: u32 = q4c.HC_DIM;
 pub const HC_LOWRANK: u32 = q4c.HC_LOWRANK;
 pub const NUM_LAYERS: usize = q4c.NUM_LAYERS;
-pub const NUM_GDN_LAYERS: usize = q4c.NUM_GDN_LAYERS;
 pub const NUM_ATTN_LAYERS: usize = q4c.NUM_ATTN_LAYERS;
-pub const GDN_NK: u32 = q4c.GDN_NK;
 pub const GDN_NV: u32 = q4c.GDN_NV;
 pub const GDN_DK: u32 = q4c.GDN_DK;
 pub const GDN_DV: u32 = q4c.GDN_DV;
@@ -35,7 +33,6 @@ pub const EOS_TOKEN_ID: u32 = q4c.EOS_TOKEN_ID;
 pub const RMS_EPS: f32 = q4c.RMS_EPS;
 pub const ROPE_THETA: f32 = q4c.ROPE_THETA;
 pub const MAX_BATCH: u32 = q4c.MAX_BATCH;
-pub const MTP_SPEC_BATCH: u32 = q4c.MTP_SPEC_BATCH;
 pub const MAX_MOE_TILES: u32 = 512;
 pub const GEMM_S_MIN: u32 = 16;
 pub const MAX_CANDS: u32 = q4c.MAX_CANDS;
@@ -70,7 +67,6 @@ pub const InitOptions = struct {
 pub const QuantLinear = q4c.QuantLinear;
 pub const HcWeights = q4c.HcWeights;
 pub const PleWeights = q4c.PleWeights;
-pub const PleMmapTable = q4c.PleMmapTable;
 
 pub const LayerWeights = struct {
     is_full_attn: bool,
@@ -366,8 +362,6 @@ pub const AttnCacheEntry = struct {
     v_scale_addr: u64,
     kv_stride: u32,
 };
-
-const shouldFoldOne = q4c.shouldFoldOne;
 
 pub fn shouldKeepHostOnly(name: []const u8) bool {
     return std.mem.indexOf(u8, name, ".ple.ple_embedding.") != null;

@@ -6,8 +6,6 @@ const capabilities = @import("../../hal/capabilities.zig");
 
 pub const KernelId = enum {
     add,
-    reduce_f32,
-    membw,
     rmsnorm,
     affine8,
     // Qwen4 35B-A3B bare-metal kernel suite
@@ -109,10 +107,6 @@ pub const RegistryError = error{
 
 const add_sm_86 = @embedFile("cubin/add_sm_86.cubin");
 const add_sm_120 = @embedFile("cubin/add_sm_120.cubin");
-const reduce_sm_86 = @embedFile("cubin/reduce_sm_86.cubin");
-const reduce_sm_120 = @embedFile("cubin/reduce_sm_120.cubin");
-const membw_sm_86 = @embedFile("cubin/membw_sm_86.cubin");
-const membw_sm_120 = @embedFile("cubin/membw_sm_120.cubin");
 const rmsnorm_sm_86 = @embedFile("cubin/rmsnorm_sm_86.cubin");
 const rmsnorm_sm_120 = @embedFile("cubin/rmsnorm_sm_120.cubin");
 const affine8_sm_86 = @embedFile("cubin/affine8_sm_86.cubin");
@@ -135,8 +129,6 @@ pub fn getKernel(isa: capabilities.ComputeIsa, id: KernelId) RegistryError!Kerne
     };
     return switch (id) {
         .add => .{ .entry = "nano_add", .cubin = if (isa == .nv_sm86) add_sm_86 else add_sm_120 },
-        .reduce_f32 => .{ .entry = "nano_reduce_f32", .cubin = if (isa == .nv_sm86) reduce_sm_86 else reduce_sm_120 },
-        .membw => .{ .entry = "nano_membw", .cubin = if (isa == .nv_sm86) membw_sm_86 else membw_sm_120 },
         .rmsnorm => .{ .entry = "nano_rmsnorm", .cubin = if (isa == .nv_sm86) rmsnorm_sm_86 else rmsnorm_sm_120 },
         .affine8 => .{ .entry = "nano_affine8", .cubin = if (isa == .nv_sm86) affine8_sm_86 else affine8_sm_120 },
         else => blk: {

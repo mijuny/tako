@@ -385,7 +385,8 @@ fn parseKernelNvInfo(data: []const u8, out: *ParsedCubin) CubinError!bool {
 }
 
 test "Parse real embedded sm_86 and sm_120 cubins" {
-    const kabi = @import("../../kernels/abi.zig");
+    const kabi = @import("../../kernels/nv/abi.zig");
+    const sabi = @import("../../kernels/abi.zig");
 
     const add86 = try parse(@embedFile("../../kernels/nv/cubin/add_sm_86.cubin"), "nano_add", .{});
     try std.testing.expectEqual(@as(u16, 86), add86.sm_arch);
@@ -400,27 +401,17 @@ test "Parse real embedded sm_86 and sm_120 cubins" {
     try std.testing.expectEqual(@as(u16, @sizeOf(kabi.AddArgs)), add120.param_total_size);
     try std.testing.expect(add120.reg_count >= 8 and add120.reg_count <= 64);
 
-    const red86 = try parse(@embedFile("../../kernels/nv/cubin/reduce_sm_86.cubin"), "nano_reduce_f32", .{});
-    try std.testing.expectEqual(@as(u32, 32), red86.static_shared_bytes);
-    const red120 = try parse(@embedFile("../../kernels/nv/cubin/reduce_sm_120.cubin"), "nano_reduce_f32", .{});
-    try std.testing.expectEqual(@as(u32, 0x420), red120.static_shared_bytes);
-
     const rms86 = try parse(@embedFile("../../kernels/nv/cubin/rmsnorm_sm_86.cubin"), "nano_rmsnorm", .{});
     try std.testing.expectEqual(@as(u32, 36), rms86.static_shared_bytes);
-    try std.testing.expectEqual(@as(u16, @sizeOf(kabi.RmsNormArgs)), rms86.param_total_size);
+    try std.testing.expectEqual(@as(u16, @sizeOf(sabi.RmsNormArgs)), rms86.param_total_size);
     const rms120 = try parse(@embedFile("../../kernels/nv/cubin/rmsnorm_sm_120.cubin"), "nano_rmsnorm", .{});
     try std.testing.expectEqual(@as(u32, 0x424), rms120.static_shared_bytes);
-    try std.testing.expectEqual(@as(u16, @sizeOf(kabi.RmsNormArgs)), rms120.param_total_size);
+    try std.testing.expectEqual(@as(u16, @sizeOf(sabi.RmsNormArgs)), rms120.param_total_size);
 
     const aff86 = try parse(@embedFile("../../kernels/nv/cubin/affine8_sm_86.cubin"), "nano_affine8", .{});
     try std.testing.expectEqual(@as(u16, @sizeOf(kabi.Affine8Args)), aff86.param_total_size);
     const aff120 = try parse(@embedFile("../../kernels/nv/cubin/affine8_sm_120.cubin"), "nano_affine8", .{});
     try std.testing.expectEqual(@as(u16, @sizeOf(kabi.Affine8Args)), aff120.param_total_size);
-
-    const mbw86 = try parse(@embedFile("../../kernels/nv/cubin/membw_sm_86.cubin"), "nano_membw", .{});
-    try std.testing.expectEqual(@as(u16, @sizeOf(kabi.MembwArgs)), mbw86.param_total_size);
-    const mbw120 = try parse(@embedFile("../../kernels/nv/cubin/membw_sm_120.cubin"), "nano_membw", .{});
-    try std.testing.expectEqual(@as(u16, @sizeOf(kabi.MembwArgs)), mbw120.param_total_size);
 
     // Malformed ELF rejected cleanly
     try std.testing.expectError(CubinError.InvalidElfHeader, parse("not an elf", "nano_add", .{}));
@@ -429,43 +420,43 @@ test "Parse real embedded sm_86 and sm_120 cubins" {
     const q4_86 = @embedFile("../../kernels/nv/cubin/qwen4_sm_86.cubin");
     const q4_120 = @embedFile("../../kernels/nv/cubin/qwen4_sm_120.cubin");
     const checks = .{
-        .{ "qwen4_embed_affine8", @sizeOf(kabi.Qwen4EmbedAffine8Args) },
-        .{ "qwen4_qmm_affine8", @sizeOf(kabi.Qwen4QmmAffine8Args) },
-        .{ "qwen4_ple_gate", @sizeOf(kabi.Qwen4PlePostArgs) },
-        .{ "qwen4_ple_conv", @sizeOf(kabi.Qwen4PlePostArgs) },
+        .{ "qwen4_embed_affine8", @sizeOf(sabi.Qwen4EmbedAffine8Args) },
+        .{ "qwen4_qmm_affine8", @sizeOf(sabi.Qwen4QmmAffine8Args) },
+        .{ "qwen4_ple_gate", @sizeOf(sabi.Qwen4PlePostArgs) },
+        .{ "qwen4_ple_conv", @sizeOf(sabi.Qwen4PlePostArgs) },
         .{ "qwen4_hc_norm_down", @sizeOf(kabi.Qwen4HcNormDownArgs) },
-        .{ "qwen4_hc_fuse", @sizeOf(kabi.Qwen4HcFuseArgs) },
-        .{ "qwen4_gdn_conv", @sizeOf(kabi.Qwen4GdnConvArgs) },
-        .{ "qwen4_gdn_delta", @sizeOf(kabi.Qwen4GdnDeltaArgs) },
-        .{ "qwen4_rmsnorm_gated", @sizeOf(kabi.Qwen4RmsNormGatedArgs) },
+        .{ "qwen4_hc_fuse", @sizeOf(sabi.Qwen4HcFuseArgs) },
+        .{ "qwen4_gdn_conv", @sizeOf(sabi.Qwen4GdnConvArgs) },
+        .{ "qwen4_gdn_delta", @sizeOf(sabi.Qwen4GdnDeltaArgs) },
+        .{ "qwen4_rmsnorm_gated", @sizeOf(sabi.Qwen4RmsNormGatedArgs) },
         .{ "qwen4_attn_qk_rope", @sizeOf(kabi.Qwen4AttnQkRopeArgs) },
         .{ "qwen4_attn_sdpa", @sizeOf(kabi.Qwen4AttnSdpaArgs) },
-        .{ "qwen4_moe_router", @sizeOf(kabi.Qwen4MoeRouterArgs) },
-        .{ "qwen4_sh_gate_up", @sizeOf(kabi.Qwen4ShGateUpArgs) },
+        .{ "qwen4_moe_router", @sizeOf(sabi.Qwen4MoeRouterArgs) },
+        .{ "qwen4_sh_gate_up", @sizeOf(sabi.Qwen4ShGateUpArgs) },
         .{ "qwen4_hc_norm_down_d", @sizeOf(kabi.Qwen4HcNormDownArgs) },
-        .{ "qwen4_moe_gate_up", @sizeOf(kabi.Qwen4MoeGateUpArgs) },
-        .{ "qwen4_moe_down_fused", @sizeOf(kabi.Qwen4MoeDownFusedArgs) },
-        .{ "qwen4_qmm_affine6", @sizeOf(kabi.Qwen4QmmAffine6Args) },
-        .{ "qwen4_qmm_affine6_s1", @sizeOf(kabi.Qwen4QmmAffine6Args) },
-        .{ "qwen4_argmax_fast", @sizeOf(kabi.Qwen4ArgmaxFastArgs) },
-        .{ "qwen4_mtp_prep", @sizeOf(kabi.Qwen4MtpPrepArgs) },
-        .{ "qwen4_attn_qk_rope_q8", @sizeOf(kabi.Qwen4AttnQkRopeQ8Args) },
-        .{ "qwen4_attn_sdpa_q8", @sizeOf(kabi.Qwen4AttnSdpaQ8Args) },
-        .{ "qwen4_qmm_affine8_s2", @sizeOf(kabi.Qwen4QmmAffine8Args) },
+        .{ "qwen4_moe_gate_up", @sizeOf(sabi.Qwen4MoeGateUpArgs) },
+        .{ "qwen4_moe_down_fused", @sizeOf(sabi.Qwen4MoeDownFusedArgs) },
+        .{ "qwen4_qmm_affine6", @sizeOf(sabi.Qwen4QmmAffine6Args) },
+        .{ "qwen4_qmm_affine6_s1", @sizeOf(sabi.Qwen4QmmAffine6Args) },
+        .{ "qwen4_argmax_fast", @sizeOf(sabi.Qwen4ArgmaxFastArgs) },
+        .{ "qwen4_mtp_prep", @sizeOf(sabi.Qwen4MtpPrepArgs) },
+        .{ "qwen4_attn_qk_rope_q8", @sizeOf(sabi.Qwen4AttnQkRopeQ8Args) },
+        .{ "qwen4_attn_sdpa_q8", @sizeOf(sabi.Qwen4AttnSdpaQ8Args) },
+        .{ "qwen4_qmm_affine8_s2", @sizeOf(sabi.Qwen4QmmAffine8Args) },
         .{ "qwen4_hc_norm_down_s2_d", @sizeOf(kabi.Qwen4HcNormDownArgs) },
-        .{ "qwen4_hc_up_s2", @sizeOf(kabi.Qwen4HcFuseArgs) },
-        .{ "qwen4_sh_gate_up_s2", @sizeOf(kabi.Qwen4ShGateUpArgs) },
-        .{ "qwen4_moe_gate_up_s2", @sizeOf(kabi.Qwen4MoeGateUpArgs) },
+        .{ "qwen4_hc_up_s2", @sizeOf(sabi.Qwen4HcFuseArgs) },
+        .{ "qwen4_sh_gate_up_s2", @sizeOf(sabi.Qwen4ShGateUpArgs) },
+        .{ "qwen4_moe_gate_up_s2", @sizeOf(sabi.Qwen4MoeGateUpArgs) },
         .{ "qwen4_moe_down_fused_s2", @sizeOf(kabi.Qwen4MoeDownFusedS2Args) },
-        .{ "qwen4_qmm_affine6_s2", @sizeOf(kabi.Qwen4QmmAffine6Args) },
-        .{ "qwen4_cand_compact", @sizeOf(kabi.Qwen4CandCompactArgs) },
-        .{ "qwen4_qmm_affine8_gemm", @sizeOf(kabi.Qwen4QmmAffine8Args) },
-        .{ "qwen4_sh_gate_up_gemm", @sizeOf(kabi.Qwen4ShGateUpGemmArgs) },
-        .{ "qwen4_moe_router_gemm", @sizeOf(kabi.Qwen4MoeRouterArgs) },
+        .{ "qwen4_qmm_affine6_s2", @sizeOf(sabi.Qwen4QmmAffine6Args) },
+        .{ "qwen4_cand_compact", @sizeOf(sabi.Qwen4CandCompactArgs) },
+        .{ "qwen4_qmm_affine8_gemm", @sizeOf(sabi.Qwen4QmmAffine8Args) },
+        .{ "qwen4_sh_gate_up_gemm", @sizeOf(sabi.Qwen4ShGateUpGemmArgs) },
+        .{ "qwen4_moe_router_gemm", @sizeOf(sabi.Qwen4MoeRouterArgs) },
         .{ "qwen4_moe_group", @sizeOf(kabi.Qwen4MoeGroupArgs) },
         .{ "qwen4_moe_gate_up_gemm", @sizeOf(kabi.Qwen4MoeGateUpGemmArgs) },
         .{ "qwen4_moe_down_gemm", @sizeOf(kabi.Qwen4MoeDownGemmArgs) },
-        .{ "qwen4_moe_combine_s", @sizeOf(kabi.Qwen4MoeCombineArgs) },
+        .{ "qwen4_moe_combine_s", @sizeOf(sabi.Qwen4MoeCombineArgs) },
     };
     inline for (checks) |c| {
         const m86 = try parse(q4_86, c[0], .{});

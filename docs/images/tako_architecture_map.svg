@@ -1,129 +1,92 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="610" viewBox="0 0 1080 610">
-<defs><style>
-  .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1.5; }
-  .title { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 20px; font-weight: 700; }
-  .subtitle { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; }
-  .band-shared { fill: #101b29; stroke: #58a6ff; stroke-width: 1.4; }
-  .band-model { fill: #1d1a11; stroke: #d29922; stroke-width: 1.4; }
-  .band-nv { fill: #101e17; stroke: #3fb950; stroke-width: 1.4; }
-  .band-amd { fill: #231517; stroke: #ff7b72; stroke-width: 1.4; }
-  .band-agx { fill: #1b1526; stroke: #d2a8ff; stroke-width: 1.4; }
-  .card { fill: #161b22; stroke: #30363d; stroke-width: 1; }
-  .btitle-b { fill: #79c0ff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; }
-  .btitle-y { fill: #f2cc60; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; }
-  .btitle-g { fill: #7ee787; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; }
-  .btitle-r { fill: #ffa198; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; }
-  .btitle-p { fill: #e2c5ff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; }
-  .btag { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; }
-  .clbl { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; font-weight: 600; }
-  .csub { fill: #9ca3af; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.8px; }
-  .cpath { fill: #58a6ff; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 9.5px; }
-  .cpath-y { fill: #e3b341; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; }
-  .cpath-g { fill: #3fb950; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; }
-  .cpath-r { fill: #ff7b72; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; }
-  .cpath-p { fill: #d2a8ff; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; }
-  .conn { stroke: #6e7681; stroke-width: 1.6; fill: none; }
-  .foot { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; }
-</style>
-<marker id="arr" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-  <polygon points="0 0, 8 3, 0 6" fill="#6e7681"/>
-</marker>
-</defs>
-
-<rect class="bg" x="1" y="1" width="1078" height="608" rx="12" ry="12"/>
-<text class="title" x="28" y="36">How tako Is Built (Modular Architecture)</text>
-<text class="subtitle" x="28" y="56">One shared core handles networking, security, caching, and text — while isolated modules talk directly to each model and GPU vendor.</text>
-
-<!-- BAND 1: SHARED CORE -->
-<rect class="band-shared" x="24" y="74" width="1032" height="148" rx="10"/>
-<text class="btitle-b" x="42" y="98">SHARED CORE  —  100% Identical Across NVIDIA, AMD, and Apple Silicon</text>
-<text class="btag" x="1038" y="98" text-anchor="end">Improve once → every GPU benefits</text>
-
-<rect class="card" x="42" y="110" width="238" height="96" rx="7"/>
-<text class="clbl" x="56" y="131">Built-In Web Server</text>
-<text class="csub" x="56" y="149">OpenAI &amp; Ollama APIs, IPv4/IPv6,</text>
-<text class="csub" x="56" y="164">API-key auth, per-user isolation,</text>
-<text class="csub" x="56" y="179">memory wipe on exit &amp; client abort</text>
-<text class="cpath" x="56" y="196">src/server.zig · src/server/</text>
-
-<rect class="card" x="294" y="110" width="238" height="96" rx="7"/>
-<text class="clbl" x="308" y="131">Conversation Memory &amp; Guards</text>
-<text class="csub" x="308" y="149">Remembers earlier turns &amp; shared</text>
-<text class="csub" x="308" y="164">system prompts so long chats stay</text>
-<text class="csub" x="308" y="179">fast; caps runaway thinking loops</text>
-<text class="cpath" x="308" y="196">server/cache.zig · kv_archive.zig</text>
-
-<rect class="card" x="546" y="110" width="238" height="96" rx="7"/>
-<text class="clbl" x="560" y="131">Text, Sampling &amp; Weights</text>
-<text class="csub" x="560" y="149">Tokenizers (Qwen &amp; Mistral), chat</text>
-<text class="csub" x="560" y="164">formatting, tool calls, sampling,</text>
-<text class="csub" x="560" y="179">safetensors &amp; fast .tako disk cache</text>
-<text class="cpath" x="560" y="196">tokenizer · sampler · weights · pack/</text>
-
-<rect class="card" x="798" y="110" width="240" height="96" rx="7"/>
-<text class="clbl" x="812" y="131">CPU Helper &amp; Tiering Pool</text>
-<text class="csub" x="812" y="149">Persistent zero-idle-CPU thread pool</text>
-<text class="csub" x="812" y="164">and shared VRAM+RAM manager so</text>
-<text class="csub" x="812" y="179">huge models run on smaller GPUs</text>
-<text class="cpath" x="812" y="196">kernels/cpu/ · expert_tier_common</text>
-
-<!-- Connector arrows Shared -> Models -->
-<line class="conn" x1="300" y1="222" x2="300" y2="244" marker-end="url(#arr)"/>
-<line class="conn" x1="780" y1="222" x2="780" y2="244" marker-end="url(#arr)"/>
-
-<!-- BAND 2: MODEL ENGINES -->
-<rect class="band-model" x="24" y="246" width="1032" height="118" rx="10"/>
-<text class="btitle-y" x="42" y="270">MODEL ENGINES  —  Model-Specific Math &amp; Execution Plans</text>
-<text class="btag" x="1038" y="270" text-anchor="end">Shared model helpers + per-backend engines</text>
-
-<rect class="card" x="42" y="282" width="490" height="68" rx="7"/>
-<text class="clbl" x="58" y="302">Qwen4-35B-A3B  (NVIDIA · AMD · Apple Silicon)</text>
-<text class="csub" x="58" y="320">Hybrid attention + recurrent layers, 256-expert MoE, speculative multi-token decoding (MTP)</text>
-<text class="cpath-y" x="58" y="338">src/models/qwen4_{common,nv,amd,agx}.zig · {nv,amd,agx}/qwen4_*.zig</text>
-
-<rect class="card" x="548" y="282" width="490" height="68" rx="7"/>
-<text class="clbl" x="564" y="302">Mistral 5 Nano 95B-A7B  (NVIDIA · Apple Silicon)</text>
-<text class="csub" x="564" y="320">Up to 128K context, sparse attention, 512-expert MXFP4 MoE, native speculative MTP</text>
-<text class="cpath-y" x="564" y="338">src/models/mistral5_{nv,agx}.zig · {nv,agx}/m5_*.zig · m5_ane_prefill.zig</text>
-
-<!-- Connector arrows Models -> 3 Hardware Backends -->
-<line class="conn" x1="190" y1="364" x2="190" y2="386" marker-end="url(#arr)"/>
-<line class="conn" x1="540" y1="364" x2="540" y2="386" marker-end="url(#arr)"/>
-<line class="conn" x1="890" y1="364" x2="890" y2="386" marker-end="url(#arr)"/>
-
-<!-- BAND 3: HARDWARE-SPECIFIC BACKENDS -->
-<!-- NVIDIA -->
-<rect class="band-nv" x="24" y="388" width="332" height="184" rx="10"/>
-<text class="btitle-g" x="42" y="412">NVIDIA RTX Backend</text>
-<text class="btag" x="42" y="429">RTX 30 &amp; 50 Series (sm_86, sm_120)</text>
-<rect class="card" x="40" y="440" width="300" height="118" rx="7"/>
-<text class="csub" x="54" y="460">• Talks directly to Linux NVIDIA kernel</text>
-<text class="csub" x="54" y="478">• Pre-built exact-IEEE CUDA programs</text>
-<text class="csub" x="54" y="496">• Fast replay graphs &amp; VRAM KV archive</text>
-<text class="csub" x="54" y="514">• Optional CPU+GPU hybrid for 8 GB cards</text>
-<text class="cpath-g" x="54" y="542">src/hal/nv/ · src/kernels/nv/</text>
-
-<!-- AMD -->
-<rect class="band-amd" x="374" y="388" width="332" height="184" rx="10"/>
-<text class="btitle-r" x="392" y="412">AMD RDNA 4 Backend</text>
-<text class="btag" x="392" y="429">Radeon RX 9000 Series (gfx1200)</text>
-<rect class="card" x="390" y="440" width="300" height="118" rx="7"/>
-<text class="csub" x="404" y="460">• Talks directly to Linux KFD kernel</text>
-<text class="csub" x="404" y="478">• Pre-built RDNA 4 compute programs</text>
-<text class="csub" x="404" y="496">• 1-doorbell replay queues + hot-slot pool</text>
-<text class="csub" x="404" y="514">• Strict 2 GiB desktop display safety buffer</text>
-<text class="cpath-r" x="404" y="542">src/hal/amd/ · src/kernels/amd/</text>
-
-<!-- APPLE -->
-<rect class="band-agx" x="724" y="388" width="332" height="184" rx="10"/>
-<text class="btitle-p" x="742" y="412">Apple Silicon + Dual-ANE</text>
-<text class="btag" x="742" y="429">M1 Ultra on Asahi Linux (AGX + ANE)</text>
-<rect class="card" x="740" y="440" width="300" height="118" rx="7"/>
-<text class="csub" x="754" y="460">• Direct drm_asahi GPU + Dual-ANE kernels</text>
-<text class="csub" x="754" y="478">• 84 zero-spill Apple GPU programs built-in</text>
-<text class="csub" x="754" y="496">• GPU + Neural Engine run in parallel</text>
-<text class="csub" x="754" y="514">• Low-priority desktop mode &amp; auto-fallback</text>
-<text class="cpath-p" x="754" y="542">src/hal/apple/ · src/kernels/apple/</text>
-
-<text class="foot" x="28" y="594">Hardware-specific code is strictly isolated behind src/hal/ and src/kernels/ — every backend plugs into the exact same server, cache, and test pipeline.</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="726" viewBox="0 0 1080 726" role="img" aria-label="Diagram: a question goes through 12,751 lines used by all hardware, then parts shared by some hardware, then one of four hardware modules, and comes back as an answer.">
+<title>How tako is built</title>
+<rect x="0.75" y="0.75" width="1078.5" height="724.5" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<text x="26" y="38" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="20" font-weight="700" fill="#f0f6fc" text-anchor="start">How tako is built: one shared core, four kinds of hardware</text>
+<text x="26" y="59" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.5" font-weight="400" fill="#8b949e" text-anchor="start">A question travels from top to bottom. Each bar sits above exactly the hardware that uses it.</text>
+<rect x="400" y="76" width="280" height="34" rx="17" fill="#161b22" stroke="#8b949e" stroke-width="1.4"/>
+<text x="540" y="98" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#f0f6fc" text-anchor="middle">Question from your app or coding agent</text>
+<path d="M540 110V125" stroke="#8b949e" stroke-width="1.8" fill="none"/><path d="M535 124h10l-5 8z" fill="#8b949e"/>
+<rect x="24" y="132" width="1032" height="132" rx="10" fill="#101b29" stroke="#58a6ff" stroke-width="1.4"/>
+<text x="42" y="157" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="14.5" font-weight="700" fill="#79c0ff" text-anchor="start">Used by all hardware</text>
+<text x="1038" y="157" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="13" font-weight="700" fill="#79c0ff" text-anchor="end">12,751 lines</text>
+<rect x="42.0" y="170" width="240.0" height="82" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="54.0" y="189" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.8" font-weight="600" fill="#f0f6fc" text-anchor="start">Web server</text>
+<text x="54.0" y="206" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.3" font-weight="400" fill="#a8b1bb" text-anchor="start">OpenAI and Ollama APIs,</text>
+<text x="54.0" y="221" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.3" font-weight="400" fill="#a8b1bb" text-anchor="start">access keys, memory wipe</text>
+<text x="54.0" y="240" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" font-weight="400" fill="#58a6ff" text-anchor="start">src/server/</text>
+<rect x="294.0" y="170" width="240.0" height="82" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="306.0" y="189" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.8" font-weight="600" fill="#f0f6fc" text-anchor="start">Conversation memory</text>
+<text x="306.0" y="206" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.3" font-weight="400" fill="#a8b1bb" text-anchor="start">Follow-up questions start</text>
+<text x="306.0" y="221" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.3" font-weight="400" fill="#a8b1bb" text-anchor="start">without re-reading the chat</text>
+<text x="306.0" y="240" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" font-weight="400" fill="#58a6ff" text-anchor="start">src/server/cache.zig</text>
+<rect x="546.0" y="170" width="240.0" height="82" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="558.0" y="189" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.8" font-weight="600" fill="#f0f6fc" text-anchor="start">Text and tokens</text>
+<text x="558.0" y="206" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.3" font-weight="400" fill="#a8b1bb" text-anchor="start">Turns text into tokens and</text>
+<text x="558.0" y="221" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.3" font-weight="400" fill="#a8b1bb" text-anchor="start">picks each next token</text>
+<text x="558.0" y="240" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" font-weight="400" fill="#58a6ff" text-anchor="start">tokenizer · sampler</text>
+<rect x="798.0" y="170" width="240.0" height="82" rx="7" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="810.0" y="189" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.8" font-weight="600" fill="#f0f6fc" text-anchor="start">Drafting ahead</text>
+<text x="810.0" y="206" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.3" font-weight="400" fill="#a8b1bb" text-anchor="start">Guesses several tokens and</text>
+<text x="810.0" y="221" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.3" font-weight="400" fill="#a8b1bb" text-anchor="start">keeps only the correct ones</text>
+<text x="810.0" y="240" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" font-weight="400" fill="#58a6ff" text-anchor="start">server/speculate.zig</text>
+<path d="M147.75 264V277" stroke="#8b949e" stroke-width="1.8" fill="none"/><path d="M142.75 276h10l-5 8z" fill="#8b949e"/>
+<path d="M409.25 264V277" stroke="#8b949e" stroke-width="1.8" fill="none"/><path d="M404.25 276h10l-5 8z" fill="#8b949e"/>
+<path d="M670.75 264V277" stroke="#8b949e" stroke-width="1.8" fill="none"/><path d="M665.75 276h10l-5 8z" fill="#8b949e"/>
+<path d="M932.25 264V365" stroke="#8b949e" stroke-width="1.8" fill="none"/><path d="M927.25 364h10l-5 8z" fill="#8b949e"/>
+<rect x="24.0" y="284" width="770.5" height="74" rx="10" fill="#1d1a11" stroke="#d29922" stroke-width="1.4"/>
+<text x="40.0" y="307" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="13.5" font-weight="700" fill="#f2cc60" text-anchor="start">NVIDIA + AMD + Intel: models bigger than GPU memory</text>
+<text x="778.5" y="307" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="13" font-weight="700" fill="#f2cc60" text-anchor="end">3,013 lines</text>
+<text x="40.0" y="326" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.6" font-weight="400" fill="#a8b1bb" text-anchor="start">A faster copy of the model file; on NVIDIA and Intel also CPU threads for the parts the GPU has no room for</text>
+<text x="40.0" y="345" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" font-weight="400" fill="#f2cc60" text-anchor="start">src/pack/ · src/kernels/cpu/</text>
+<rect x="24.0" y="372" width="509.0" height="74" rx="10" fill="#1d1a11" stroke="#d29922" stroke-width="1.4"/>
+<text x="40.0" y="395" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="13.5" font-weight="700" fill="#f2cc60" text-anchor="start">NVIDIA + AMD</text>
+<text x="517.0" y="395" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="13" font-weight="700" fill="#f2cc60" text-anchor="end">754 lines</text>
+<text x="40.0" y="414" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.6" font-weight="400" fill="#a8b1bb" text-anchor="start">Stored conversations, data formats</text>
+<text x="40.0" y="433" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" font-weight="400" fill="#f2cc60" text-anchor="start">src/models/kv_archive.zig · src/kernels/abi.zig</text>
+<rect x="547.0" y="372" width="509.0" height="74" rx="10" fill="#1d1a11" stroke="#d29922" stroke-width="1.4"/>
+<text x="563.0" y="395" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="13.5" font-weight="700" fill="#f2cc60" text-anchor="start">Intel + Apple: memory shared by CPU and GPU</text>
+<text x="1040.0" y="395" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="13" font-weight="700" fill="#f2cc60" text-anchor="end">3,162 lines</text>
+<text x="563.0" y="414" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.6" font-weight="400" fill="#a8b1bb" text-anchor="start">Paged conversation memory, 45 GPU program sources</text>
+<text x="563.0" y="433" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" font-weight="400" fill="#f2cc60" text-anchor="start">src/models/paged_kv/ · src/kernels/glsl/</text>
+<path d="M147.75 446V461" stroke="#8b949e" stroke-width="1.8" fill="none"/><path d="M142.75 460h10l-5 8z" fill="#8b949e"/>
+<path d="M409.25 446V461" stroke="#8b949e" stroke-width="1.8" fill="none"/><path d="M404.25 460h10l-5 8z" fill="#8b949e"/>
+<path d="M670.75 446V461" stroke="#8b949e" stroke-width="1.8" fill="none"/><path d="M665.75 460h10l-5 8z" fill="#8b949e"/>
+<path d="M932.25 446V461" stroke="#8b949e" stroke-width="1.8" fill="none"/><path d="M927.25 460h10l-5 8z" fill="#8b949e"/>
+<rect x="24.0" y="468" width="247.5" height="136" rx="10" fill="#101e17" stroke="#3fb950" stroke-width="1.4"/>
+<text x="40.0" y="492" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="14.5" font-weight="700" fill="#7ee787" text-anchor="start">NVIDIA RTX</text>
+<text x="40.0" y="511" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#7ee787" text-anchor="start">17,557 lines</text>
+<text x="40.0" y="534" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Qwen4 and Mistral 5</text>
+<text x="40.0" y="551" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">GPU + CPU threads</text>
+<text x="40.0" y="568" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Qwen4 also fits 8 GB cards</text>
+<text x="40.0" y="592" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="9.6" font-weight="400" fill="#7ee787" text-anchor="start">src/{hal,kernels,models}/nv/</text>
+<path d="M147.75 604V622" stroke="#8b949e" stroke-width="1.8"/>
+<rect x="285.5" y="468" width="247.5" height="136" rx="10" fill="#231517" stroke="#ff7b72" stroke-width="1.4"/>
+<text x="301.5" y="492" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="14.5" font-weight="700" fill="#ffa198" text-anchor="start">AMD RDNA 4</text>
+<text x="301.5" y="511" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#ffa198" text-anchor="start">8,222 lines</text>
+<text x="301.5" y="534" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Qwen4</text>
+<text x="301.5" y="551" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">GPU</text>
+<text x="301.5" y="568" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Keeps 2 GiB free for the desktop</text>
+<text x="301.5" y="592" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="9.6" font-weight="400" fill="#ffa198" text-anchor="start">src/{hal,kernels,models}/amd/</text>
+<path d="M409.25 604V622" stroke="#8b949e" stroke-width="1.8"/>
+<rect x="547.0" y="468" width="247.5" height="136" rx="10" fill="#0f2027" stroke="#39c5cf" stroke-width="1.4"/>
+<text x="563.0" y="492" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="14.5" font-weight="700" fill="#76e3ea" text-anchor="start">Intel Panther Lake</text>
+<text x="563.0" y="511" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#76e3ea" text-anchor="start">14,358 lines</text>
+<text x="563.0" y="534" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Qwen4 and Mistral 5</text>
+<text x="563.0" y="551" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">GPU + NPU 5 + CPU threads</text>
+<text x="563.0" y="568" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Keeps 6 GiB of RAM free</text>
+<text x="563.0" y="592" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="9.6" font-weight="400" fill="#76e3ea" text-anchor="start">src/{hal,kernels,models}/intel/</text>
+<path d="M670.75 604V622" stroke="#8b949e" stroke-width="1.8"/>
+<rect x="808.5" y="468" width="247.5" height="136" rx="10" fill="#1b1526" stroke="#d2a8ff" stroke-width="1.4"/>
+<text x="824.5" y="492" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="14.5" font-weight="700" fill="#e2c5ff" text-anchor="start">Apple Silicon</text>
+<text x="824.5" y="511" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#e2c5ff" text-anchor="start">16,778 lines</text>
+<text x="824.5" y="534" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">Qwen4 and Mistral 5</text>
+<text x="824.5" y="551" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">GPU + two Neural Engines</text>
+<text x="824.5" y="568" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.8" font-weight="400" fill="#c9d1d9" text-anchor="start">GPU takes over if one fails</text>
+<text x="824.5" y="592" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="9.6" font-weight="400" fill="#e2c5ff" text-anchor="start">src/{hal,kernels}/apple/ models/agx/</text>
+<path d="M932.25 604V622" stroke="#8b949e" stroke-width="1.8"/>
+<path d="M147.75 622H932.25" stroke="#8b949e" stroke-width="1.8"/>
+<path d="M540 622V637" stroke="#8b949e" stroke-width="1.8" fill="none"/><path d="M535 636h10l-5 8z" fill="#8b949e"/>
+<rect x="400" y="644" width="280" height="34" rx="17" fill="#161b22" stroke="#8b949e" stroke-width="1.4"/>
+<text x="540" y="666" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#f0f6fc" text-anchor="middle">Answer, token by token</text>
+<text x="26" y="706" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="11.6" font-weight="400" fill="#8b949e" text-anchor="start">76,595 lines in total, about 5,200 of them automated tests. The Linux kernel drivers are the only thing underneath: no CUDA, ROCm, Vulkan, OpenVINO, Python or libc.</text>
 </svg>

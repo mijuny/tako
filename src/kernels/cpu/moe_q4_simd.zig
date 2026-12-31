@@ -70,10 +70,41 @@ pub const ExpertJob = struct {
     weight: f32,
 };
 
+/// Direct 9-tensor pointers to one affine-Q4 expert (e.g., straight into a read-only `mmap`'d
+/// `.safetensors` shard with zero `pread`, zero `memcpy`, and zero anonymous RAM cache!).
+pub const DirectExpertJob = struct {
+    gw: [*]const u32,
+    gs: [*]const u16,
+    gb: [*]const u16,
+    uw: [*]const u32,
+    us: [*]const u16,
+    ub: [*]const u16,
+    dw: [*]const u32,
+    ds: [*]const u16,
+    db: [*]const u16,
+    weight: f32,
+
+    pub inline fn fromBlock(j: ExpertJob) DirectExpertJob {
+        const blk = j.block_ptr;
+        return .{
+            .gw = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_GW)),
+            .gs = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_GS)),
+            .gb = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_GB)),
+            .uw = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_UW)),
+            .us = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_US)),
+            .ub = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_UB)),
+            .dw = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_DW)),
+            .ds = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_DS)),
+            .db = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_DB)),
+            .weight = j.weight,
+        };
+    }
+};
+
 const JobState = struct {
     // Shared immutable inputs for the active batch
     n_experts: usize = 0,
-    jobs: [MAX_ACTIVE_EXPERTS]ExpertJob = undefined,
+    jobs: [MAX_ACTIVE_EXPERTS]DirectExpertJob = undefined,
     x_f32: [DIM]f32 align(64) = [_]f32{0.0} ** DIM,
     x_gsum: [GROUPS_DIM]f32 align(64) = [_]f32{0.0} ** GROUPS_DIM,
 
@@ -116,8 +147,8 @@ fn computeAllMidGsum(st: *JobState) void {
 }
 
 fn runPhase1Work(st: *JobState) void {
-    const CHUNK: u32 = 32; // 32 gate+up rows per steal unit (~40 KiB weight read)
-    const chunks_per_exp: u32 = MOE_INTER / CHUNK; // 16
+    const CHUNK: u32 = 16; // more even split when one or two experts are active
+    const chunks_per_exp: u32 = MOE_INTER / CHUNK; // 32
     const total_chunks: u32 = @as(u32, @intCast(st.n_experts)) * chunks_per_exp;
 
     while (true) {
@@ -125,14 +156,14 @@ fn runPhase1Work(st: *JobState) void {
         if (idx >= total_chunks) break;
         const e: usize = idx / chunks_per_exp;
         const r0: usize = (idx % chunks_per_exp) * CHUNK;
-        const blk = st.jobs[e].block_ptr;
+        const j = st.jobs[e];
 
-        const gw: [*]const u32 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_GW));
-        const gs: [*]const u16 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_GS));
-        const gb: [*]const u16 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_GB));
-        const uw: [*]const u32 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_UW));
-        const us: [*]const u16 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_US));
-        const ub: [*]const u16 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_UB));
+        const gw = j.gw;
+        const gs = j.gs;
+        const gb = j.gb;
+        const uw = j.uw;
+        const us = j.us;
+        const ub = j.ub;
 
         for (r0..r0 + CHUNK) |h| {
             const g_val = dotRowQ4(GROUPS_DIM, &st.x_f32, &st.x_gsum, gw + h * 256, gs + h * GROUPS_DIM, gb + h * GROUPS_DIM);
@@ -156,11 +187,11 @@ fn runPhase2Work(st: *JobState) void {
         if (idx >= total_chunks) break;
         const e: usize = idx / chunks_per_exp;
         const m0: usize = (idx % chunks_per_exp) * CHUNK;
-        const blk = st.jobs[e].block_ptr;
+        const j = st.jobs[e];
 
-        const dw: [*]const u32 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_DW));
-        const ds: [*]const u16 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_DS));
-        const db: [*]const u16 = @ptrCast(@alignCast(blk + tako_cache.EXP_OFF_DB));
+        const dw = j.dw;
+        const ds = j.ds;
+        const db = j.db;
 
         for (m0..m0 + CHUNK) |m| {
             const d_val = dotRowQ4(GROUPS_INTER, &st.mid_f32[e], &st.mid_gsum[e], dw + m * 64, ds + m * GROUPS_INTER, db + m * GROUPS_INTER);
@@ -180,7 +211,7 @@ pub const CpuMoePool = struct {
     num_threads: usize,
 
     pub fn init(allocator: std.mem.Allocator, requested_threads: usize) !CpuMoePool {
-        const inner = try InnerPool.init(allocator, requested_threads, 64, 32);
+        const inner = try InnerPool.init(allocator, requested_threads, 64, 24);
         return .{ .inner = inner, .num_threads = inner.num_threads };
     }
 
@@ -201,6 +232,20 @@ pub const CpuMoePool = struct {
         jobs: []const ExpertJob,
         out_f32: *[DIM]f32,
     ) void {
+        var direct: [MAX_ACTIVE_EXPERTS]DirectExpertJob = undefined;
+        const n = @min(jobs.len, MAX_ACTIVE_EXPERTS);
+        for (0..n) |i| direct[i] = DirectExpertJob.fromBlock(jobs[i]);
+        self.executeBatchDirect(x_bf16, direct[0..n], out_f32);
+    }
+
+    /// Zero-copy direct-pointer variant (e.g., reading directly from a read-only `mmap`'d `.safetensors`
+    /// shard without staging or anonymous RAM caching).
+    pub fn executeBatchDirect(
+        self: *CpuMoePool,
+        x_bf16: *const [DIM]u16,
+        jobs: []const DirectExpertJob,
+        out_f32: *[DIM]f32,
+    ) void {
         if (jobs.len == 0) {
             @memset(out_f32, 0.0);
             return;
@@ -208,7 +253,7 @@ pub const CpuMoePool = struct {
         const active_jobs = jobs[0..@min(jobs.len, MAX_ACTIVE_EXPERTS)];
         const st = self.inner.ctx();
 
-        // 1. Pre-unpack BF16 activation once + compute 32 per-group sums
+        // 1. Pre-unpack BF16 activation once + compute 32 per-group sums (exact v0.7.1 order)
         for (0..GROUPS_DIM) |g| {
             var gs_acc: f32 = 0.0;
             const base = g * GROUP_SIZE;
@@ -310,20 +355,24 @@ pub fn executeScalarReference(x_bf16: *const [DIM]u16, jobs: []const ExpertJob, 
 pub fn cmdCpuMoeBench(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var threads: usize = 0;
     var iters: usize = 200;
+    var pool_mb: usize = 0;
     var cur = cli_args.ArgCursor{ .args = args };
     while (cur.next()) |a| {
         if (std.mem.eql(u8, a, "--threads")) {
             threads = try cur.requireInt(usize);
         } else if (std.mem.eql(u8, a, "--iters")) {
             iters = try cur.requireInt(usize);
+        } else if (std.mem.eql(u8, a, "--pool-mb")) {
+            pool_mb = try cur.requireInt(usize);
         } else {
             return error.UnexpectedArgument;
         }
     }
 
-    // Allocate 64 distinct 1.6875 MiB experts (~108 MiB, exceeding L3 cache so we measure real DRAM BW!)
-    const N_POOL: usize = 64;
-    const pool_bytes: usize = N_POOL * @as(usize, @intCast(tako_cache.EXP_TOTAL_BYTES));
+    // Default 64 experts (~108 MiB); pass `--pool-mb 1024` or `1700` to exceed 256 MiB Threadripper/EPYC L3!
+    const exp_bytes: usize = @intCast(tako_cache.EXP_TOTAL_BYTES);
+    const n_pool: usize = if (pool_mb > 0) @max(@as(usize, 8), (pool_mb * 1024 * 1024) / exp_bytes) else 64;
+    const pool_bytes: usize = n_pool * exp_bytes;
     const buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), pool_bytes);
     defer allocator.free(buf);
 
@@ -332,8 +381,8 @@ pub fn cmdCpuMoeBench(allocator: std.mem.Allocator, args: []const [:0]const u8) 
     const u32_view: []u32 = @alignCast(std.mem.bytesAsSlice(u32, buf));
     for (u32_view) |*w| w.* = rng.int(u32);
     // Write small realistic BF16 scales & biases in every expert so values stay well-scaled
-    for (0..N_POOL) |e| {
-        const base = buf.ptr + e * @as(usize, @intCast(tako_cache.EXP_TOTAL_BYTES));
+    for (0..n_pool) |e| {
+        const base = buf.ptr + e * exp_bytes;
         const sb_offs = [_]u64{ tako_cache.EXP_OFF_GS, tako_cache.EXP_OFF_GB, tako_cache.EXP_OFF_US, tako_cache.EXP_OFF_UB, tako_cache.EXP_OFF_DS, tako_cache.EXP_OFF_DB };
         for (sb_offs, 0..) |so, idx| {
             const p: [*]u16 = @ptrCast(@alignCast(base + so));
@@ -355,7 +404,7 @@ pub fn cmdCpuMoeBench(allocator: std.mem.Allocator, args: []const [:0]const u8) 
     var ref_jobs: [4]ExpertJob = undefined;
     for (0..4) |k| {
         ref_jobs[k] = .{
-            .block_ptr = buf.ptr + k * @as(usize, @intCast(tako_cache.EXP_TOTAL_BYTES)),
+            .block_ptr = buf.ptr + k * exp_bytes,
             .weight = 0.25,
         };
     }
@@ -370,21 +419,21 @@ pub fn cmdCpuMoeBench(allocator: std.mem.Allocator, args: []const [:0]const u8) 
     }
     std.debug.print("tako cpu-moe-bench | threads={d} | expert_pool={d} ({d} MiB) | SIMD vs scalar max_diff={d:.6}\n", .{
         pool.num_threads,
-        N_POOL,
+        n_pool,
         pool_bytes / (1024 * 1024),
         max_diff,
     });
     if (!(max_diff < 1e-3)) return error.CpuMoeParityMismatch;
 
-    // 2. Sweep cold-expert counts k = 1, 2, 4, 8 cycling across 108 MiB pool (cold DRAM!)
+    // 2. Sweep cold-expert counts k = 1, 2, 4, 8 cycling across expert pool
     const ks = [_]usize{ 1, 2, 4, 8 };
     for (ks) |k_cnt| {
         var jobs: [MAX_ACTIVE_EXPERTS]ExpertJob = undefined;
         // Warmup
         for (0..8) |w| {
             for (0..k_cnt) |j| {
-                const eid = (w * k_cnt + j) % N_POOL;
-                jobs[j] = .{ .block_ptr = buf.ptr + eid * @as(usize, @intCast(tako_cache.EXP_TOTAL_BYTES)), .weight = 1.0 / @as(f32, @floatFromInt(k_cnt)) };
+                const eid = (w * k_cnt + j) % n_pool;
+                jobs[j] = .{ .block_ptr = buf.ptr + eid * exp_bytes, .weight = 1.0 / @as(f32, @floatFromInt(k_cnt)) };
             }
             pool.executeBatch(&x_bf16, jobs[0..k_cnt], &out_simd);
         }
@@ -392,14 +441,14 @@ pub fn cmdCpuMoeBench(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         const t0 = nowNs();
         for (0..iters) |it| {
             for (0..k_cnt) |j| {
-                const eid = (it * k_cnt + j) % N_POOL;
-                jobs[j] = .{ .block_ptr = buf.ptr + eid * @as(usize, @intCast(tako_cache.EXP_TOTAL_BYTES)), .weight = 1.0 / @as(f32, @floatFromInt(k_cnt)) };
+                const eid = (it * k_cnt + j) % n_pool;
+                jobs[j] = .{ .block_ptr = buf.ptr + eid * exp_bytes, .weight = 1.0 / @as(f32, @floatFromInt(k_cnt)) };
             }
             pool.executeBatch(&x_bf16, jobs[0..k_cnt], &out_simd);
         }
         const dt_ns = nowNs() - t0;
         const us_per_layer = @as(f64, @floatFromInt(dt_ns)) / (@as(f64, @floatFromInt(iters)) * 1e3);
-        const bytes_read = @as(f64, @floatFromInt(k_cnt)) * @as(f64, @floatFromInt(tako_cache.EXP_TOTAL_BYTES));
+        const bytes_read = @as(f64, @floatFromInt(k_cnt)) * @as(f64, @floatFromInt(exp_bytes));
         const gbps = (bytes_read / (us_per_layer * 1e-6)) / 1e9;
         const pcie_gen4_us = (bytes_read / (24.0 * 1e9)) * 1e6; // ~24 GB/s practical PCIe Gen4 x16
         std.debug.print("  K={d} cold experts ({d:.2} MiB): {d:6.1} us/layer ({d:5.1} us/exp, {d:5.1} GB/s RAM) | vs PCIe4 ~{d:.0} us ({d:.2}x)\n", .{
@@ -459,4 +508,73 @@ test "CpuMoePool AVX2/FMA SIMD matches scalar reference bit-accurately across K=
         if (d > max_diff) max_diff = d;
     }
     try std.testing.expect(max_diff < 1e-3);
+}
+
+test "CpuMoePool Q4 output bits stay pinned to v0.7.1 across both group counts and K=1..8" {
+    var prng = std.Random.DefaultPrng.init(0xB17E_0710);
+    const rng = prng.random();
+    var hasher = std.hash.Wyhash.init(0);
+
+    // Pin dotRowQ4 raw f32 bits for both group counts (GROUPS_DIM=32, GROUPS_INTER=8).
+    inline for (.{ GROUPS_DIM, GROUPS_INTER }) |G| {
+        var x_f32: [G * GROUP_SIZE]f32 = undefined;
+        var x_gsum: [G]f32 = undefined;
+        for (0..G) |g| {
+            var s: f32 = 0.0;
+            for (0..GROUP_SIZE) |k| {
+                const v = bf16ToF32(f32ToBf16((rng.float(f32) - 0.5) * 3.7));
+                x_f32[g * GROUP_SIZE + k] = v;
+                s += v;
+            }
+            x_gsum[g] = s;
+        }
+        var w: [4 * G * 8]u32 = undefined;
+        var sc: [4 * G]u16 = undefined;
+        var bi: [4 * G]u16 = undefined;
+        for (&w) |*word| word.* = rng.int(u32);
+        for (&sc) |*s| s.* = f32ToBf16((rng.float(f32) - 0.5) * 0.25);
+        for (&bi) |*b| b.* = f32ToBf16((rng.float(f32) - 0.5) * 0.5);
+        for (0..4) |r| {
+            const bits: u32 = @bitCast(dotRowQ4(G, &x_f32, &x_gsum, w[r * G * 8 ..].ptr, sc[r * G ..].ptr, bi[r * G ..].ptr));
+            hasher.update(std.mem.asBytes(&bits));
+        }
+    }
+
+    // Pin full CpuMoePool.executeBatch raw f32 bits across K = 1..8.
+    const alloc = std.testing.allocator;
+    const exp_bytes: usize = @intCast(tako_cache.EXP_TOTAL_BYTES);
+    const buf = try alloc.alignedAlloc(u8, .fromByteUnits(64), MAX_ACTIVE_EXPERTS * exp_bytes);
+    defer alloc.free(buf);
+
+    for (@as([]u32, @alignCast(std.mem.bytesAsSlice(u32, buf)))) |*word| word.* = rng.int(u32);
+    for (0..MAX_ACTIVE_EXPERTS) |e| {
+        const base = buf.ptr + e * exp_bytes;
+        const sb_offs = [_]u64{ tako_cache.EXP_OFF_GS, tako_cache.EXP_OFF_GB, tako_cache.EXP_OFF_US, tako_cache.EXP_OFF_UB, tako_cache.EXP_OFF_DS, tako_cache.EXP_OFF_DB };
+        for (sb_offs, 0..) |so, idx| {
+            const p: [*]u16 = @ptrCast(@alignCast(base + so));
+            const mag: f32 = if (idx % 2 == 0) 0.03 else 0.15;
+            for (0..tako_cache.EXP_SB_BYTES / 2) |k| p[k] = f32ToBf16((rng.float(f32) - 0.5) * mag);
+        }
+    }
+
+    var x_bf16: [DIM]u16 = undefined;
+    for (&x_bf16) |*x| x.* = f32ToBf16((rng.float(f32) - 0.5) * 2.5);
+
+    var pool = try CpuMoePool.init(alloc, 4);
+    defer pool.deinit();
+
+    var jobs: [MAX_ACTIVE_EXPERTS]ExpertJob = undefined;
+    for (0..MAX_ACTIVE_EXPERTS) |e| {
+        jobs[e] = .{ .block_ptr = buf.ptr + e * exp_bytes, .weight = 0.05 + 0.11 * @as(f32, @floatFromInt(e)) };
+    }
+
+    var out: [DIM]f32 = undefined;
+    for (1..MAX_ACTIVE_EXPERTS + 1) |k_cnt| {
+        pool.executeBatch(&x_bf16, jobs[0..k_cnt], &out);
+        hasher.update(std.mem.sliceAsBytes(&out));
+    }
+
+    // Golden Wyhash digests recorded from v0.7.1 (b2a7033) for FMA and non-FMA builds.
+    const expected: u64 = if (pool_mod.HAS_HW_FMA) 0x06d9_7c65_da7a_b099 else 0x3a03_b128_82ee_23ac;
+    try std.testing.expectEqual(expected, hasher.final());
 }

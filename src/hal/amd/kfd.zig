@@ -980,10 +980,6 @@ pub const KfdDevice = struct {
         if (had_err) return KfdError.DeviceTeardownFailed;
     }
 
-    fn deinitAqlQueue(self: *KfdDevice, q: *AqlQueue) void {
-        self.deinitAqlQueueChecked(q) catch {};
-    }
-
     pub fn deinitChecked(self: *KfdDevice) !void {
         if (!self.initialized) return;
         // Fail closed: if the AQL queue cannot be destroyed, retain device fds & handles for retry!

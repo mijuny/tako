@@ -23,7 +23,6 @@ fn iowr(typ: u32, nr: u32, comptime T: type) u32 {
 pub const ANE_TILE_COUNT: usize = 32;
 pub const ANE_FIFO_NID: u32 = 0x40;
 pub const ANE_PAGE_SIZE: usize = 16384;
-pub const ANEC_HEADER_SIZE: usize = 0x1000;
 
 pub const DrmAneBoInit = extern struct {
     handle: u32 = 0,
@@ -104,17 +103,12 @@ pub const AneError = error{
     MmapFailed,
     SubmitFailed,
     InvalidAnec,
-    FileReadFailed,
 };
 
 pub const AneBo = struct {
     handle: u32 = 0,
     size: usize = 0,
     ptr: ?[*]align(ANE_PAGE_SIZE) u8 = null,
-
-    pub fn hostBytes(self: *const AneBo) []u8 {
-        return self.ptr.?[0..self.size];
-    }
 
     pub fn hostF16(self: *const AneBo) []f16 {
         const p: [*]f16 = @ptrCast(@alignCast(self.ptr.?));
@@ -251,62 +245,10 @@ pub const AneTemplate = struct {
         return self;
     }
 
-    pub fn initFromFile(
-        dev: *AneDevice,
-        alloc: std.mem.Allocator,
-        anec_path: [*:0]const u8,
-        ping_pong: bool,
-    ) !AneTemplate {
-        const fd_rc = linux.openat(linux.AT.FDCWD, anec_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(fd_rc) != .SUCCESS) return AneError.FileReadFailed;
-        const fd: i32 = @intCast(fd_rc);
-        defer _ = linux.close(fd);
-
-        var hdr_buf: [ANEC_HEADER_SIZE]u8 = undefined;
-        var off: usize = 0;
-        while (off < ANEC_HEADER_SIZE) {
-            const n = linux.read(fd, hdr_buf[off..].ptr, ANEC_HEADER_SIZE - off);
-            if (linux.errno(n) != .SUCCESS or n == 0) return AneError.InvalidAnec;
-            off += n;
-        }
-        var hdr: AnecHeader = undefined;
-        @memcpy(std.mem.asBytes(&hdr), hdr_buf[0..@sizeOf(AnecHeader)]);
-        if (hdr.tsk_size == 0 or hdr.tsk_size > 1024 * 1024) return AneError.InvalidAnec;
-
-        const tsk_len: usize = @intCast(hdr.tsk_size);
-        const compact = try alloc.alloc(u8, @sizeOf(AnecHeader) + tsk_len);
-        defer alloc.free(compact);
-        @memcpy(compact[0..@sizeOf(AnecHeader)], hdr_buf[0..@sizeOf(AnecHeader)]);
-        var toff: usize = 0;
-        while (toff < tsk_len) {
-            const n = linux.read(fd, compact[@sizeOf(AnecHeader) + toff ..].ptr, tsk_len - toff);
-            if (linux.errno(n) != .SUCCESS or n == 0) return AneError.InvalidAnec;
-            toff += n;
-        }
-        return try initFromCompactBytes(dev, compact, ping_pong);
-    }
-
     pub fn deinit(self: *AneTemplate, dev: *AneDevice) void {
         dev.freeBo(&self.cmd_bo_b);
         dev.freeBo(&self.btsp);
         for (&self.chans) |*c| dev.freeBo(c);
-    }
-
-    /// Verify this template's weight, input, and output BOs are large enough for `(m, k, n)` FP16 GEMM.
-    /// Must be called before any fixed-size weight packing or activation staging on external `.anec` files.
-    pub fn validateGeometry(self: *const AneTemplate, m: usize, k: usize, n: usize) AneError!void {
-        const w_elems = std.math.mul(usize, k, n) catch return AneError.InvalidAnec;
-        const w_bytes = std.math.mul(u64, w_elems, 2) catch return AneError.InvalidAnec;
-        const in_elems = std.math.mul(usize, m, k) catch return AneError.InvalidAnec;
-        const out_elems = std.math.mul(usize, m, n) catch return AneError.InvalidAnec;
-        const w_off: u64 = (std.math.add(u64, self.hdr.tsk_size, 15) catch return AneError.InvalidAnec) & ~@as(u64, 15);
-        const w_end: u64 = std.math.add(u64, w_off, w_bytes) catch return AneError.InvalidAnec;
-        if (self.chans[0].size < w_end) return AneError.InvalidAnec;
-        if (self.has_ping_pong and self.cmd_bo_b.size < w_end) return AneError.InvalidAnec;
-        if (self.weightSlice(0).len < w_elems) return AneError.InvalidAnec;
-        if (self.has_ping_pong and self.weightSlice(1).len < w_elems) return AneError.InvalidAnec;
-        if (self.chans[5].size / 2 < in_elems or self.inputF16().len < in_elems) return AneError.InvalidAnec;
-        if (self.chans[4].size / 2 < out_elems or self.outputF16().len < out_elems) return AneError.InvalidAnec;
     }
 
     /// Zero all non-program data/activation channels (scratch, output, input) on a healthy die.
@@ -420,7 +362,6 @@ pub const AneTemplate = struct {
 };
 
 const ane_neon = @import("ane_neon.zig");
-pub const buildFp8Lut = ane_neon.buildFp8Lut;
 pub const Fp8Slice = ane_neon.Fp8Slice;
 pub const PackSpec = ane_neon.PackSpec;
 pub const AneNeonPool = ane_neon.AneNeonPool;

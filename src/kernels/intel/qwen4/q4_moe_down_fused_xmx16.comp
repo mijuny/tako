@@ -1,0 +1,100 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "../../glsl/qwen4/q4_common.glsl"
+
+// Pure-BDA Intel Xe3 Native SIMD16 Super-Fused MoE Down-Proj (all 8 experts) + Weighted Combine + Shared Expert + HC Inject!
+// - 128-bit Uvec4BufRO weight loads: at SIMD16 (16 lanes/subgroup), 16 x uvec4 = all 512 4-bit weights in ONE coalesced 256B burst!
+// - 8 rows/WG (8 subgroups x 16 lanes = 128 threads), half the GRFs per subgroup vs SIMD32!
+// Dispatch: (ceil(M / 8), S, 1) = (256, S, 1), local_size_x = 128, requiredSubgroupSize = 16.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t mid_addr;       // bf16 [S, 8, 512]
+    uint64_t w_addr;         // u32  [256, 2048, 64] (affine4 g=64)
+    uint64_t s_addr;         // bf16 [256, 2048, 8]
+    uint64_t b_addr;         // bf16 [256, 2048, 8]
+    uint64_t idx_addr;       // u32  [S, 8]
+    uint64_t rw_addr;        // f32  [S, 8]
+    uint64_t sh_out_addr;    // bf16 [S, 2048]
+    uint64_t sh_egate_addr;  // bf16 [S, 1]
+    uint64_t hc_inject_addr; // f32  [S, 4]
+    uint64_t hyper_addr;     // bf16 [S, 4, 2048] (RW!)
+    uint M;                  // 2048
+    uint K;                  // 512
+} p;
+
+#define ACC_W8(XIDX, WORD) { \
+    uvec4 xv = x_v4.v[(XIDX)]; \
+    float x0 = uintBitsToFloat(xv.x << 16u); \
+    float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
+    float x2 = uintBitsToFloat(xv.y << 16u); \
+    float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
+    float x4 = uintBitsToFloat(xv.z << 16u); \
+    float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
+    float x6 = uintBitsToFloat(xv.w << 16u); \
+    float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
+    dot += x0 * float(((WORD) >>  0u) & 0xFu) + x1 * float(((WORD) >>  4u) & 0xFu) \
+         + x2 * float(((WORD) >>  8u) & 0xFu) + x3 * float(((WORD) >> 12u) & 0xFu) \
+         + x4 * float(((WORD) >> 16u) & 0xFu) + x5 * float(((WORD) >> 20u) & 0xFu) \
+         + x6 * float(((WORD) >> 24u) & 0xFu) + x7 * float(((WORD) >> 28u) & 0xFu); \
+    xsum += (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7); \
+}
+
+void main() {
+    uint m = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    uint s = gl_WorkGroupID.y;
+    if (m >= p.M) return;
+
+    uint lane = gl_SubgroupInvocationID; // 0..15
+    uint wpr = p.K >> 3u;                // 64 uvec4/row
+    uint gpr = p.K >> 6u;                // 8 groups/row
+    uint g = lane >> 1u;                 // 0..7 (2 lanes per group of 64!)
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.mid_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
+    U16BufRO s_b = U16BufRO(p.s_addr);
+    U16BufRO b_b = U16BufRO(p.b_addr);
+    UintBufRO idx_b = UintBufRO(p.idx_addr);
+    F32BufRO rw_b = F32BufRO(p.rw_addr);
+
+    float routed_acc = 0.0;
+    uint base_sk = s * 8u;
+    for (uint k = 0u; k < 8u; ++k) {
+        uint sk = base_sk + k;
+        uint expert = idx_b.v[sk];
+        uint row = expert * p.M + m;
+
+        uvec4 pw = w_v4.v[row * 16u + lane];
+        float sc = bf16_to_f32(s_b.v[row * gpr + g]);
+        float bi = bf16_to_f32(b_b.v[row * gpr + g]);
+
+        uint xb = sk * wpr + lane * 4u;
+        float dot = 0.0;
+        float xsum = 0.0;
+        ACC_W8(xb + 0u, pw.x)
+        ACC_W8(xb + 1u, pw.y)
+        ACC_W8(xb + 2u, pw.z)
+        ACC_W8(xb + 3u, pw.w)
+
+        float val_k = subgroupAdd(fma(dot, sc, xsum * bi));
+        if (lane == 0u) {
+            routed_acc = fma(bf16_to_f32(f32_to_bf16(val_k)), rw_b.v[sk], routed_acc);
+        }
+    }
+
+    if (lane == 0u) {
+        float routed = bf16_to_f32(f32_to_bf16(routed_acc));
+        float sg_logit = bf16_to_f32(U16BufRO(p.sh_egate_addr).v[s]);
+        float sg = 1.0 / (1.0 + exp(-sg_logit));
+        float sh_val = bf16_to_f32(U16BufRO(p.sh_out_addr).v[s * p.M + m]);
+        float mlp_out = bf16_to_f32(f32_to_bf16(fma(sg, sh_val, routed)));
+
+        F32BufRO inj = F32BufRO(p.hc_inject_addr);
+        U16BufRW hyp = U16BufRW(p.hyper_addr);
+        uint h_base = s * (4u * p.M) + m;
+        for (uint c = 0u; c < 4u; ++c) {
+            float hv = bf16_to_f32(hyp.v[h_base + c * p.M]);
+            hyp.v[h_base + c * p.M] = f32_to_bf16(fma(mlp_out, inj.v[s * 4u + c], hv));
+        }
+    }
+}

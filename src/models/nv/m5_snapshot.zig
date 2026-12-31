@@ -1,15 +1,16 @@
 //! Bare-Metal NVIDIA Mistral 5 Nano Zero-Retention Scrub & DMA PrefixSnapshot Capture/Restore.
 
 const std = @import("std");
-const hal = @import("../../hal/device.zig");
+const hal = @import("../../hal/nv/device.zig");
 const m5l = @import("m5_layout.zig");
+const m5c = @import("../mistral5_common.zig");
 const m5_mod = @import("../mistral5_nv.zig");
 
 const Mistral5Nv = m5_mod.Mistral5Nv;
-const DIM = m5l.DIM;
-const MQA_KV_DIM = m5l.MQA_KV_DIM;
-const DSA_HD = m5l.DSA_HD;
-const MOE_LATENT = m5l.MOE_LATENT;
+const DIM = m5c.DIM;
+const MQA_KV_DIM = m5c.MQA_KV_DIM;
+const DSA_HD = m5c.DSA_HD;
+const MOE_LATENT = m5c.MOE_LATENT;
 const STEP_TIMEOUT_NS = m5l.STEP_TIMEOUT_NS;
 
 pub const PrefixSnapshot = struct {

@@ -54,20 +54,7 @@ cc -O2 -std=c11 \
     -Wl,--end-group \
     -o "$TOOL_BIN"
 
-echo "=== Compiling Gate 1 GLSL -> SPIR-V -> gate1_g13x.agxbin ==="
-for k in add_f32 chain_step membw_read; do
-    glslangValidator -V --target-env vulkan1.3 \
-        "$ROOT/src/kernels/apple/gate1/${k}.comp" \
-        -o "$TMP_DIR/${k}.spv"
-done
-
-"$TOOL_BIN" --chip g13x --soft-fault 1 ${AGX_DISASM:+--disasm} \
-    -o "$OUT_DIR/gate1_g13x.agxbin" \
-    "add_f32:$TMP_DIR/add_f32.spv" \
-    "chain_step:$TMP_DIR/chain_step.spv" \
-    "membw_read:$TMP_DIR/membw_read.spv"
-
-echo "=== Compiling Gate 2 Mistral 5 Nano GLSL -> SPIR-V -> mistral5_g13x.agxbin ==="
+echo "=== Compiling Mistral 5 Nano GLSL -> SPIR-V -> mistral5_g13x.agxbin ==="
 M5_KERNELS=(
     m5_embed_wide
     m5_wide_read_norm
@@ -112,9 +99,12 @@ M5_KERNELS=(
 )
 M5_ARGS=()
 for k in "${M5_KERNELS[@]}"; do
+    src_comp="$ROOT/src/kernels/apple/mistral5/${k}.comp"
+    [[ -f "$src_comp" ]] || src_comp="$ROOT/src/kernels/glsl/mistral5/${k}.comp"
     glslangValidator -V --target-env vulkan1.3 \
         -I"$ROOT/src/kernels/apple/mistral5" \
-        "$ROOT/src/kernels/apple/mistral5/${k}.comp" \
+        -I"$ROOT/src/kernels/glsl/mistral5" \
+        "$src_comp" \
         -o "$TMP_DIR/${k}.spv" >/dev/null
     M5_ARGS+=("${k}:$TMP_DIR/${k}.spv")
 done
@@ -136,7 +126,6 @@ Q4_KERNELS=(
     q4_ple_post
     q4_hc_fuse
     q4_hc_norm_down
-    q4_hc_norm_down_s2
     q4_hc_up_s2
     q4_hc_up_gemm
     q4_gdn_conv
@@ -172,9 +161,12 @@ Q4_KERNELS=(
 )
 Q4_ARGS=()
 for k in "${Q4_KERNELS[@]}"; do
+    src_comp="$ROOT/src/kernels/apple/qwen4/${k}.comp"
+    [[ -f "$src_comp" ]] || src_comp="$ROOT/src/kernels/glsl/qwen4/${k}.comp"
     glslangValidator -V --target-env vulkan1.3 \
         -I"$ROOT/src/kernels/apple/qwen4" \
-        "$ROOT/src/kernels/apple/qwen4/${k}.comp" \
+        -I"$ROOT/src/kernels/glsl/qwen4" \
+        "$src_comp" \
         -o "$TMP_DIR/${k}.spv" >/dev/null
     Q4_ARGS+=("${k}:$TMP_DIR/${k}.spv")
 done

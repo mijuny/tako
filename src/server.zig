@@ -13,15 +13,18 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const hal = @import("hal/device.zig");
+const hal = @import("hal/nv/device.zig");
 const amd_kfd = @import("hal/amd/kfd.zig");
 const amd_topo = @import("hal/amd/topology.zig");
 const agx_dev = @import("hal/apple/agx_device.zig");
+const xe_dev = @import("hal/intel/xe_device.zig");
 const qwen4 = @import("models/qwen4_nv.zig");
 const qwen4_amd = @import("models/qwen4_amd.zig");
 const mistral5 = @import("models/mistral5_nv.zig");
 const mistral5_agx = @import("models/mistral5_agx.zig");
 const qwen4_agx = @import("models/qwen4_agx.zig");
+const qwen4_xe = @import("models/qwen4_xe.zig");
+const mistral5_xe = @import("models/mistral5_xe.zig");
 const tok_mod = @import("tokenizer.zig");
 const http = @import("server/http.zig");
 const cache = @import("server/cache.zig");
@@ -56,6 +59,7 @@ pub const BackendKind = enum {
     nv,
     amd,
     agx,
+    xe,
 };
 
 pub const ServeConfig = struct {
@@ -72,6 +76,7 @@ pub const ServeConfig = struct {
     fp8_dense: bool = true,
     amd_layer_slice: bool = false,
     ane_prefill: bool = false,
+    npu_prefill: bool = true,
     host: []const u8 = "127.0.0.1",
     port: u16 = 8098,
     max_ctx: u32 = 32768,
@@ -84,6 +89,7 @@ pub const ServeConfig = struct {
     kv_q8: bool = true,
     enable_prefix_cache: bool = true,
     prefix_cache_mb: usize = PrefixCache.MAX_CACHE_BYTES / (1024 * 1024),
+    prefix_cache_mb_explicit: bool = false,
     kv_archive_slots: usize = qwen4.kv_archive.DEFAULT_SLOTS,
     api_key: ?[]const u8 = null,
     api_keys_file: ?[]const u8 = null,
@@ -234,7 +240,7 @@ fn handleClient(st: *ServerState, fd: i32) void {
             return;
         }
         if (std.mem.eql(u8, req.path, "/api/version")) {
-            sendHttpResponse(fd, "200 OK", "application/json", "{\"version\":\"0.7.1-tako\"}", st.cfg.cors_origin);
+            sendHttpResponse(fd, "200 OK", "application/json", "{\"version\":\"0.8.0-tako\"}", st.cfg.cors_origin);
             return;
         }
     } else if (std.mem.eql(u8, req.method, "POST")) {
@@ -306,6 +312,7 @@ fn resolveBackend(req: BackendKind, gpu_selector: ?[]const u8) !BackendKind {
                 }) catch continue;
                 if (std.ascii.eqlIgnoreCase(bdf_s, sel)) return .amd;
             }
+            if (xe_dev.probe(sel)) |_| return .xe else |_| {}
             return error.GpuNotFound;
         }
     }
@@ -316,6 +323,9 @@ fn resolveBackend(req: BackendKind, gpu_selector: ?[]const u8) !BackendKind {
     if (amd_disc.gpu_count > 0) return .amd;
     if (agx_dev.findAsahiNode(null)) |_| {
         return .agx;
+    } else |_| {}
+    if (xe_dev.probe(gpu_selector)) |_| {
+        return .xe;
     } else |_| {}
     return error.NoSupportedGpuFound;
 }
@@ -384,6 +394,147 @@ fn runServerAgxQwen4(allocator: std.mem.Allocator, cfg: ServeConfig, auth: AuthS
     std.debug.print("tako serve (agx qwen4) teardown complete (active_allocs=0, live_binds=0)\n", .{});
 }
 
+/// Intel Xe3 (`xe` DRM, Arc B390 / Panther Lake) Qwen4-35B-A3B serve path.
+/// Shares self-contained UMA PrefixCache semantics with AGX Qwen4 (bounded to
+/// 256 MiB by default on desktop laptops unless `--prefix-cache-mb` is set).
+fn runServerXeQwen4(allocator: std.mem.Allocator, cfg: ServeConfig, auth: AuthStore, tk: *tok_mod.Tokenizer) !void {
+    var q_cfg = cfg;
+    if (q_cfg.max_ctx > qwen4_xe.MAX_SUPPORTED_CTX) q_cfg.max_ctx = qwen4_xe.MAX_SUPPORTED_CTX;
+    if (!q_cfg.prefix_cache_mb_explicit and q_cfg.prefix_cache_mb > 256) q_cfg.prefix_cache_mb = 256;
+
+    var dev = try xe_dev.XeDevice.open(allocator, q_cfg.gpu_selector, q_cfg.vram_budget_mb);
+    errdefer dev.deinit();
+
+    const t_load0 = nowNs();
+    var model = try qwen4_xe.Qwen4Xe.init(allocator, &dev, q_cfg.model_dir, .{
+        .max_ctx = q_cfg.max_ctx,
+        .load_mtp = q_cfg.use_mtp,
+        .enable_npu_prefill = q_cfg.npu_prefill,
+    });
+    var model_cleaned = false;
+    errdefer if (!model_cleaned) model.deinit();
+    const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
+
+    const listen_fd = try bindAndListen(q_cfg.host, q_cfg.port);
+    defer closeFd(listen_fd);
+
+    var isa_buf: [32]u8 = undefined;
+    const isa_s = std.fmt.bufPrint(&isa_buf, "xe3_ip{d}.{d:0>2}.{d}", .{
+        dev.info.ip_ver_major,
+        dev.info.ip_ver_minor,
+        dev.info.ip_ver_rev,
+    }) catch "xe3";
+
+    var state = ServerState.init(allocator, q_cfg, .{ .q4_xe = &model }, "tako-xe", dev.info.pciDbdf(), isa_s, tk, auth);
+    defer state.prefix_cache.deinit();
+
+    std.debug.print(
+        "tako serve listening on http://{s}:{d} | backend=tako-xe | model={s} (qwen4) | device={s} ({s}, {d} EUs, engine=CCS prio=LOW) | mode={s} ({d}/{d} hot) | max_ctx={d} | cache={d}MiB | mtp={} | npu_prefill={} | load={d:.2}s | UMA={d}/{d} MiB\n",
+        .{
+            q_cfg.host,
+            q_cfg.port,
+            q_cfg.model_name,
+            dev.info.pciDbdf(),
+            isa_s,
+            dev.info.totalSimd16Eus(),
+            if (model.wstore.isFullUma()) "Full-UMA" else "Hybrid-NVMe",
+            model.wstore.num_hot_layers,
+            qwen4_xe.NUM_LAYERS,
+            q_cfg.max_ctx,
+            q_cfg.prefix_cache_mb,
+            model.mtp != null,
+            model.isNpuPrefillActive(),
+            load_s,
+            dev.allocated_bytes / (1024 * 1024),
+            dev.uma_budget_bytes / (1024 * 1024),
+        },
+    );
+
+    runServeLoop(&state, listen_fd);
+    std.debug.print("\ntako serve (xe qwen4) shutting down (unhealthy={})...\n", .{state.unhealthy});
+    state.prefix_cache.clear();
+    if (state.unhealthy or model.isDeviceFaulted()) {
+        std.debug.print("tako serve exiting non-zero after Xe3 fault (quarantined)\n", .{});
+        model_cleaned = true;
+        return error.DeviceFaulted;
+    }
+    try model.scrubSessionMemoryChecked();
+    model_cleaned = true;
+    try model.deinitChecked();
+    try dev.deinitChecked();
+    std.debug.print("tako serve (xe qwen4) teardown complete (active_allocs=0, live_binds=0, active_syncobjs=0)\n", .{});
+}
+
+/// Intel Xe3 (`xe` DRM, Arc B390 / Panther Lake) Mistral 5 Nano 95B-A7B serve path.
+/// Automatically uses Full-UMA when admitted UMA >= 54 GiB, or Desktop-Safe NVMe-tiered
+/// (`NvmeExpertTier` + `.tako` Layout 2) on 32 GiB laptops via `--cache <path>`.
+fn runServerXeMistral5(allocator: std.mem.Allocator, cfg: ServeConfig, auth: AuthStore, tk: *tok_mod.Tokenizer) !void {
+    var m5_cfg = cfg;
+    if (std.mem.eql(u8, m5_cfg.model_name, "qwen4-35b-a3b")) m5_cfg.model_name = "mistral5-nano-95b-a7b";
+    if (m5_cfg.max_ctx > mistral5_xe.MAX_SUPPORTED_CTX) m5_cfg.max_ctx = mistral5_xe.MAX_SUPPORTED_CTX;
+    if (!m5_cfg.prefix_cache_mb_explicit and m5_cfg.prefix_cache_mb > 256) m5_cfg.prefix_cache_mb = 256;
+
+    var dev = try xe_dev.XeDevice.open(allocator, m5_cfg.gpu_selector, m5_cfg.vram_budget_mb);
+    errdefer dev.deinit();
+
+    const t_load0 = nowNs();
+    var model = try mistral5_xe.Mistral5Xe.init(allocator, &dev, m5_cfg.model_dir, .{
+        .max_ctx = m5_cfg.max_ctx,
+        .fp8_dense = m5_cfg.fp8_dense,
+        .use_mtp = m5_cfg.use_mtp,
+        .tako_cache_path = m5_cfg.cache_path,
+    });
+    var model_cleaned = false;
+    errdefer if (!model_cleaned) model.deinit();
+    const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
+
+    const listen_fd = try bindAndListen(m5_cfg.host, m5_cfg.port);
+    defer closeFd(listen_fd);
+
+    var isa_buf: [32]u8 = undefined;
+    const isa_s = std.fmt.bufPrint(&isa_buf, "xe3_ip{d}.{d:0>2}.{d}", .{
+        dev.info.ip_ver_major,
+        dev.info.ip_ver_minor,
+        dev.info.ip_ver_rev,
+    }) catch "xe3";
+
+    var state = ServerState.init(allocator, m5_cfg, .{ .m5_xe = &model }, "tako-xe", dev.info.pciDbdf(), isa_s, tk, auth);
+    defer state.prefix_cache.deinit();
+
+    std.debug.print(
+        "tako serve listening on http://{s}:{d} | backend=tako-xe | model={s} (mistral5) | device={s} ({s}, {d} EUs, engine=CCS prio=LOW) | mode={s} | max_ctx={d} | cache={d}MiB | mtp={} | load={d:.2}s | UMA={d}/{d} MiB\n",
+        .{
+            m5_cfg.host,
+            m5_cfg.port,
+            m5_cfg.model_name,
+            dev.info.pciDbdf(),
+            isa_s,
+            dev.info.totalSimd16Eus(),
+            if (model.wstore.isFullUma()) "Full-UMA" else "NVMe-Tiered",
+            m5_cfg.max_ctx,
+            m5_cfg.prefix_cache_mb,
+            model.mtp != null,
+            load_s,
+            dev.allocated_bytes / (1024 * 1024),
+            dev.uma_budget_bytes / (1024 * 1024),
+        },
+    );
+
+    runServeLoop(&state, listen_fd);
+    std.debug.print("\ntako serve (xe mistral5) shutting down (unhealthy={})...\n", .{state.unhealthy});
+    state.prefix_cache.clear();
+    if (state.unhealthy or model.isDeviceFaulted()) {
+        std.debug.print("tako serve exiting non-zero after Xe3 fault (quarantined)\n", .{});
+        model_cleaned = true;
+        return error.DeviceFaulted;
+    }
+    try model.scrubSessionMemoryChecked();
+    model_cleaned = true;
+    try model.deinitChecked();
+    try dev.deinitChecked();
+    std.debug.print("tako serve (xe mistral5) teardown complete (active_allocs=0, live_binds=0, active_syncobjs=0)\n", .{});
+}
+
 pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     installSignalHandlers();
 
@@ -412,6 +563,17 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
 
     var tk = try tok_mod.Tokenizer.initFromDir(allocator, cfg.model_dir);
     defer tk.deinit();
+
+    if (chosen == .xe) {
+        if (tk.pretok != .tekken and tk.vocab_size == qwen4_xe.VOCAB) {
+            return runServerXeQwen4(allocator, cfg, auth, &tk);
+        }
+        if (tk.pretok == .tekken and tk.vocab_size == mistral5_xe.VOCAB) {
+            return runServerXeMistral5(allocator, cfg, auth, &tk);
+        }
+        std.debug.print("Intel Xe3 backend supports Qwen4-35B-A3B and Mistral 5 Nano 95B-A7B (Tekken v15) checkpoints\n", .{});
+        return error.UnsupportedBackendOption;
+    }
 
     if (chosen == .agx) {
         if (tk.pretok != .tekken and tk.vocab_size == qwen4_agx.VOCAB) {
@@ -727,7 +889,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
 pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (args.len < 1) {
         std.debug.print(
-            \\usage: tako serve <model_dir> [--backend auto|nv|amd|agx] [--gpu <pci|index|render-node>] [--vram-mb N | --uma-mb N]
+            \\usage: tako serve <model_dir> [--backend auto|nv|amd|agx|xe] [--gpu <pci|index|render-node>] [--vram-mb N | --uma-mb N]
             \\                  [--host 127.0.0.1] [--port 8098] [--max-ctx 32768]
             \\                  [--model-name <name>] [--model-alias <alias>]
             \\                  [--kv-q8 | --kv-bf16] [--kv-archive-slots 4] [--no-mtp] [--no-prefix-cache] [--prefix-cache-mb 2048]
@@ -756,6 +918,8 @@ pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void 
                 cfg.backend = .amd;
             } else if (std.mem.eql(u8, v, "agx") or std.mem.eql(u8, v, "apple")) {
                 cfg.backend = .agx;
+            } else if (std.mem.eql(u8, v, "xe") or std.mem.eql(u8, v, "intel")) {
+                cfg.backend = .xe;
             } else {
                 return error.InvalidBackend;
             }
@@ -775,6 +939,10 @@ pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void 
             cfg.amd_layer_slice = true;
         } else if (std.mem.eql(u8, a, "--ane-prefill")) {
             cfg.ane_prefill = true;
+        } else if (std.mem.eql(u8, a, "--npu-prefill")) {
+            cfg.npu_prefill = true;
+        } else if (std.mem.eql(u8, a, "--no-npu-prefill")) {
+            cfg.npu_prefill = false;
         } else if (std.mem.eql(u8, a, "--gpu")) {
             cfg.gpu_selector = try cur.requireStr();
         } else if (std.mem.eql(u8, a, "--host")) {
@@ -802,6 +970,7 @@ pub fn cmdServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void 
                 return error.InvalidArgument;
             }
             cfg.prefix_cache_mb = mb;
+            cfg.prefix_cache_mb_explicit = true;
         } else if (std.mem.eql(u8, a, "--kv-archive-slots")) {
             cfg.kv_archive_slots = @min(try cur.requireInt(usize), qwen4.kv_archive.MAX_SLOTS);
         } else if (std.mem.eql(u8, a, "--api-key")) {

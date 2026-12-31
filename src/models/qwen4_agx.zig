@@ -12,65 +12,59 @@ const replay = @import("../hal/apple/replay.zig");
 const q4_abi = @import("../kernels/apple/qwen4_abi.zig");
 const capabilities = @import("../hal/capabilities.zig");
 const sampler = @import("../sampler.zig");
-const qwen4_nv = @import("qwen4_nv.zig");
-const q4_ane = @import("qwen4_ane_prefill.zig");
+const q4c = @import("qwen4_common.zig");
+const q4_ane = @import("agx/qwen4_ane_prefill.zig");
 const q4_w = @import("agx/qwen4_weights.zig");
-const q4_snap = @import("agx/qwen4_snapshot.zig");
+const q4_sw = @import("paged_kv/qwen4_weights.zig");
+const q4_snap = @import("paged_kv/qwen4_snapshot.zig");
 const q4_ane_graph = @import("agx/qwen4_ane.zig");
 const q4_prof = @import("agx/qwen4_profile.zig");
 const q4_graphs = @import("agx/qwen4_graphs.zig");
 
 // Re-export geometry & data types for server.zig / agx_cli.zig compatibility
-pub const DIM = q4_w.DIM;
-pub const HC_COUNT = q4_w.HC_COUNT;
-pub const HC_DIM = q4_w.HC_DIM;
-pub const HC_LOWRANK = q4_w.HC_LOWRANK;
-pub const NUM_LAYERS = q4_w.NUM_LAYERS;
-pub const NUM_GDN_LAYERS = q4_w.NUM_GDN_LAYERS;
-pub const NUM_ATTN_LAYERS = q4_w.NUM_ATTN_LAYERS;
-pub const GDN_NK = q4_w.GDN_NK;
-pub const GDN_NV = q4_w.GDN_NV;
-pub const GDN_DK = q4_w.GDN_DK;
-pub const GDN_DV = q4_w.GDN_DV;
-pub const GDN_KEY_DIM = q4_w.GDN_KEY_DIM;
-pub const GDN_VAL_DIM = q4_w.GDN_VAL_DIM;
-pub const GDN_CONV_DIM = q4_w.GDN_CONV_DIM;
-pub const ATTN_NH = q4_w.ATTN_NH;
-pub const ATTN_NKV = q4_w.ATTN_NKV;
-pub const ATTN_HD = q4_w.ATTN_HD;
-pub const ATTN_Q_DIM = q4_w.ATTN_Q_DIM;
-pub const ATTN_QG_DIM = q4_w.ATTN_QG_DIM;
-pub const ATTN_KV_DIM = q4_w.ATTN_KV_DIM;
-pub const NUM_EXPERTS = q4_w.NUM_EXPERTS;
-pub const TOP_K = q4_w.TOP_K;
-pub const MOE_INTER = q4_w.MOE_INTER;
-pub const SHARED_INTER = q4_w.SHARED_INTER;
-pub const VOCAB = q4_w.VOCAB;
-pub const EOS_TOKEN_ID = q4_w.EOS_TOKEN_ID;
-pub const RMS_EPS = q4_w.RMS_EPS;
-pub const ROPE_THETA = q4_w.ROPE_THETA;
-pub const MAX_SPLIT_SLOTS = q4_w.MAX_SPLIT_SLOTS;
-pub const ATTN_K_SUPER = q4_w.ATTN_K_SUPER;
-pub const MAX_BATCH = q4_w.MAX_BATCH;
-pub const MAX_MOE_TILES = q4_w.MAX_MOE_TILES;
-pub const MAX_CANDS = q4_w.MAX_CANDS;
-pub const MAX_SUPPORTED_CTX = q4_w.MAX_SUPPORTED_CTX;
-pub const PLE_SHARDS = q4_w.PLE_SHARDS;
-pub const PLE_ROWS_PER_SHARD = q4_w.PLE_ROWS_PER_SHARD;
-pub const PLE_HEADS = q4_w.PLE_HEADS;
-pub const PLE_HEAD_DIM = q4_w.PLE_HEAD_DIM;
+pub const DIM = q4_sw.DIM;
+pub const HC_COUNT = q4_sw.HC_COUNT;
+pub const HC_DIM = q4_sw.HC_DIM;
+pub const HC_LOWRANK = q4_sw.HC_LOWRANK;
+pub const NUM_LAYERS = q4_sw.NUM_LAYERS;
+pub const NUM_GDN_LAYERS = q4_sw.NUM_GDN_LAYERS;
+pub const NUM_ATTN_LAYERS = q4_sw.NUM_ATTN_LAYERS;
+pub const GDN_NV = q4_sw.GDN_NV;
+pub const GDN_DK = q4_sw.GDN_DK;
+pub const GDN_DV = q4_sw.GDN_DV;
+pub const GDN_VAL_DIM = q4_sw.GDN_VAL_DIM;
+pub const GDN_CONV_DIM = q4_sw.GDN_CONV_DIM;
+pub const ATTN_NH = q4_sw.ATTN_NH;
+pub const ATTN_NKV = q4_sw.ATTN_NKV;
+pub const ATTN_HD = q4_sw.ATTN_HD;
+pub const ATTN_Q_DIM = q4_sw.ATTN_Q_DIM;
+pub const ATTN_QG_DIM = q4_sw.ATTN_QG_DIM;
+pub const ATTN_KV_DIM = q4_sw.ATTN_KV_DIM;
+pub const NUM_EXPERTS = q4_sw.NUM_EXPERTS;
+pub const TOP_K = q4_sw.TOP_K;
+pub const MOE_INTER = q4_sw.MOE_INTER;
+pub const SHARED_INTER = q4_sw.SHARED_INTER;
+pub const VOCAB = q4_sw.VOCAB;
+pub const EOS_TOKEN_ID = q4_sw.EOS_TOKEN_ID;
+pub const RMS_EPS = q4_sw.RMS_EPS;
+pub const MAX_SPLIT_SLOTS = q4_sw.MAX_SPLIT_SLOTS;
+pub const ATTN_K_SUPER = q4_sw.ATTN_K_SUPER;
+pub const MAX_BATCH = q4_sw.MAX_BATCH;
+pub const MAX_MOE_TILES = q4_sw.MAX_MOE_TILES;
+pub const MAX_CANDS = q4_sw.MAX_CANDS;
+pub const MAX_SUPPORTED_CTX = q4_sw.MAX_SUPPORTED_CTX;
 
-pub const StepResult = qwen4_nv.StepResult;
-pub const VerifyDraftResult = qwen4_nv.VerifyDraftResult;
-pub const QuantLinear = q4_w.QuantLinear;
+pub const StepResult = q4c.StepResult;
+pub const VerifyDraftResult = q4c.VerifyDraftResult;
+pub const QuantLinear = q4_sw.QuantLinear;
 pub const AgxQ4WeightStore = q4_w.AgxQ4WeightStore;
 pub const AgxQwen4PrefixSnapshot = q4_snap.AgxQwen4PrefixSnapshot;
 
-const HcWeights = q4_w.HcWeights;
-const PleWeights = q4_w.PleWeights;
-const LayerWeights = q4_w.LayerWeights;
-const MtpWeights = q4_w.MtpWeights;
-const PleMmapTable = q4_w.PleMmapTable;
+const HcWeights = q4_sw.HcWeights;
+const PleWeights = q4_sw.PleWeights;
+const LayerWeights = q4_sw.LayerWeights;
+const MtpWeights = q4_sw.MtpWeights;
+const PleMmapTable = q4c.PleMmapTable;
 
 const STEP_TIMEOUT_NS: u64 = 120 * std.time.ns_per_s;
 const PREFILL_TIMEOUT_NS: u64 = 180 * std.time.ns_per_s;
@@ -300,6 +294,8 @@ pub const Qwen4Agx = struct {
     logits_valid: bool = false,
     poisoned: bool = false,
     cand_delta: f32 = 0.0,
+    live_kv_blocks: q4_snap.KvLineage = .{},
+    live_mtp_blocks: q4_snap.KvLineage = .{},
 
     s1_graphs: [2][SPLIT_BUCKETS]?replay.AgxReplayGraph = .{.{null} ** SPLIT_BUCKETS} ** 2,
     s2_mtp_graphs: [2][SPLIT_BUCKETS]?replay.AgxReplayGraph = .{.{null} ** SPLIT_BUCKETS} ** 2,
@@ -313,19 +309,12 @@ pub const Qwen4Agx = struct {
     ane_chunk_graphs: [2]?*q4_ane_graph.AneChunkGraphs = .{ null, null },
 
     pub fn splitBucket(pos: u32) usize {
-        if (pos < 256) return 0;
-        if (pos < 1024) return 1;
-        if (pos < 4096) return 2;
-        if (pos < 8192) return 3;
-        if (pos < 16384) return 4;
-        if (pos < 32768) return 5;
-        if (pos < 65536) return 6;
-        return 7;
+        return q4c.splitBucket8(pos);
     }
 
     pub fn bucketNumSplits(bk: usize, S: u32) u32 {
         if (S > 2) return 1;
-        return ([_]u32{ 1, 8, 16, 32, 48, 64, 96, 128 })[@min(bk, 7)];
+        return q4c.bucketNumSplits8(bk, 1, 128);
     }
 
     pub fn init(allocator: std.mem.Allocator, dev: *agx_dev.AgxDevice, model_dir: []const u8, opts: InitOptions) !Qwen4Agx {
@@ -337,19 +326,19 @@ pub const Qwen4Agx = struct {
 
         var wstore = try AgxQ4WeightStore.loadFromDir(allocator, dev, model_dir, opts.load_mtp);
         errdefer wstore.deinit(dev);
-        var ple_table = try PleMmapTable.init(allocator, model_dir, &wstore);
+        var ple_table = try PleMmapTable.initFromStore(allocator, model_dir, &wstore, false);
         errdefer ple_table.deinit();
 
-        const embed_tokens = try q4_w.loadQuantChecked(&wstore, "language_model.model.embed_tokens", .{}, VOCAB, DIM, 8, 64);
-        const lm_head = try q4_w.loadQuantChecked(&wstore, "language_model.lm_head", .{}, VOCAB, DIM, 6, 64);
+        const embed_tokens = try q4_sw.loadQuantChecked(&wstore, "language_model.model.embed_tokens", .{}, VOCAB, DIM, 8, 64);
+        const lm_head = try q4_sw.loadQuantChecked(&wstore, "language_model.lm_head", .{}, VOCAB, DIM, 6, 64);
         const final_mixer = try q4_w.loadHcWeights(&wstore, "language_model.model.hyper_connection_mixer", .{}, false);
         const ple: PleWeights = .{
-            .key_proj = try q4_w.loadQuantChecked(&wstore, "language_model.model.layers.1.ple.key_proj", .{}, HC_DIM, DIM, 8, 0),
-            .value_proj = try q4_w.loadQuantChecked(&wstore, "language_model.model.layers.1.ple.value_proj", .{}, DIM, DIM, 8, 0),
-            .norm_key = try q4_w.loadNormChecked(&wstore, "language_model.model.layers.1.ple.norm_key.weight", .{}, HC_DIM),
-            .norm_query = try q4_w.loadNormChecked(&wstore, "language_model.model.layers.1.ple.norm_query.weight", .{}, HC_DIM),
-            .norm_conv = try q4_w.loadNormChecked(&wstore, "language_model.model.layers.1.ple.norm_conv.weight", .{}, HC_DIM),
-            .conv1d_w = try q4_w.loadConv1dChecked(&wstore, "language_model.model.layers.1.ple.conv1d.weight", .{}, HC_DIM, 4),
+            .key_proj = try q4_sw.loadQuantChecked(&wstore, "language_model.model.layers.1.ple.key_proj", .{}, HC_DIM, DIM, 8, 0),
+            .value_proj = try q4_sw.loadQuantChecked(&wstore, "language_model.model.layers.1.ple.value_proj", .{}, DIM, DIM, 8, 0),
+            .norm_key = try q4_sw.loadNormChecked(&wstore, "language_model.model.layers.1.ple.norm_key.weight", .{}, HC_DIM),
+            .norm_query = try q4_sw.loadNormChecked(&wstore, "language_model.model.layers.1.ple.norm_query.weight", .{}, HC_DIM),
+            .norm_conv = try q4_sw.loadNormChecked(&wstore, "language_model.model.layers.1.ple.norm_conv.weight", .{}, HC_DIM),
+            .conv1d_w = try q4_sw.loadConv1dChecked(&wstore, "language_model.model.layers.1.ple.conv1d.weight", .{}, HC_DIM, 4),
         };
 
         var layers: [NUM_LAYERS]LayerWeights = undefined;
@@ -368,10 +357,10 @@ pub const Qwen4Agx = struct {
             var mlw = try q4_w.loadLayerWeights(&wstore, "mtp.layers.0", 99, true, 0, 0);
             mlw.has_ple = false;
             mtp = .{
-                .pre_fc_norm_embedding = try q4_w.loadNormChecked(&wstore, "mtp.pre_fc_norm_embedding.weight", .{}, DIM),
-                .pre_fc_norm_hidden = try q4_w.loadNormChecked(&wstore, "mtp.pre_fc_norm_hidden.weight", .{}, HC_DIM),
-                .fc_embedding = try q4_w.loadQuantChecked(&wstore, "mtp.fc_embedding", .{}, DIM, DIM, 8, 0),
-                .fc_hidden = try q4_w.loadQuantChecked(&wstore, "mtp.fc_hidden", .{}, DIM, DIM, 8, 0),
+                .pre_fc_norm_embedding = try q4_sw.loadNormChecked(&wstore, "mtp.pre_fc_norm_embedding.weight", .{}, DIM),
+                .pre_fc_norm_hidden = try q4_sw.loadNormChecked(&wstore, "mtp.pre_fc_norm_hidden.weight", .{}, HC_DIM),
+                .fc_embedding = try q4_sw.loadQuantChecked(&wstore, "mtp.fc_embedding", .{}, DIM, DIM, 8, 0),
+                .fc_hidden = try q4_sw.loadQuantChecked(&wstore, "mtp.fc_hidden", .{}, DIM, DIM, 8, 0),
                 .layer = mlw,
                 .final_mixer = try q4_w.loadHcWeights(&wstore, "mtp.hyper_connection_mixer", .{}, false),
             };
@@ -535,6 +524,8 @@ pub const Qwen4Agx = struct {
             self.ane_rig = null;
             if (res.quarantined or res.retained_bos > 0) ane_err = error.AneTeardownIncomplete;
         }
+        self.live_kv_blocks.deinit(self.allocator);
+        self.live_mtp_blocks.deinit(self.allocator);
         if (self.dev.quarantined) return error.DeviceQuarantined;
         self.clearGraphs();
         if (self.mtp_kv_buf) |*mb| {
@@ -585,6 +576,8 @@ pub const Qwen4Agx = struct {
     }
 
     fn resetTransientState(self: *Qwen4Agx) void {
+        self.live_kv_blocks.clear();
+        self.live_mtp_blocks.clear();
         self.pos = 0;
         self.mtp_pos = 0;
         self.mtp_ready = false;
@@ -594,6 +587,11 @@ pub const Qwen4Agx = struct {
         self.ple_prev_toks = .{ EOS_TOKEN_ID, EOS_TOKEN_ID };
         self.logits_valid = false;
         self.poisoned = false;
+    }
+
+    pub fn pruneUnsharedLiveBlocks(self: *Qwen4Agx) void {
+        self.live_kv_blocks.pruneUnshared();
+        self.live_mtp_blocks.pruneUnshared();
     }
 
     pub fn resetCache(self: *Qwen4Agx) void {
@@ -738,18 +736,14 @@ pub const Qwen4Agx = struct {
         const ctrl_dst: [*]u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.step_ctrl))));
         const ple_dst: [*]u16 = @ptrCast(@alignCast(sc_base + @as(usize, @intCast(self.sl.ple_emb))));
 
-        self.ple_tok_hist[0] = self.ple_prev_toks[0];
-        self.ple_tok_hist[1] = self.ple_prev_toks[1];
         for (tokens, 0..) |t, ci| {
             tok_dst[ci] = t;
-            self.ple_tok_hist[2 + ci] = t;
         }
         ctrl_dst[0] = pos0;
         ctrl_dst[16] = mtp_pos0;
         ctrl_dst[32] = mtp_pos0 + 1;
 
-        var next_prev = self.ple_prev_toks;
-        for (tokens, 0..) |t, ci| next_prev = self.ple_table.lookupSingle(t, next_prev, ple_dst + ci * DIM);
+        const next_prev = self.ple_table.lookupBatchStaged(tokens, self.ple_prev_toks, &self.ple_tok_hist, ple_dst);
         capabilities.cpuStoreFence();
         return next_prev;
     }
@@ -788,6 +782,7 @@ pub const Qwen4Agx = struct {
         const bk = splitBucket(self.pos);
         const bank = self.gdn_state_buf_idx;
         const next_prev = self.stageInputs(&[_]u32{tok}, self.pos, self.mtp_pos);
+        self.live_kv_blocks.truncateTo(self.pos);
         const g = try self.ensureS1Graph(bank, bk);
         _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
         const hr = try self.readHeadResult();
@@ -821,6 +816,8 @@ pub const Qwen4Agx = struct {
             const bank = self.gdn_state_buf_idx;
             const bk = splitBucket(self.pos + S - 1);
             const next_prev = self.stageInputs(chunk, self.pos, self.mtp_pos);
+            self.live_kv_blocks.truncateTo(self.pos);
+            if (with_mtp) self.live_mtp_blocks.truncateTo(self.mtp_pos);
 
             if (S == MAX_BATCH and self.isAnePrefillActive()) {
                 last_res.dispatches = try q4_ane_graph.runChunk512(self, bank, self.pos, is_last and compute_head, with_mtp, is_first, self.mtp_pos);
@@ -883,6 +880,7 @@ pub const Qwen4Agx = struct {
 
         errdefer self.poisoned = true;
         self.stageMtpSingle(anchor, self.mtp_pos);
+        self.live_mtp_blocks.truncateTo(self.mtp_pos);
         const bk = splitBucket(self.mtp_pos);
         const g = try self.ensureMtpSingleGraph(&self.mtp_init_graphs[bk], mtp, self.dAddr(self.sl.mtp_prev_tail), bk);
         _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
@@ -908,6 +906,8 @@ pub const Qwen4Agx = struct {
         const bank = self.gdn_state_buf_idx;
 
         errdefer self.poisoned = true;
+        self.live_kv_blocks.truncateTo(self.pos);
+        self.live_mtp_blocks.truncateTo(self.mtp_pos);
         const g = try self.ensureS2MtpGraph(bank, bk);
         _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
 
@@ -935,11 +935,33 @@ pub const Qwen4Agx = struct {
         };
     }
 
+    /// Transition cleanly from State P (primed: mtp_pos == pos, mtp_ready == false) back to
+    /// State R (tail: mtp_pos == pos - 1, mtp_ready == true, mtp_prev_tail == h[pos - 1]) so a
+    /// turn-end snapshot can be captured or a context-edge S=1 step can preserve MTP state.
+    pub fn rewindToTail(self: *Qwen4Agx) void {
+        if (!self.mtp_verify_pending and !self.mtp_ready and self.pos > 0 and self.mtp_pos == self.pos) {
+            self.mtp_pos -= 1;
+            self.live_mtp_blocks.truncateTo(self.mtp_pos);
+            self.mtp_ready = true;
+            self.mtp_redraft_ready = false;
+        }
+    }
+
     pub fn commitFastAccept(self: *Qwen4Agx, pos0: u32) void {
         if (self.mtp == null or !self.mtp_verify_pending or pos0 != self.mtp_pending_pos0 or self.gdn_state_buf_idx != self.mtp_pending_bank) {
             self.poisoned = true;
             return;
         }
+        // Preserve slot-1 hidden state in `mtp_prev_tail` (`[HC_DIM*2 .. HC_DIM*4]` bytes) so
+        // `rewindToTail()` / `saveTurnEnd()` always retain valid State R MTP hidden state!
+        capabilities.cpuLoadFence();
+        const sc_raw = self.scratch_buf.hostSlice().?;
+        const h_bytes: usize = @as(usize, HC_DIM) * 2;
+        const src_off: usize = @intCast(self.sl.mtp_hidden_in + h_bytes);
+        const dst_off: usize = @intCast(self.sl.mtp_prev_tail);
+        @memcpy(sc_raw[dst_off..][0..h_bytes], sc_raw[src_off..][0..h_bytes]);
+        capabilities.cpuStoreFence();
+
         self.mtp_verify_pending = false;
         self.gdn_state_buf_idx ^= 1;
         self.pos = pos0 + 2;
@@ -965,9 +987,21 @@ pub const Qwen4Agx = struct {
         self.logits_valid = false;
         self.ple_prev_toks = .{ self.ple_tok_hist[1], self.ple_tok_hist[2] };
         self.stageMtpSingle(bonus_tok, pos0);
+        self.live_kv_blocks.truncateTo(pos0 + 1);
+        self.live_mtp_blocks.truncateTo(pos0);
 
         const g = try self.ensureRollbackGraph(mtp, self.gdn_state_buf_idx, splitBucket(pos0), draft_next);
         _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+
+        // Preserve slot-0 hidden state (`h[pos0]`) in `mtp_prev_tail` (`[0 .. HC_DIM*2]` bytes)
+        // so `rewindToTail()` / `saveTurnEnd()` works identically after rollback exits!
+        capabilities.cpuLoadFence();
+        const sc_raw = self.scratch_buf.hostSlice().?;
+        const h_bytes: usize = @as(usize, HC_DIM) * 2;
+        const src_off: usize = @intCast(self.sl.mtp_hidden_in);
+        const dst_off: usize = @intCast(self.sl.mtp_prev_tail);
+        @memcpy(sc_raw[dst_off..][0..h_bytes], sc_raw[src_off..][0..h_bytes]);
+        capabilities.cpuStoreFence();
 
         self.pos = pos0 + 1;
         self.mtp_pos = pos0 + 1;
@@ -987,6 +1021,7 @@ pub const Qwen4Agx = struct {
         self.mtp_redraft_ready = false;
         errdefer self.poisoned = true;
         self.stageMtpSingle(sampled_tok1, mtp_pos_target);
+        self.live_mtp_blocks.truncateTo(mtp_pos_target);
 
         const bk = splitBucket(mtp_pos_target);
         const g = try self.ensureMtpSingleGraph(&self.mtp_redraft_graphs[bk], mtp, self.dAddr(self.sl.mtp_hidden_in) + @as(u64, HC_DIM) * 2, bk);

@@ -1,62 +1,27 @@
 //! Bare-Metal NVIDIA (`sm_86`/`sm_120`) Mistral 5 Nano Types, Kernels, Layouts, Pattern Parser & DispatchSink.
 
 const std = @import("std");
-const hal = @import("../../hal/device.zig");
-const kabi = @import("../../kernels/abi.zig");
+const hal = @import("../../hal/nv/device.zig");
+const kabi = @import("../../kernels/nv/abi.zig");
 const nv_reg = @import("../../kernels/nv/registry.zig");
-const weights_mod = @import("../../weights.zig");
+const weights_mod = @import("weight_store.zig");
+const tensor_io = @import("../../tensor_io.zig");
+const m5c = @import("../mistral5_common.zig");
 
-pub const DIM: u32 = 3072;
-pub const NUM_STREAMS: u32 = 3;
-pub const DENSE_FFN_INTER: u32 = 12288;
+const DIM = m5c.DIM;
 
-pub const GDP_NH: u32 = 24;
-pub const GDP_DK: u32 = 128;
-pub const GDP_DV: u32 = 64;
-pub const GDP_R: u32 = 3;
-pub const GDP_Q_DIM: u32 = GDP_NH * GDP_DK; // 3072
-pub const GDP_K_DIM: u32 = GDP_NH * GDP_R * GDP_DK; // 9216
-pub const GDP_V_DIM: u32 = GDP_NH * GDP_R * GDP_DV; // 4608
-pub const GDP_O_DIM: u32 = GDP_NH * GDP_DV; // 1536
-pub const GDP_BETA_DIM: u32 = GDP_NH * GDP_R; // 72
+const MOE_TOP_K = m5c.MOE_TOP_K;
+const MOE_LATENT = m5c.MOE_LATENT;
 
-pub const MQA_NH: u32 = 16;
-pub const MQA_NKV: u32 = 1;
-pub const MQA_HD: u32 = 256;
-pub const MQA_Q_DIM: u32 = MQA_NH * MQA_HD; // 4096
-pub const MQA_KV_DIM: u32 = MQA_NKV * MQA_HD; // 256
-
-pub const DSA_NH: u32 = 4;
-pub const DSA_HD: u32 = 128;
-pub const DSA_Q_DIM: u32 = DSA_NH * DSA_HD; // 512
-pub const DSA_TOPK: u32 = 2048;
-pub const DSA_NORM_EPS: f32 = 1e-6;
-
-pub const MOE_NUM_EXPERTS: u32 = 512;
-pub const MOE_TOP_K: u32 = 10;
-pub const MOE_LATENT: u32 = 768;
-pub const MOE_INTER: u32 = 4096;
-pub const MOE_SHARED_INTER: u32 = 4096;
-pub const MOE_ROUTED_SCALE: f32 = 3.16;
-
-pub const VOCAB: u32 = 262144;
-pub const EOS_TOKEN_ID: u32 = 2; // Tekken v15 </s>
-pub const NORM_EPS: f32 = 1e-5;
-pub const MAX_FORGET: f32 = 0.1;
 pub const MAX_BATCH: u32 = 1024;
 pub const DSA_SCORE_BATCH: u32 = 128; // Bounds dsa_scores scratch to 32 MiB even at MAX_BATCH=1024 & max_ctx=65536!
 pub const MAX_MOE_TILES: u32 = 832; // Exact provable upper bound for S=1024, top_k=10, TILE_T=32, E=512: (10240+31*512)/32 = 816
 comptime {
-    std.debug.assert((@as(usize, MAX_BATCH) * MOE_TOP_K + 31 * MOE_NUM_EXPERTS) / 32 <= MAX_MOE_TILES);
+    std.debug.assert((@as(usize, MAX_BATCH) * MOE_TOP_K + 31 * m5c.MOE_NUM_EXPERTS) / 32 <= MAX_MOE_TILES);
 }
 pub const GEMM_S_MIN: u32 = 8;
 pub const MAX_CANDS: u32 = 2048;
 pub const MAX_CS_RESCORE: u32 = 16384;
-
-pub const MAX_LAYER_ENTRIES: usize = 48; // Exact for NemoChonk-Nano-95B: 44
-pub const MAX_GDP_LAYERS: usize = 36; // Exact: 32
-pub const MAX_MQA_LAYERS: usize = 12; // Exact: 8
-pub const MAX_MOE_LAYERS: usize = 28; // Exact: 28
 
 pub const STEP_TIMEOUT_NS: u64 = 120_000_000_000;
 
@@ -68,12 +33,6 @@ pub const InitOptions = struct {
     enable_dma_promote: bool = true,
     fp8_dense: bool = true, // On-load block-32 FP8 E4M3FN dense quantization (~3.5 GiB VRAM saved!)
     use_mtp: bool = false, // Load native mtp_layers.0 + 3-bank GDP for S=2 lossless speculative decoding!
-};
-
-pub const StepTiming = struct {
-    token_id: u32,
-    elapsed_ns: u64,
-    pos_after: u32,
 };
 
 pub const MtpVerifyResult = struct {
@@ -166,21 +125,6 @@ pub const ProfileStats = struct {
     }
 };
 
-pub const LayerKind = enum {
-    gdp_only,
-    dense_ffn_only,
-    gdp_moe,
-    mqa_moe,
-};
-
-pub const LayerDesc = struct {
-    st_layer: u32,
-    kind: LayerKind,
-    gdp_idx: i16 = -1,
-    mqa_idx: i16 = -1,
-    moe_idx: i16 = -1,
-};
-
 pub const DenseLinear = struct {
     w: u64 = 0,
     s: u64 = 0, // Non-zero => block-32 FP8 E4M3FN + UE8M0; 0 => native BF16
@@ -264,7 +208,7 @@ pub const MoeWeights = struct {
 };
 
 pub const LayerWeights = struct {
-    desc: LayerDesc,
+    desc: m5c.LayerDesc,
     attn_norm: u64 = 0,
     attn_read: WideReadCoeff = .{},
     attn_write: WideWriteCoeff = .{},
@@ -402,7 +346,7 @@ pub const ScratchLayout = struct {
             }
         }.f;
         // Always-live cross-sublayer buffers (~57 MiB at B=1024)
-        s.streams = take(&cur, B * NUM_STREAMS * DIM * 2);
+        s.streams = take(&cur, B * m5c.NUM_STREAMS * DIM * 2);
         s.x_norm = take(&cur, B * DIM * 2);
         s.shortcut = take(&cur, B * DIM * 2);
         s.attn_out = take(&cur, B * DIM * 2);
@@ -414,7 +358,7 @@ pub const ScratchLayout = struct {
         s.lat_out = take(&cur, B * MOE_LATENT * 4);
         s.zero_lat = take(&cur, @as(u64, MOE_LATENT) * 4);
         s.lat_norm = take(&cur, B * MOE_LATENT * 2);
-        s.logits_f32 = take(&cur, 2 * @as(u64, VOCAB) * 4); // 2 slots for S=2 verify!
+        s.logits_f32 = take(&cur, 2 * @as(u64, m5c.VOCAB) * 4); // 2 slots for S=2 verify!
         s.argmax_part_v = take(&cur, 256 * 4);
         s.argmax_part_i = take(&cur, 256 * 4);
         s.cs_x_norm = take(&cur, 2 * 4);
@@ -431,31 +375,31 @@ pub const ScratchLayout = struct {
         const pool_base = cur;
 
         var mix_cur = pool_base;
-        s.q_buf = take(&mix_cur, B * MQA_Q_DIM * 2);
-        s.k_buf = take(&mix_cur, B * GDP_K_DIM * 2);
-        s.v_buf = take(&mix_cur, B * GDP_V_DIM * 2);
-        s.attn_mid = take(&mix_cur, B * MQA_Q_DIM * 2);
+        s.q_buf = take(&mix_cur, B * m5c.MQA_Q_DIM * 2);
+        s.k_buf = take(&mix_cur, B * m5c.GDP_K_DIM * 2);
+        s.v_buf = take(&mix_cur, B * m5c.GDP_V_DIM * 2);
+        s.attn_mid = take(&mix_cur, B * m5c.MQA_Q_DIM * 2);
 
         var gdp_cur = mix_cur;
-        s.q_conv = take(&gdp_cur, B * GDP_Q_DIM * 2);
-        s.k_conv = take(&gdp_cur, B * GDP_K_DIM * 2);
-        s.v_conv = take(&gdp_cur, B * GDP_V_DIM * 2);
-        s.z_buf = take(&gdp_cur, B * GDP_O_DIM * 2);
-        s.beta_f32 = take(&gdp_cur, B * GDP_BETA_DIM * 4);
-        s.decay_f32 = take(&gdp_cur, B * GDP_NH * 4);
+        s.q_conv = take(&gdp_cur, B * m5c.GDP_Q_DIM * 2);
+        s.k_conv = take(&gdp_cur, B * m5c.GDP_K_DIM * 2);
+        s.v_conv = take(&gdp_cur, B * m5c.GDP_V_DIM * 2);
+        s.z_buf = take(&gdp_cur, B * m5c.GDP_O_DIM * 2);
+        s.beta_f32 = take(&gdp_cur, B * m5c.GDP_BETA_DIM * 4);
+        s.decay_f32 = take(&gdp_cur, B * m5c.GDP_NH * 4);
 
         var dsa_cur = mix_cur;
         s.dsa_q_norm = take(&dsa_cur, B * DIM * 2);
-        s.dsa_q = take(&dsa_cur, B * DSA_Q_DIM * 2);
-        s.dsa_k = take(&dsa_cur, B * DSA_HD * 2);
-        s.dsa_w = take(&dsa_cur, B * DSA_NH * 4);
+        s.dsa_q = take(&dsa_cur, B * m5c.DSA_Q_DIM * 2);
+        s.dsa_k = take(&dsa_cur, B * m5c.DSA_HD * 2);
+        s.dsa_w = take(&dsa_cur, B * m5c.DSA_NH * 4);
         s.dsa_scores = take(&dsa_cur, @as(u64, DSA_SCORE_BATCH) * @as(u64, max_ctx) * 4);
-        s.dsa_topk = take(&dsa_cur, B * DSA_TOPK * 4);
+        s.dsa_topk = take(&dsa_cur, B * m5c.DSA_TOPK * 4);
 
         var ffn_cur = pool_base;
-        s.ffn_mid = take(&ffn_cur, B * DENSE_FFN_INTER * 2);
-        s.moe_logits = take(&ffn_cur, B * MOE_NUM_EXPERTS * 4);
-        s.moe_mid = take(&ffn_cur, B * MOE_TOP_K * MOE_INTER * 2);
+        s.ffn_mid = take(&ffn_cur, B * m5c.DENSE_FFN_INTER * 2);
+        s.moe_logits = take(&ffn_cur, B * m5c.MOE_NUM_EXPERTS * 4);
+        s.moe_mid = take(&ffn_cur, B * MOE_TOP_K * m5c.MOE_INTER * 2);
         s.moe_w2_out = take(&ffn_cur, B * MOE_TOP_K * MOE_LATENT * 4);
         s.tile_expert = take(&ffn_cur, @as(u64, MAX_MOE_TILES) * 4);
         s.tile_count = take(&ffn_cur, @as(u64, MAX_MOE_TILES) * 4);
@@ -516,7 +460,7 @@ pub const IoLayout = struct {
         io.mtp_pos = take(&cur, 4);
         io.mtp_draft_tok = take(&cur, 4);
         io.mtp_tok_ids = take(&cur, @as(u64, MAX_BATCH) * 4);
-        io.prefill_counts = take(&cur, @as(u64, MAX_MOE_LAYERS) * MOE_NUM_EXPERTS * 4);
+        io.prefill_counts = take(&cur, @as(u64, m5c.MAX_MOE_LAYERS) * m5c.MOE_NUM_EXPERTS * 4);
         io.total_bytes = cur;
         return io;
     }
@@ -580,7 +524,7 @@ pub const DispatchSink = struct {
     /// into ONE `m5_wide_write_read_norm` dispatch (-72 launches & -72 barriers/token, 0-ULP exact!).
     pub fn emitWideReadNorm(self: *DispatchSink, kernels: *const Kernels, rn: kabi.M5WideReadNormArgs, S: u32, do_barrier: bool) !void {
         if (self.pending_ww) |ww| {
-            if (ww.mode == 0 and rn.num_streams == NUM_STREAMS and rn.in_f32 == 0 and rn.add_f32_addr == 0 and
+            if (ww.mode == 0 and rn.num_streams == m5c.NUM_STREAMS and rn.in_f32 == 0 and rn.add_f32_addr == 0 and
                 ww.streams_addr == rn.streams_addr and ww.dim == rn.dim and self.pending_ww_S == S)
             {
                 self.pending_ww = null;
@@ -618,42 +562,27 @@ pub const DispatchSink = struct {
     }
 };
 
-/// Compact host snapshot of Mistral 5 recurrent GDP state + active Sparse MQA KV/indexer rows.
-fn sigmoidF32(x: f32) f32 {
-    return 1.0 / (1.0 + @exp(-x));
-}
-
-fn readHostBf16Vec3(ws: *const weights_mod.WeightStore, name: []const u8) ![3]f32 {
+fn readHostBf16Vec(comptime N: usize, ws: *const weights_mod.WeightStore, name: []const u8) ![N]f32 {
     const t = try ws.require(name);
-    if (t.is_vram or t.bytes != 6) return error.UnexpectedScalarTensor;
+    if (t.is_vram or t.bytes != N * 2) return error.UnexpectedScalarTensor;
     const slab = ws.host_slabs.items[t.slab_idx].hostSlice().?;
     const off: usize = @intCast(t.slab_off);
-    var out: [3]f32 = undefined;
-    for (0..3) |i| {
+    var out: [N]f32 = undefined;
+    for (0..N) |i| {
         const raw = std.mem.readInt(u16, slab[off + i * 2 ..][0..2], .little);
-        out[i] = weights_mod.bf16ToF32(raw);
+        out[i] = tensor_io.bf16ToF32(raw);
     }
     return out;
 }
 
 pub fn readHostBf16Vec24(ws: *const weights_mod.WeightStore, name: []const u8) ![24]f32 {
-    const t = try ws.require(name);
-    if (t.is_vram or t.bytes != 48) return error.UnexpectedScalarTensor;
-    const slab = ws.host_slabs.items[t.slab_idx].hostSlice().?;
-    const off: usize = @intCast(t.slab_off);
-    var out: [24]f32 = undefined;
-    for (0..24) |i| {
-        const raw = std.mem.readInt(u16, slab[off + i * 2 ..][0..2], .little);
-        out[i] = weights_mod.bf16ToF32(raw);
-    }
-    return out;
+    return readHostBf16Vec(24, ws, name);
 }
 
 pub fn readReadCoeff(ws: *const weights_mod.WeightStore, comptime fmt: []const u8, args: anytype) !WideReadCoeff {
     var buf: [256]u8 = undefined;
-    const name = try std.fmt.bufPrint(&buf, fmt, args);
-    const v = try readHostBf16Vec3(ws, name);
-    return .{ .r = .{ sigmoidF32(v[0]), sigmoidF32(v[1]), sigmoidF32(v[2]) } };
+    const v = try readHostBf16Vec(3, ws, try std.fmt.bufPrint(&buf, fmt, args));
+    return .{ .r = m5c.readCoeffFromLogits(v) };
 }
 
 pub fn readWriteCoeff(ws: *const weights_mod.WeightStore, comptime prefix_fmt: []const u8, args: anytype) !WideWriteCoeff {
@@ -661,67 +590,10 @@ pub fn readWriteCoeff(ws: *const weights_mod.WeightStore, comptime prefix_fmt: [
     const pref = try std.fmt.bufPrint(&pbuf, prefix_fmt, args);
     var wbuf: [256]u8 = undefined;
     var rbuf: [256]u8 = undefined;
-    const w_name = try std.fmt.bufPrint(&wbuf, "{s}.writer.write_logit", .{pref});
-    const r_name = try std.fmt.bufPrint(&rbuf, "{s}.writer.discount.retention_logit", .{pref});
-    const wv = try readHostBf16Vec3(ws, w_name);
-    const rv = try readHostBf16Vec3(ws, r_name);
-    return .{
-        .w = .{ 2.0 * sigmoidF32(wv[0]), 2.0 * sigmoidF32(wv[1]), 2.0 * sigmoidF32(wv[2]) },
-        .ret = .{
-            1.0 - MAX_FORGET * sigmoidF32(-rv[0]),
-            1.0 - MAX_FORGET * sigmoidF32(-rv[1]),
-            1.0 - MAX_FORGET * sigmoidF32(-rv[2]),
-        },
-    };
-}
-
-pub fn parseHybridPattern(pattern: []const u8, out_descs: []LayerDesc, out_moe_st_ids: []u32) !struct {
-    num_layers: usize,
-    num_gdp: usize,
-    num_mqa: usize,
-    num_moe: usize,
-} {
-    var nl: usize = 0;
-    var ng: usize = 0;
-    var na: usize = 0;
-    var ne: usize = 0;
-    var pos: usize = 0;
-    while (pos < pattern.len) {
-        if (nl >= out_descs.len) return error.TooManyLayers;
-        const ch = pattern[pos];
-        const next_is_e = (pos + 1 < pattern.len) and (pattern[pos + 1] == 'E');
-        if (ch == 'M') {
-            if (next_is_e) {
-                if (ne >= out_moe_st_ids.len) return error.TooManyMoeLayers;
-                out_descs[nl] = .{ .st_layer = @intCast(pos), .kind = .gdp_moe, .gdp_idx = @intCast(ng), .moe_idx = @intCast(ne) };
-                out_moe_st_ids[ne] = @intCast(pos);
-                ng += 1;
-                ne += 1;
-                pos += 2;
-            } else {
-                out_descs[nl] = .{ .st_layer = @intCast(pos), .kind = .gdp_only, .gdp_idx = @intCast(ng) };
-                ng += 1;
-                pos += 1;
-            }
-            nl += 1;
-        } else if (ch == '*') {
-            if (!next_is_e) return error.UnsupportedLayerPattern;
-            if (ne >= out_moe_st_ids.len) return error.TooManyMoeLayers;
-            out_descs[nl] = .{ .st_layer = @intCast(pos), .kind = .mqa_moe, .mqa_idx = @intCast(na), .moe_idx = @intCast(ne) };
-            out_moe_st_ids[ne] = @intCast(pos);
-            na += 1;
-            ne += 1;
-            pos += 2;
-            nl += 1;
-        } else if (ch == '-') {
-            out_descs[nl] = .{ .st_layer = @intCast(pos), .kind = .dense_ffn_only };
-            pos += 1;
-            nl += 1;
-        } else {
-            return error.UnsupportedLayerPattern;
-        }
-    }
-    return .{ .num_layers = nl, .num_gdp = ng, .num_mqa = na, .num_moe = ne };
+    const wv = try readHostBf16Vec(3, ws, try std.fmt.bufPrint(&wbuf, "{s}.writer.write_logit", .{pref}));
+    const rv = try readHostBf16Vec(3, ws, try std.fmt.bufPrint(&rbuf, "{s}.writer.discount.retention_logit", .{pref}));
+    const c = m5c.writeCoeffFromLogits(wv, rv);
+    return .{ .w = c.w, .ret = c.ret };
 }
 
 pub fn mistral5HostOnlyPred(name: []const u8) bool {

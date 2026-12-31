@@ -4103,8 +4103,29 @@ void qwen4_moe_group(MoeGroupArgs p) {
 }
 
 // ----------------------------------------------------------------------------
+// Tiered VRAM+RAM Pointer-Table Entry (`NV-7B`, matches `abi.NvExpertTierEntry` 128B)
+// Shared by grouped Tensor-Core MoE prefill (`qwen4_moe_*_gemm`) and decode (`qwen4_moe_*_tier`).
+// ----------------------------------------------------------------------------
+struct NvExpertTierEntry {
+    uint64_t gw;
+    uint64_t gs;
+    uint64_t gb;
+    uint64_t uw;
+    uint64_t us;
+    uint64_t ub;
+    uint64_t flags;
+    uint64_t _pad0;
+    uint64_t dw;
+    uint64_t ds;
+    uint64_t db;
+    uint64_t _pad1[5];
+};
+
+// ----------------------------------------------------------------------------
 // 28. Grouped MoE Affine4 (g=64) Gate + Up + SiLU*Up Tensor-Core GEMM (TILE_T=16)
 //     Grid: (ceil(H/64), max_tiles, 1), Block: (128, 1, 1)
+//     When `table_addr != 0`, resolves per-expert hot VRAM / cold host pointers via
+//     `NvExpertTierEntry[expert]` (zero extra overhead on the classic path).
 // ----------------------------------------------------------------------------
 struct MoeGateUpGemmArgs {
     uint64_t x_addr;
@@ -4121,7 +4142,18 @@ struct MoeGateUpGemmArgs {
     uint64_t out_addr;
     uint32_t H;
     uint32_t K;
+    uint64_t table_addr;
+    uint32_t num_experts;
+    uint32_t _pad0;
 };
+
+__device__ __forceinline__ uint16_t extract_sb_u4(uint4 v, uint32_t src_sb, uint32_t wi, uint32_t shift) {
+    const uint32_t w_lo = (wi & 1u) ? v.y : v.x;
+    const uint32_t w_hi = (wi & 1u) ? v.w : v.z;
+    const uint32_t w = (wi & 2u) ? w_hi : w_lo;
+    const uint32_t shuf = __shfl_sync(0xffffffffu, w, src_sb);
+    return (uint16_t)(shuf >> shift);
+}
 
 extern "C" __global__ __launch_bounds__(128)
 void qwen4_moe_gate_up_gemm(MoeGateUpGemmArgs p) {
@@ -4157,20 +4189,81 @@ void qwen4_moe_gate_up_gemm(MoeGateUpGemmArgs p) {
     const bool valid_x = (xr < cnt);
     const uint32_t x_row_base = valid_x ? ((s_sk[xr] >> 3u) * v4_x_row) : 0u;
 
-    const uint64_t e_row0 = (uint64_t)expert * p.H + h0;
-    const uint64_t e_row1 = (uint64_t)expert * p.H + h1;
+    uint64_t e_row0 = (uint64_t)expert * p.H + h0;
+    uint64_t e_row1 = (uint64_t)expert * p.H + h1;
+    uint64_t gw_base = p.gw_addr;
+    uint64_t gs_base = p.gs_addr;
+    uint64_t gb_base = p.gb_addr;
+    uint64_t uw_base = p.uw_addr;
+    uint64_t us_base = p.us_addr;
+    uint64_t ub_base = p.ub_addr;
+    if (p.table_addr != 0ull) {
+        bool invalid = (expert >= p.num_experts);
+        if (!invalid) {
+            const NvExpertTierEntry* ent = &((const NvExpertTierEntry*)(uintptr_t)p.table_addr)[expert];
+            gw_base = ent->gw;
+            gs_base = ent->gs;
+            gb_base = ent->gb;
+            uw_base = ent->uw;
+            us_base = ent->us;
+            ub_base = ent->ub;
+            invalid = (gw_base == 0ull || gs_base == 0ull || gb_base == 0ull ||
+                       uw_base == 0ull || us_base == 0ull || ub_base == 0ull);
+        }
+        if (invalid) {
+            uint16_t* out_b = (uint16_t*)(uintptr_t)p.out_addr;
+            for (uint32_t sl = 0u; sl < cnt; ++sl) {
+                const uint64_t base = (uint64_t)s_sk[sl] * p.H;
+                if (t == 0u && h0 < p.H) out_b[base + h0] = 0x7fc0u;
+                if (t == 0u && h1 < p.H) out_b[base + h1] = 0x7fc0u;
+            }
+            return;
+        }
+        e_row0 = (uint64_t)h0;
+        e_row1 = (uint64_t)h1;
+    }
+
     const uint64_t w_row0 = e_row0 * v2_w_row;
     const uint64_t w_row1 = e_row1 * v2_w_row;
     const uint64_t g_row0 = e_row0 * gpr;
     const uint64_t g_row1 = e_row1 * gpr;
 
     const uint4* x_v4 = (const uint4*)(uintptr_t)p.x_addr;
-    const uint2* gw_v2 = (const uint2*)(uintptr_t)p.gw_addr;
-    const uint16_t* gs_b = (const uint16_t*)(uintptr_t)p.gs_addr;
-    const uint16_t* gb_b = (const uint16_t*)(uintptr_t)p.gb_addr;
-    const uint2* uw_v2 = (const uint2*)(uintptr_t)p.uw_addr;
-    const uint16_t* us_b = (const uint16_t*)(uintptr_t)p.us_addr;
-    const uint16_t* ub_b = (const uint16_t*)(uintptr_t)p.ub_addr;
+    const uint2* gw_v2 = (const uint2*)(uintptr_t)gw_base;
+    const uint16_t* gs_b = (const uint16_t*)(uintptr_t)gs_base;
+    const uint16_t* gb_b = (const uint16_t*)(uintptr_t)gb_base;
+    const uint2* uw_v2 = (const uint2*)(uintptr_t)uw_base;
+    const uint16_t* us_b = (const uint16_t*)(uintptr_t)us_base;
+    const uint16_t* ub_b = (const uint16_t*)(uintptr_t)ub_base;
+
+    // Coalesced one-shot preload of each row's 32 bf16 (64 B = 4 x uint4) scales/biases
+    // distributed across the 4 lanes `t = 0..3` sharing `(h0, h1)`: eliminates 16x uncached
+    // 32-byte PCIe sector amplification on cold host_coherent experts while keeping 0 extra SMEM.
+    const bool preload_sb = (gpr == 32u);
+    uint4 gs0_v = make_uint4(0u, 0u, 0u, 0u), gb0_v = make_uint4(0u, 0u, 0u, 0u);
+    uint4 gs1_v = make_uint4(0u, 0u, 0u, 0u), gb1_v = make_uint4(0u, 0u, 0u, 0u);
+    uint4 us0_v = make_uint4(0u, 0u, 0u, 0u), ub0_v = make_uint4(0u, 0u, 0u, 0u);
+    uint4 us1_v = make_uint4(0u, 0u, 0u, 0u), ub1_v = make_uint4(0u, 0u, 0u, 0u);
+    if (preload_sb) {
+        const uint4* gs_v4 = (const uint4*)(uintptr_t)gs_base;
+        const uint4* gb_v4 = (const uint4*)(uintptr_t)gb_base;
+        const uint4* us_v4 = (const uint4*)(uintptr_t)us_base;
+        const uint4* ub_v4 = (const uint4*)(uintptr_t)ub_base;
+        if (h0 < p.H) {
+            const uint64_t sb0 = e_row0 * 4u + t;
+            gs0_v = __ldg(&gs_v4[sb0]);
+            gb0_v = __ldg(&gb_v4[sb0]);
+            us0_v = __ldg(&us_v4[sb0]);
+            ub0_v = __ldg(&ub_v4[sb0]);
+        }
+        if (h1 < p.H) {
+            const uint64_t sb1 = e_row1 * 4u + t;
+            gs1_v = __ldg(&gs_v4[sb1]);
+            gb1_v = __ldg(&gb_v4[sb1]);
+            us1_v = __ldg(&us_v4[sb1]);
+            ub1_v = __ldg(&ub_v4[sb1]);
+        }
+    }
 
     float g00 = 0.0f, g01 = 0.0f, g02 = 0.0f, g03 = 0.0f;
     float g10 = 0.0f, g11 = 0.0f, g12 = 0.0f, g13 = 0.0f;
@@ -4187,17 +4280,8 @@ void qwen4_moe_gate_up_gemm(MoeGateUpGemmArgs p) {
 
         const uint2 gw0 = (h0 < p.H) ? __ldg(&gw_v2[w_row0 + g * 4u + t]) : make_uint2(0u, 0u);
         const uint2 gw1 = (h1 < p.H) ? __ldg(&gw_v2[w_row1 + g * 4u + t]) : make_uint2(0u, 0u);
-        const float gsc0 = (h0 < p.H) ? bf16_to_f32(__ldg(&gs_b[g_row0 + g])) : 0.0f;
-        const float gbi0 = (h0 < p.H) ? fmaf(-16.0f, gsc0, bf16_to_f32(__ldg(&gb_b[g_row0 + g]))) : 0.0f;
-        const float gsc1 = (h1 < p.H) ? bf16_to_f32(__ldg(&gs_b[g_row1 + g])) : 0.0f;
-        const float gbi1 = (h1 < p.H) ? fmaf(-16.0f, gsc1, bf16_to_f32(__ldg(&gb_b[g_row1 + g]))) : 0.0f;
-
         const uint2 uw0 = (h0 < p.H) ? __ldg(&uw_v2[w_row0 + g * 4u + t]) : make_uint2(0u, 0u);
         const uint2 uw1 = (h1 < p.H) ? __ldg(&uw_v2[w_row1 + g * 4u + t]) : make_uint2(0u, 0u);
-        const float usc0 = (h0 < p.H) ? bf16_to_f32(__ldg(&us_b[g_row0 + g])) : 0.0f;
-        const float ubi0 = (h0 < p.H) ? fmaf(-16.0f, usc0, bf16_to_f32(__ldg(&ub_b[g_row0 + g]))) : 0.0f;
-        const float usc1 = (h1 < p.H) ? bf16_to_f32(__ldg(&us_b[g_row1 + g])) : 0.0f;
-        const float ubi1 = (h1 < p.H) ? fmaf(-16.0f, usc1, bf16_to_f32(__ldg(&ub_b[g_row1 + g]))) : 0.0f;
 
         float tg00 = 0.0f, tg01 = 0.0f, tg02 = 0.0f, tg03 = 0.0f;
         float tg10 = 0.0f, tg11 = 0.0f, tg12 = 0.0f, tg13 = 0.0f;
@@ -4236,6 +4320,38 @@ void qwen4_moe_gate_up_gemm(MoeGateUpGemmArgs p) {
             mma_m16n8k16_bf16(tu10, tu11, tu12, tu13, ua0, ua1, ua2, ua3, b10, b11);
         }
 
+        uint16_t r_gs0, r_gb0, r_gs1, r_gb1, r_us0, r_ub0, r_us1, r_ub1;
+        if (preload_sb) {
+            const uint32_t src_sb = lane_base + (g >> 3u);
+            const uint32_t wi = (g >> 1u) & 3u;
+            const uint32_t shift = (g & 1u) << 4u;
+            r_gs0 = extract_sb_u4(gs0_v, src_sb, wi, shift);
+            r_gb0 = extract_sb_u4(gb0_v, src_sb, wi, shift);
+            r_gs1 = extract_sb_u4(gs1_v, src_sb, wi, shift);
+            r_gb1 = extract_sb_u4(gb1_v, src_sb, wi, shift);
+            r_us0 = extract_sb_u4(us0_v, src_sb, wi, shift);
+            r_ub0 = extract_sb_u4(ub0_v, src_sb, wi, shift);
+            r_us1 = extract_sb_u4(us1_v, src_sb, wi, shift);
+            r_ub1 = extract_sb_u4(ub1_v, src_sb, wi, shift);
+        } else {
+            r_gs0 = (h0 < p.H) ? __ldg(&gs_b[g_row0 + g]) : 0u;
+            r_gb0 = (h0 < p.H) ? __ldg(&gb_b[g_row0 + g]) : 0u;
+            r_gs1 = (h1 < p.H) ? __ldg(&gs_b[g_row1 + g]) : 0u;
+            r_gb1 = (h1 < p.H) ? __ldg(&gb_b[g_row1 + g]) : 0u;
+            r_us0 = (h0 < p.H) ? __ldg(&us_b[g_row0 + g]) : 0u;
+            r_ub0 = (h0 < p.H) ? __ldg(&ub_b[g_row0 + g]) : 0u;
+            r_us1 = (h1 < p.H) ? __ldg(&us_b[g_row1 + g]) : 0u;
+            r_ub1 = (h1 < p.H) ? __ldg(&ub_b[g_row1 + g]) : 0u;
+        }
+        const float gsc0 = (h0 < p.H) ? bf16_to_f32(r_gs0) : 0.0f;
+        const float gbi0 = (h0 < p.H) ? fmaf(-16.0f, gsc0, bf16_to_f32(r_gb0)) : 0.0f;
+        const float gsc1 = (h1 < p.H) ? bf16_to_f32(r_gs1) : 0.0f;
+        const float gbi1 = (h1 < p.H) ? fmaf(-16.0f, gsc1, bf16_to_f32(r_gb1)) : 0.0f;
+        const float usc0 = (h0 < p.H) ? bf16_to_f32(r_us0) : 0.0f;
+        const float ubi0 = (h0 < p.H) ? fmaf(-16.0f, usc0, bf16_to_f32(r_ub0)) : 0.0f;
+        const float usc1 = (h1 < p.H) ? bf16_to_f32(r_us1) : 0.0f;
+        const float ubi1 = (h1 < p.H) ? fmaf(-16.0f, usc1, bf16_to_f32(r_ub1)) : 0.0f;
+
         const float sx00 = sXSum[0u + t * 2u], sx01 = sXSum[1u + t * 2u];
         const float sx10 = sXSum[8u + t * 2u], sx11 = sXSum[9u + t * 2u];
         g00 += fmaf(tg00, gsc0, sx00 * gbi0); g01 += fmaf(tg01, gsc0, sx01 * gbi0);
@@ -4273,6 +4389,8 @@ void qwen4_moe_gate_up_gemm(MoeGateUpGemmArgs p) {
 // ----------------------------------------------------------------------------
 // 29. Grouped MoE Affine4 (g=64) Down Tensor-Core GEMM (TILE_T=16)
 //     Grid: (ceil(M/128), max_tiles, 1), Block: (256, 1, 1)
+//     When `table_addr != 0`, resolves per-expert hot VRAM / cold host pointers via
+//     `NvExpertTierEntry[expert]` (zero extra overhead on the classic path).
 // ----------------------------------------------------------------------------
 struct MoeDownGemmArgs {
     uint64_t mid_addr;
@@ -4286,6 +4404,9 @@ struct MoeDownGemmArgs {
     uint64_t out_addr;
     uint32_t M;
     uint32_t K;
+    uint64_t table_addr;
+    uint32_t num_experts;
+    uint32_t _pad0;
 };
 
 extern "C" __global__ __launch_bounds__(256)
@@ -4322,17 +4443,62 @@ void qwen4_moe_down_gemm(MoeDownGemmArgs p) {
     const bool valid_x = (xr < cnt);
     const uint32_t x_row_base = valid_x ? (s_sk[xr] * v2_x_row) : 0u;
 
-    const uint64_t e_row0 = (uint64_t)expert * p.M + m0;
-    const uint64_t e_row1 = (uint64_t)expert * p.M + m1;
+    uint64_t e_row0 = (uint64_t)expert * p.M + m0;
+    uint64_t e_row1 = (uint64_t)expert * p.M + m1;
+    uint64_t w_base = p.w_addr;
+    uint64_t s_base = p.s_addr;
+    uint64_t b_base = p.b_addr;
+    if (p.table_addr != 0ull) {
+        bool invalid = (expert >= p.num_experts);
+        if (!invalid) {
+            const NvExpertTierEntry* ent = &((const NvExpertTierEntry*)(uintptr_t)p.table_addr)[expert];
+            w_base = ent->dw;
+            s_base = ent->ds;
+            b_base = ent->db;
+            invalid = (w_base == 0ull || s_base == 0ull || b_base == 0ull);
+        }
+        if (invalid) {
+            uint16_t* out_b = (uint16_t*)(uintptr_t)p.out_addr;
+            for (uint32_t sl = 0u; sl < cnt; ++sl) {
+                const uint64_t base = (uint64_t)s_sk[sl] * p.M;
+                if (t == 0u && m0 < p.M) out_b[base + m0] = 0x7fc0u;
+                if (t == 0u && m1 < p.M) out_b[base + m1] = 0x7fc0u;
+            }
+            return;
+        }
+        e_row0 = (uint64_t)m0;
+        e_row1 = (uint64_t)m1;
+    }
+
     const uint64_t w_row0 = e_row0 * v2_w_row;
     const uint64_t w_row1 = e_row1 * v2_w_row;
     const uint64_t g_row0 = e_row0 * gpr;
     const uint64_t g_row1 = e_row1 * gpr;
 
     const uint2* x_v2 = (const uint2*)(uintptr_t)p.mid_addr;
-    const uint2* w_v2 = (const uint2*)(uintptr_t)p.w_addr;
-    const uint16_t* s_b = (const uint16_t*)(uintptr_t)p.s_addr;
-    const uint16_t* b_b = (const uint16_t*)(uintptr_t)p.b_addr;
+    const uint2* w_v2 = (const uint2*)(uintptr_t)w_base;
+    const uint16_t* s_b = (const uint16_t*)(uintptr_t)s_base;
+    const uint16_t* b_b = (const uint16_t*)(uintptr_t)b_base;
+
+    // Coalesced one-shot preload of each row's 8 bf16 (16 B = 4 x uint32) scales/biases
+    // distributed across the 4 lanes `t = 0..3` sharing `(m0, m1)`: all 32 warp lanes read
+    // 128 contiguous bytes per array, eliminating 8x uncached PCIe sector amplification.
+    const bool preload_sb = (gpr == 8u);
+    uint32_t s0_pack = 0u, b0_pack = 0u, s1_pack = 0u, b1_pack = 0u;
+    if (preload_sb) {
+        const uint32_t* s_u32 = (const uint32_t*)(uintptr_t)s_base;
+        const uint32_t* b_u32 = (const uint32_t*)(uintptr_t)b_base;
+        if (m0 < p.M) {
+            const uint64_t sb0 = e_row0 * 4u + t;
+            s0_pack = __ldg(&s_u32[sb0]);
+            b0_pack = __ldg(&b_u32[sb0]);
+        }
+        if (m1 < p.M) {
+            const uint64_t sb1 = e_row1 * 4u + t;
+            s1_pack = __ldg(&s_u32[sb1]);
+            b1_pack = __ldg(&b_u32[sb1]);
+        }
+    }
 
     float d00 = 0.0f, d01 = 0.0f, d02 = 0.0f, d03 = 0.0f;
     float d10 = 0.0f, d11 = 0.0f, d12 = 0.0f, d13 = 0.0f;
@@ -4347,10 +4513,6 @@ void qwen4_moe_down_gemm(MoeDownGemmArgs p) {
 
         const uint2 w0 = (m0 < p.M) ? __ldg(&w_v2[w_row0 + g * 4u + t]) : make_uint2(0u, 0u);
         const uint2 w1 = (m1 < p.M) ? __ldg(&w_v2[w_row1 + g * 4u + t]) : make_uint2(0u, 0u);
-        const float sc0 = (m0 < p.M) ? bf16_to_f32(__ldg(&s_b[g_row0 + g])) : 0.0f;
-        const float bi0 = (m0 < p.M) ? fmaf(-16.0f, sc0, bf16_to_f32(__ldg(&b_b[g_row0 + g]))) : 0.0f;
-        const float sc1 = (m1 < p.M) ? bf16_to_f32(__ldg(&s_b[g_row1 + g])) : 0.0f;
-        const float bi1 = (m1 < p.M) ? fmaf(-16.0f, sc1, bf16_to_f32(__ldg(&b_b[g_row1 + g]))) : 0.0f;
 
         float t00 = 0.0f, t01 = 0.0f, t02 = 0.0f, t03 = 0.0f;
         float t10 = 0.0f, t11 = 0.0f, t12 = 0.0f, t13 = 0.0f;
@@ -4370,6 +4532,25 @@ void qwen4_moe_down_gemm(MoeDownGemmArgs p) {
             mma_m16n8k16_bf16(t00, t01, t02, t03, a0, a1, a2, a3, *(const uint32_t*)&sX[0u + g_id][k_sub], *(const uint32_t*)&sX[0u + g_id][k_sub + 8u]);
             mma_m16n8k16_bf16(t10, t11, t12, t13, a0, a1, a2, a3, *(const uint32_t*)&sX[8u + g_id][k_sub], *(const uint32_t*)&sX[8u + g_id][k_sub + 8u]);
         }
+
+        uint16_t r_s0, r_b0, r_s1, r_b1;
+        if (preload_sb) {
+            const uint32_t src_sb = lane_base + (g >> 1u);
+            const uint32_t shift = (g & 1u) << 4u;
+            r_s0 = (uint16_t)(__shfl_sync(0xffffffffu, s0_pack, src_sb) >> shift);
+            r_b0 = (uint16_t)(__shfl_sync(0xffffffffu, b0_pack, src_sb) >> shift);
+            r_s1 = (uint16_t)(__shfl_sync(0xffffffffu, s1_pack, src_sb) >> shift);
+            r_b1 = (uint16_t)(__shfl_sync(0xffffffffu, b1_pack, src_sb) >> shift);
+        } else {
+            r_s0 = (m0 < p.M) ? __ldg(&s_b[g_row0 + g]) : 0u;
+            r_b0 = (m0 < p.M) ? __ldg(&b_b[g_row0 + g]) : 0u;
+            r_s1 = (m1 < p.M) ? __ldg(&s_b[g_row1 + g]) : 0u;
+            r_b1 = (m1 < p.M) ? __ldg(&b_b[g_row1 + g]) : 0u;
+        }
+        const float sc0 = (m0 < p.M) ? bf16_to_f32(r_s0) : 0.0f;
+        const float bi0 = (m0 < p.M) ? fmaf(-16.0f, sc0, bf16_to_f32(r_b0)) : 0.0f;
+        const float sc1 = (m1 < p.M) ? bf16_to_f32(r_s1) : 0.0f;
+        const float bi1 = (m1 < p.M) ? fmaf(-16.0f, sc1, bf16_to_f32(r_b1)) : 0.0f;
 
         const float sx00 = sXSum[0u + t * 2u], sx01 = sXSum[1u + t * 2u];
         const float sx10 = sXSum[8u + t * 2u], sx11 = sXSum[9u + t * 2u];
@@ -4460,21 +4641,6 @@ void qwen4_moe_combine_s(MoeCombineArgs p) {
 //        - `skip_cold == 1` / `cpu_out_addr != 0`: GPU skips `(flags & 1) == 0`
 //          cold experts and fuses `cpu_out_f32[s*M + m]` from CpuMoePool!
 // ============================================================================
-struct NvExpertTierEntry {
-    uint64_t gw;
-    uint64_t gs;
-    uint64_t gb;
-    uint64_t uw;
-    uint64_t us;
-    uint64_t ub;
-    uint64_t flags;
-    uint64_t _pad0;
-    uint64_t dw;
-    uint64_t ds;
-    uint64_t db;
-    uint64_t _pad1[5];
-};
-
 struct NvMoeGateUpTierArgs {
     uint64_t x_addr;
     uint64_t table_addr;

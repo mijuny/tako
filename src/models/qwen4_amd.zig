@@ -10,18 +10,13 @@
 //!     plus `--layers` / explicit layer-slice mode for low-VRAM validation alongside live services
 
 const std = @import("std");
-const linux = std.os.linux;
 const kfd = @import("../hal/amd/kfd.zig");
 const topo = @import("../hal/amd/topology.zig");
 const replay = @import("../hal/amd/replay.zig");
 const capabilities = @import("../hal/capabilities.zig");
-const kabi = @import("../kernels/abi.zig");
-const safetensors = @import("../safetensors.zig");
-const weights_mod = @import("../weights.zig");
-const tako_cache = @import("../pack/tako_cache.zig");
+const sabi = @import("../kernels/abi.zig");
 const sampler = @import("../sampler.zig");
 const kv_archive = @import("kv_archive.zig");
-const qwen4_nv = @import("qwen4_nv.zig");
 const q4c = @import("qwen4_common.zig");
 
 const QWEN4_GFX1200_HSACO = @embedFile("../kernels/amd/hsaco/qwen4_gfx1200.hsaco");
@@ -31,20 +26,15 @@ const qg = @import("amd/qwen4_graphs.zig");
 const qc = @import("amd/qwen4_cache.zig");
 
 pub const DIM: u32 = q4c.DIM;
-pub const HC_COUNT: u32 = q4c.HC_COUNT;
 pub const HC_DIM: u32 = q4c.HC_DIM;
-pub const HC_LOWRANK: u32 = q4c.HC_LOWRANK;
 pub const NUM_LAYERS: usize = q4c.NUM_LAYERS;
 
-pub const GDN_NK: u32 = q4c.GDN_NK;
 pub const GDN_NV: u32 = q4c.GDN_NV;
 pub const GDN_DK: u32 = q4c.GDN_DK;
 pub const GDN_DV: u32 = q4c.GDN_DV;
-pub const GDN_KEY_DIM: u32 = q4c.GDN_KEY_DIM;
 pub const GDN_VAL_DIM: u32 = q4c.GDN_VAL_DIM;
 pub const GDN_CONV_DIM: u32 = q4c.GDN_CONV_DIM;
 
-pub const ATTN_NH: u32 = q4c.ATTN_NH;
 pub const ATTN_NKV: u32 = q4c.ATTN_NKV;
 pub const ATTN_HD: u32 = q4c.ATTN_HD;
 pub const ATTN_Q_DIM: u32 = q4c.ATTN_Q_DIM;
@@ -53,22 +43,14 @@ pub const ATTN_KV_DIM: u32 = q4c.ATTN_KV_DIM;
 
 pub const NUM_EXPERTS: u32 = q4c.NUM_EXPERTS;
 pub const TOP_K: u32 = q4c.TOP_K;
-pub const MOE_INTER: u32 = q4c.MOE_INTER;
 pub const SHARED_INTER: u32 = q4c.SHARED_INTER;
 pub const VOCAB: u32 = q4c.VOCAB;
 pub const EOS_TOKEN_ID: u32 = q4c.EOS_TOKEN_ID;
 pub const RMS_EPS: f32 = q4c.RMS_EPS;
-pub const ROPE_THETA: f32 = q4c.ROPE_THETA;
 pub const MAX_SPLIT_SLOTS: u32 = qw.MAX_SPLIT_SLOTS;
 pub const MAX_BATCH: u32 = q4c.MAX_BATCH;
-pub const MAX_MOE_TILES: u32 = qw.MAX_MOE_TILES;
 pub const MAX_CANDS: u32 = q4c.MAX_CANDS;
 pub const MAX_SUPPORTED_CTX: u32 = qw.MAX_SUPPORTED_CTX;
-
-pub const PLE_SHARDS: usize = q4c.PLE_SHARDS;
-pub const PLE_ROWS_PER_SHARD: u64 = q4c.PLE_ROWS_PER_SHARD;
-pub const PLE_HEADS: usize = q4c.PLE_HEADS;
-pub const PLE_HEAD_DIM: usize = q4c.PLE_HEAD_DIM;
 
 const EXP_W_BYTES: u64 = qw.EXP_W_BYTES;
 const EXP_SB_BYTES: u64 = qw.EXP_SB_BYTES;
@@ -98,9 +80,6 @@ const HcWeights = q4c.HcWeights;
 const PleWeights = q4c.PleWeights;
 const PleMmapTable = q4c.PleMmapTable;
 
-pub const MAX_TIER_LAYERS = qw.MAX_TIER_LAYERS;
-pub const AmdHotSlot = qw.AmdHotSlot;
-pub const AmdHotPool = qw.AmdHotPool;
 pub const AmdWeightStore = qw.AmdWeightStore;
 pub const VerifyDraftResult = qw.VerifyDraftResult;
 pub const LayerWeights = qw.LayerWeights;
@@ -214,7 +193,7 @@ pub const Qwen4Amd = struct {
             if (lidx % 4 == 3) num_attn += 1 else num_gdn += 1;
         }
 
-        // Load 22-kernel gfx1200 HSACO
+        // Load 28-kernel gfx1200 HSACO
         var code_obj = try dev.loadHsaco(QWEN4_GFX1200_HSACO);
         errdefer dev.unloadHsaco(&code_obj);
         const kernels = try AmdQwen4Kernels.loadFromCodeObject(dev, &code_obj, QWEN4_GFX1200_HSACO);
@@ -269,37 +248,24 @@ pub const Qwen4Amd = struct {
             0;
 
         // Allocate IO, scratch, and state/KV buffers
-        var io_buf = try dev.allocHostCoherent(io_layout.total_size);
+        const allocZeroed = struct {
+            fn f(d: *kfd.KfdDevice, bytes: u64, vram: bool) !kfd.KfdMem {
+                var m = if (vram) try d.allocVram(bytes, false, true) else try d.allocHostCoherent(bytes);
+                @memset(m.slice().?, 0);
+                return m;
+            }
+        }.f;
+
+        var io_buf = try allocZeroed(dev, io_layout.total_size, false);
         errdefer dev.freeMem(&io_buf);
-        @memset(io_buf.slice().?, 0);
-
-        var scratch_buf = if (use_vram_runtime)
-            try dev.allocVram(sl.total_size, false, true)
-        else
-            try dev.allocHostCoherent(sl.total_size);
+        var scratch_buf = try allocZeroed(dev, sl.total_size, use_vram_runtime);
         errdefer dev.freeMem(&scratch_buf);
-        @memset(scratch_buf.slice().?, 0);
-
-        var gdn_state_buf = if (use_vram_runtime)
-            try dev.allocVram(gdn_state_total, false, true)
-        else
-            try dev.allocHostCoherent(gdn_state_total);
+        var gdn_state_buf = try allocZeroed(dev, gdn_state_total, use_vram_runtime);
         errdefer dev.freeMem(&gdn_state_buf);
-        @memset(gdn_state_buf.slice().?, 0);
-
-        var gdn_conv_buf = if (use_vram_runtime)
-            try dev.allocVram(gdn_conv_total, false, true)
-        else
-            try dev.allocHostCoherent(gdn_conv_total);
+        var gdn_conv_buf = try allocZeroed(dev, gdn_conv_total, use_vram_runtime);
         errdefer dev.freeMem(&gdn_conv_buf);
-        @memset(gdn_conv_buf.slice().?, 0);
-
-        var attn_kv_buf = if (use_vram_runtime)
-            try dev.allocVram(kv_total, false, true)
-        else
-            try dev.allocHostCoherent(kv_total);
+        var attn_kv_buf = try allocZeroed(dev, kv_total, use_vram_runtime);
         errdefer dev.freeMem(&attn_kv_buf);
-        @memset(attn_kv_buf.slice().?, 0);
 
         var gdn_conv_hist_buf: kfd.KfdMem = .{};
         errdefer if (gdn_conv_hist_buf.allocated) dev.freeMem(&gdn_conv_hist_buf);
@@ -308,21 +274,9 @@ pub const Qwen4Amd = struct {
         var mtp_kv_buf: kfd.KfdMem = .{};
         errdefer if (mtp_kv_buf.allocated) dev.freeMem(&mtp_kv_buf);
         if (opts.load_mtp) {
-            gdn_conv_hist_buf = if (use_vram_runtime)
-                try dev.allocVram(gdn_hist_total, false, true)
-            else
-                try dev.allocHostCoherent(gdn_hist_total);
-            @memset(gdn_conv_hist_buf.slice().?, 0);
-            gdn_spec_buf = if (use_vram_runtime)
-                try dev.allocVram(gdn_spec_total, false, true)
-            else
-                try dev.allocHostCoherent(gdn_spec_total);
-            @memset(gdn_spec_buf.slice().?, 0);
-            mtp_kv_buf = if (use_vram_runtime)
-                try dev.allocVram(mtp_kv_total, false, true)
-            else
-                try dev.allocHostCoherent(mtp_kv_total);
-            @memset(mtp_kv_buf.slice().?, 0);
+            gdn_conv_hist_buf = try allocZeroed(dev, gdn_hist_total, use_vram_runtime);
+            gdn_spec_buf = try allocZeroed(dev, gdn_spec_total, use_vram_runtime);
+            mtp_kv_buf = try allocZeroed(dev, mtp_kv_total, use_vram_runtime);
         }
 
         // Allocate tiered weight store & load tensors + expert pointer tables.
@@ -335,12 +289,12 @@ pub const Qwen4Amd = struct {
 
         const expert_tables_va = try allocator.alloc(u64, active_layers.len);
         defer allocator.free(expert_tables_va);
-        const expert_tables_host = try allocator.alloc(?[*]kabi.AmdExpertTierEntry, active_layers.len);
+        const expert_tables_host = try allocator.alloc(?[*]sabi.ExpertTierEntry, active_layers.len);
         defer allocator.free(expert_tables_host);
         @memset(expert_tables_va, 0);
         @memset(expert_tables_host, null);
         var mtp_table_va: u64 = 0;
-        var mtp_table_host: ?[*]kabi.AmdExpertTierEntry = null;
+        var mtp_table_host: ?[*]sabi.ExpertTierEntry = null;
 
         if (opts.cache_path) |cp| {
             try store.loadModelFromCache(model_dir, cp, active_layers, need_ple, opts.load_mtp, expert_tables_va, expert_tables_host, &mtp_table_va, &mtp_table_host);
@@ -419,9 +373,9 @@ pub const Qwen4Amd = struct {
         var gdn_i: usize = 0;
         var attn_i: usize = 0;
         for (active_layers, 0..) |lidx, slot| {
-            var orig_tbl: ?[]kabi.AmdExpertTierEntry = null;
+            var orig_tbl: ?[]sabi.ExpertTierEntry = null;
             if (expert_tables_host[slot]) |th| {
-                const copy = try allocator.alloc(kabi.AmdExpertTierEntry, NUM_EXPERTS);
+                const copy = try allocator.alloc(sabi.ExpertTierEntry, NUM_EXPERTS);
                 @memcpy(copy, th[0..NUM_EXPERTS]);
                 orig_tbl = copy;
             }
@@ -551,42 +505,33 @@ pub const Qwen4Amd = struct {
             return error.ModelTeardownFailed;
         }
         var had_err = false;
-        const freeGraph = struct {
-            fn f(dev: *kfd.KfdDevice, g_opt: *?replay.AmdReplayGraph, err_flag: *bool) void {
-                if (g_opt.*) |*g| {
-                    g.deinitChecked(dev) catch {
-                        err_flag.* = true;
-                        return;
-                    };
-                    g_opt.* = null;
+        const freeGraphTree = struct {
+            fn f(dev: *kfd.KfdDevice, ptr: anytype, err_flag: *bool) void {
+                const T = @typeInfo(@TypeOf(ptr)).pointer.child;
+                if (T == ?replay.AmdReplayGraph) {
+                    if (ptr.*) |*g| {
+                        g.deinitChecked(dev) catch {
+                            err_flag.* = true;
+                            return;
+                        };
+                        ptr.* = null;
+                    }
+                } else {
+                    for (ptr) |*elem| f(dev, elem, err_flag);
                 }
             }
         }.f;
-        for (&self.s1_graphs) |*ba| {
-            for (ba) |*g| freeGraph(self.dev, g, &had_err);
-        }
-        for (&self.s1_nohead_graphs) |*ba| {
-            for (ba) |*g| freeGraph(self.dev, g, &had_err);
-        }
-        for (&self.prefill_batch_graphs) |*ba| {
-            for (ba) |*g| freeGraph(self.dev, g, &had_err);
-        }
-        for (&self.prefill_batch_mtp_graphs) |*ba| {
-            for (ba) |*fa| {
-                for (fa) |*g| freeGraph(self.dev, g, &had_err);
-            }
-        }
-        for (&self.s2_mtp_graphs) |*ba| {
-            for (ba) |*g| freeGraph(self.dev, g, &had_err);
-        }
-        for (&self.rollback_graphs) |*ba| {
-            for (ba) |*bka| {
-                for (bka) |*g| freeGraph(self.dev, g, &had_err);
-            }
-        }
-        for (&self.mtp_draft_init_graphs) |*g| freeGraph(self.dev, g, &had_err);
-        for (&self.mtp_redraft_graphs) |*g| freeGraph(self.dev, g, &had_err);
-        freeGraph(self.dev, &self.scratch_graph, &had_err);
+        inline for (.{
+            &self.s1_graphs,
+            &self.s1_nohead_graphs,
+            &self.prefill_batch_graphs,
+            &self.prefill_batch_mtp_graphs,
+            &self.s2_mtp_graphs,
+            &self.rollback_graphs,
+            &self.mtp_draft_init_graphs,
+            &self.mtp_redraft_graphs,
+            &self.scratch_graph,
+        }) |slot| freeGraphTree(self.dev, slot, &had_err);
         var r_keep: usize = 0;
         var kept_vram: u64 = 0;
         for (self.reloc_bufs.items) |*rb| {
@@ -699,25 +644,11 @@ pub const Qwen4Amd = struct {
     }
 
     pub fn splitBucket(p: u32) usize {
-        if (p >= 32768) return 5;
-        if (p >= 8192) return 4;
-        if (p >= 2048) return 3;
-        if (p >= 768) return 2;
-        if (p >= 256) return 1;
-        return 0;
+        return q4c.splitBucket6(p);
     }
 
     pub fn bucketNumSplits(bk: usize, S: u32) u32 {
-        if (bk == 0 or S > MAX_SPLIT_SLOTS / 2) return 1;
-        const want: u32 = switch (bk) {
-            1 => 8,
-            2 => 16,
-            3 => 32,
-            4 => 64,
-            else => 128,
-        };
-        const cap: u32 = @min(@as(u32, 128), MAX_SPLIT_SLOTS / @max(S, 1));
-        return @max(@as(u32, 1), @min(want, cap));
+        return q4c.bucketNumSplits6(bk, S, MAX_SPLIT_SLOTS);
     }
 
     fn prepareHostInputsStaged(self: *Qwen4Amd, tokens: []const u32, pos0: u32, mtp_pos0: u32) [2]u32 {
@@ -726,11 +657,8 @@ pub const Qwen4Amd = struct {
         const ctrl_dst: [*]u32 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.step_ctrl))));
         const ple_dst: [*]u16 = @ptrCast(@alignCast(io_base + @as(usize, @intCast(self.io_layout.ple_emb))));
 
-        self.ple_tok_hist[0] = self.ple_prev_toks[0];
-        self.ple_tok_hist[1] = self.ple_prev_toks[1];
         for (tokens, 0..) |t, ci| {
             tok_dst[ci] = t;
-            self.ple_tok_hist[2 + ci] = t;
         }
         ctrl_dst[0] = pos0;
         ctrl_dst[16] = mtp_pos0;
@@ -738,11 +666,12 @@ pub const Qwen4Amd = struct {
 
         var next_prev = self.ple_prev_toks;
         if (self.ple_table) |*pt| {
-            for (tokens, 0..) |t, ci| {
-                next_prev = pt.lookupSingle(t, next_prev, ple_dst + ci * DIM);
-            }
+            next_prev = pt.lookupBatchStaged(tokens, self.ple_prev_toks, &self.ple_tok_hist, ple_dst);
         } else {
-            for (tokens) |t| {
+            self.ple_tok_hist[0] = self.ple_prev_toks[0];
+            self.ple_tok_hist[1] = self.ple_prev_toks[1];
+            for (tokens, 0..) |t, ci| {
+                self.ple_tok_hist[2 + ci] = t;
                 next_prev = .{ next_prev[1], t };
             }
         }
@@ -1097,7 +1026,7 @@ pub const Qwen4Amd = struct {
 
             // 2. Rewind PLE conv state (if active) & all GDN conv states + keep=1 GDN delta commit!
             if (self.ple_table != null) {
-                const ple_rw = kabi.Qwen4MtpPrepArgs{
+                const ple_rw = sabi.Qwen4MtpPrepArgs{
                     .a_addr = self.dAddr(self.sl.ple_conv_hist) + @as(u64, HC_DIM) * 2,
                     .b_addr = 0,
                     .c_addr = self.dAddr(self.sl.ple_conv_state),
@@ -1111,7 +1040,7 @@ pub const Qwen4Amd = struct {
             for (self.layers) |lw| {
                 if (lw.is_full_attn) continue;
                 const gc = self.gdn_caches[lw.gdn_slot];
-                const gdn_rw = kabi.Qwen4MtpPrepArgs{
+                const gdn_rw = sabi.Qwen4MtpPrepArgs{
                     .a_addr = gc.hist_addr + @as(u64, GDN_CONV_DIM) * 2,
                     .b_addr = 0,
                     .c_addr = gc.conv_addr,
@@ -1122,7 +1051,7 @@ pub const Qwen4Amd = struct {
                 try g.addDispatch(self.kernels.mtp_prep, .{ (3 * GDN_CONV_DIM) / 256, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&gdn_rw));
 
                 const cur_st = self.gdnStateAddrFor(gc, bank);
-                const dl = kabi.Qwen4GdnDeltaArgs{
+                const dl = sabi.Qwen4GdnDeltaArgs{
                     .qkv_addr = gc.spec_qkv_addr,
                     .a_addr = gc.spec_a_addr,
                     .b_addr = gc.spec_b_addr,
@@ -1269,7 +1198,6 @@ pub const Qwen4Amd = struct {
         return sampler.buildFilteredDist(self.logits_host_stg, cfg, seen_counts);
     }
 
-    /// Zero-retention cryptographic scrub of ALL session VRAM/GTT & host I/O buffers.
     pub fn readLastTop8(self: *const Qwen4Amd, out: *[TOP_K]u32) !void {
         return qc.readLastTop8(self, out);
     }
@@ -1278,15 +1206,16 @@ pub const Qwen4Amd = struct {
         return qc.relocateExpertTier(self, layer_slot, expert_id, to_vram);
     }
 
+    /// Zero-retention cryptographic scrub of ALL session VRAM/GTT & host I/O buffers.
     pub fn scrubSessionMemoryChecked(self: *Qwen4Amd) !void {
         return qc.scrubSessionMemoryChecked(self);
     }
 
-    pub fn capturePrefixSnapshot(self: *Qwen4Amd, allocator: std.mem.Allocator, prefix_tokens: []const u32, mtp_observed: bool) !qwen4_nv.Qwen4Nv.PrefixSnapshot {
+    pub fn capturePrefixSnapshot(self: *Qwen4Amd, allocator: std.mem.Allocator, prefix_tokens: []const u32, mtp_observed: bool) !kv_archive.Qwen4PrefixSnapshot {
         return qc.capturePrefixSnapshot(self, allocator, prefix_tokens, mtp_observed);
     }
 
-    pub fn restorePrefixSnapshot(self: *Qwen4Amd, snap: *const qwen4_nv.Qwen4Nv.PrefixSnapshot) !void {
+    pub fn restorePrefixSnapshot(self: *Qwen4Amd, snap: *const kv_archive.Qwen4PrefixSnapshot) !void {
         return qc.restorePrefixSnapshot(self, snap);
     }
 
@@ -1305,7 +1234,7 @@ pub const Qwen4Amd = struct {
 
     pub fn archiveLiveSnapshot(
         self: *Qwen4Amd,
-        snap: *const qwen4_nv.Qwen4Nv.PrefixSnapshot,
+        snap: *const kv_archive.Qwen4PrefixSnapshot,
         session_tag: u64,
         pinned_slot: ?usize,
     ) !bool {
@@ -1316,7 +1245,7 @@ pub const Qwen4Amd = struct {
         return qc.restoreFromKvArchive(self, slot);
     }
 
-    pub fn cloneArchiveSnapshotForLive(self: *const Qwen4Amd, slot: usize, allocator: std.mem.Allocator) !qwen4_nv.Qwen4Nv.ClonedLiveSnap {
+    pub fn cloneArchiveSnapshotForLive(self: *const Qwen4Amd, slot: usize, allocator: std.mem.Allocator) !kv_archive.Qwen4ClonedLiveSnap {
         return qc.cloneArchiveSnapshotForLive(self, slot, allocator);
     }
 };

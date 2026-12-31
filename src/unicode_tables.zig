@@ -227,11 +227,6 @@ pub inline fn isLetter(cp: u21) bool {
     return inRanges(cp, &RANGES_L);
 }
 
-pub inline fn isMark(cp: u21) bool {
-    if (cp < 0x80) return false;
-    return inRanges(cp, &RANGES_M);
-}
-
 pub inline fn isLetterOrMark(cp: u21) bool {
     if (cp < 0x80) return (cp >= 'A' and cp <= 'Z') or (cp >= 'a' and cp <= 'z');
     return inRanges(cp, &RANGES_L) or inRanges(cp, &RANGES_M);

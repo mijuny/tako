@@ -4,9 +4,8 @@ const std = @import("std");
 const linux = std.os.linux;
 const kfd = @import("../../hal/amd/kfd.zig");
 const capabilities = @import("../../hal/capabilities.zig");
-const kabi = @import("../../kernels/abi.zig");
+const sabi = @import("../../kernels/abi.zig");
 const kv_archive = @import("../kv_archive.zig");
-const qwen4_nv = @import("../qwen4_nv.zig");
 const qw = @import("qwen4_weights.zig");
 const q4_mod = @import("../qwen4_amd.zig");
 
@@ -14,9 +13,6 @@ const Qwen4Amd = q4_mod.Qwen4Amd;
 const makeExpertTierEntry = qw.makeExpertTierEntry;
 
 const HC_DIM = qw.HC_DIM;
-const GDN_NV = qw.GDN_NV;
-const GDN_DK = qw.GDN_DK;
-const GDN_DV = qw.GDN_DV;
 const ATTN_NKV = qw.ATTN_NKV;
 const ATTN_HD = qw.ATTN_HD;
 const NUM_EXPERTS = qw.NUM_EXPERTS;
@@ -24,12 +20,15 @@ const MAX_TIER_LAYERS = qw.MAX_TIER_LAYERS;
 const TOP_K = qw.TOP_K;
 const EOS_TOKEN_ID = qw.EOS_TOKEN_ID;
 const MAX_BATCH = qw.MAX_BATCH;
-const EXP_W_BYTES = qw.EXP_W_BYTES;
-const EXP_SB_BYTES = qw.EXP_SB_BYTES;
-const EXP_ONE_PROJ_BYTES = qw.EXP_ONE_PROJ_BYTES;
 const EXP_TOTAL_BYTES = qw.EXP_TOTAL_BYTES;
 
-pub fn hotPoolTableHost(self: *Qwen4Amd, layer_slot: usize) ?[*]kabi.AmdExpertTierEntry {
+fn nowNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+pub fn hotPoolTableHost(self: *Qwen4Amd, layer_slot: usize) ?[*]sabi.ExpertTierEntry {
     if (layer_slot < self.layers.len) return self.layers[layer_slot].expert_table_host;
     if (layer_slot == self.layers.len) {
         if (self.mtp) |mtp| return mtp.layer.expert_table_host;
@@ -163,9 +162,7 @@ pub fn updateDecodeHotPool(self: *Qwen4Amd, S: u32, include_mtp: bool) void {
     const n_layers = @min(self.layers.len + (if (include_mtp and self.mtp != null) @as(usize, 1) else 0), hp.num_layers);
     const MAX_PROMOS_PER_STEP: u32 = 2;
     var promos: u32 = 0;
-    var ts0: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts0);
-    const t0_ns: u64 = @as(u64, @intCast(ts0.sec)) * 1_000_000_000 + @as(u64, @intCast(ts0.nsec));
+    const t0_ns = nowNs();
 
     for (0..n_layers) |l| {
         const is_mtp_layer = (l == self.layers.len);
@@ -192,10 +189,7 @@ pub fn updateDecodeHotPool(self: *Qwen4Amd, S: u32, include_mtp: bool) void {
     }
     if (promos > 0) {
         capabilities.cpuStoreFence();
-        var ts1: linux.timespec = undefined;
-        _ = linux.clock_gettime(.MONOTONIC, &ts1);
-        const t1_ns: u64 = @as(u64, @intCast(ts1.sec)) * 1_000_000_000 + @as(u64, @intCast(ts1.nsec));
-        hp.decode_promo_ns += t1_ns -| t0_ns;
+        hp.decode_promo_ns += nowNs() -| t0_ns;
     }
 }
 
@@ -285,30 +279,8 @@ pub fn relocateExpertTier(self: *Qwen4Amd, layer_slot: usize, expert_id: u32, to
     const new_hp = new_mem.host_ptr orelse return error.HostMappingMissing;
     @memcpy(new_hp[0..EXP_TOTAL_BYTES], old_host[0..EXP_TOTAL_BYTES]);
 
-    const va = new_mem.gpu_va;
-    const gw_va = va;
-    const gs_va = gw_va + EXP_W_BYTES;
-    const gb_va = gs_va + EXP_SB_BYTES;
-    const uw_va = gb_va + EXP_SB_BYTES;
-    const us_va = uw_va + EXP_W_BYTES;
-    const ub_va = us_va + EXP_SB_BYTES;
-    const dw_va = ub_va + EXP_SB_BYTES;
-    const ds_va = dw_va + EXP_W_BYTES;
-    const db_va = ds_va + EXP_SB_BYTES;
-
     capabilities.cpuStoreFence();
-    tbl[expert_id] = .{
-        .gw = gw_va,
-        .gs = gs_va,
-        .gb = gb_va,
-        .uw = uw_va,
-        .us = us_va,
-        .ub = ub_va,
-        .flags = if (to_vram) 1 else 0,
-        .dw = dw_va,
-        .ds = ds_va,
-        .db = db_va,
-    };
+    tbl[expert_id] = makeExpertTierEntry(new_mem.gpu_va, to_vram);
     capabilities.cpuStoreFence();
     new_published = true;
 
@@ -375,7 +347,7 @@ pub inline fn bumpKvGen(self: *Qwen4Amd) void {
 }
 
 pub const AmdKvArchiveEntry = struct {
-    snap: qwen4_nv.Qwen4Nv.PrefixSnapshot,
+    snap: kv_archive.Qwen4PrefixSnapshot,
     session_tag: u64,
     last_used_seq: u64,
     trunk_pos: u32,
@@ -385,7 +357,7 @@ pub const AmdKvArchiveEntry = struct {
 
 const KV_ARCHIVE_HOST_BUDGET: u64 = 4096 * 1024 * 1024;
 
-pub fn capturePrefixSnapshot(self: *Qwen4Amd, allocator: std.mem.Allocator, prefix_tokens: []const u32, mtp_observed: bool) !qwen4_nv.Qwen4Nv.PrefixSnapshot {
+pub fn capturePrefixSnapshot(self: *Qwen4Amd, allocator: std.mem.Allocator, prefix_tokens: []const u32, mtp_observed: bool) !kv_archive.Qwen4PrefixSnapshot {
     if (self.poisoned) return error.ModelPoisoned;
     if (self.isDeviceFaulted() or !self.dev.queue.isIdle()) return error.DeviceFaulted;
     if (self.mtp_verify_pending) return error.MtpVerifyPending;
@@ -450,7 +422,34 @@ pub fn capturePrefixSnapshot(self: *Qwen4Amd, allocator: std.mem.Allocator, pref
     };
 }
 
-pub fn restorePrefixSnapshot(self: *Qwen4Amd, snap: *const qwen4_nv.Qwen4Nv.PrefixSnapshot) !void {
+fn restoreStateFromSnapshot(
+    self: *Qwen4Amd,
+    snap: *const kv_archive.Qwen4PrefixSnapshot,
+    sc_hp: [*]u8,
+    mtp_ok: bool,
+) void {
+    const ple_len: usize = 9 * HC_DIM * 2;
+    const tail_len: usize = HC_DIM * 2;
+    const ple_off: usize = @intCast(self.sl.ple_conv_state);
+    const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
+    const bank_off: usize = @intCast(@as(u64, snap.gdn_state_buf_idx) * self.gdn_state_bank_stride);
+    const gdn_st_len: usize = @intCast(self.gdn_state_bank_stride);
+    @memcpy(sc_hp[ple_off .. ple_off + ple_len], snap.ple_conv_state);
+    @memcpy(self.gdn_conv_buf.slice().?, snap.gdn_conv_slab);
+    @memcpy(self.gdn_state_buf.slice().?[bank_off .. bank_off + gdn_st_len], snap.gdn_state_bank);
+    @memcpy(sc_hp[tail_off .. tail_off + tail_len], snap.mtp_prev_tail);
+    capabilities.cpuStoreFence();
+    self.pos = snap.pos;
+    self.mtp_pos = snap.mtp_pos;
+    self.mtp_ready = mtp_ok;
+    self.mtp_redraft_ready = false;
+    self.gdn_state_buf_idx = snap.gdn_state_buf_idx;
+    self.ple_prev_toks = snap.ple_prev_toks;
+    self.mtp_verify_pending = false;
+    self.logits_valid = false;
+}
+
+pub fn restorePrefixSnapshot(self: *Qwen4Amd, snap: *const kv_archive.Qwen4PrefixSnapshot) !void {
     if (self.isDeviceFaulted() or !self.dev.queue.isIdle()) return error.DeviceFaulted;
     const ple_len: usize = 9 * HC_DIM * 2;
     const tail_len: usize = HC_DIM * 2;
@@ -472,22 +471,7 @@ pub fn restorePrefixSnapshot(self: *Qwen4Amd, snap: *const qwen4_nv.Qwen4Nv.Pref
     }
     const sc_hp = self.scratch_buf.host_ptr orelse return error.HostMappingMissing;
     self.poisoned = true;
-    const ple_off: usize = @intCast(self.sl.ple_conv_state);
-    const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
-    const bank_off: usize = @intCast(@as(u64, snap.gdn_state_buf_idx) * self.gdn_state_bank_stride);
-    @memcpy(sc_hp[ple_off .. ple_off + ple_len], snap.ple_conv_state);
-    @memcpy(self.gdn_conv_buf.slice().?, snap.gdn_conv_slab);
-    @memcpy(self.gdn_state_buf.slice().?[bank_off .. bank_off + gdn_st_len], snap.gdn_state_bank);
-    @memcpy(sc_hp[tail_off .. tail_off + tail_len], snap.mtp_prev_tail);
-    capabilities.cpuStoreFence();
-    self.pos = snap.pos;
-    self.mtp_pos = snap.mtp_pos;
-    self.mtp_ready = snap.mtp_ready and self.mtp != null;
-    self.mtp_redraft_ready = false;
-    self.gdn_state_buf_idx = snap.gdn_state_buf_idx;
-    self.ple_prev_toks = snap.ple_prev_toks;
-    self.mtp_verify_pending = false;
-    self.logits_valid = false;
+    restoreStateFromSnapshot(self, snap, sc_hp, snap.mtp_ready and self.mtp != null);
     self.poisoned = false;
 }
 
@@ -508,41 +492,18 @@ pub fn clearKvArchive(self: *Qwen4Amd) void {
     }
 }
 
-pub fn archiveSlotViews(self: *const Qwen4Amd) [kv_archive.MAX_SLOTS]?kv_archive.SlotView {
-    var views: [kv_archive.MAX_SLOTS]?kv_archive.SlotView = .{null} ** kv_archive.MAX_SLOTS;
-    for (self.kv_archive, 0..) |opt, i| {
-        if (opt) |e| {
-            views[i] = .{
-                .tokens = e.snap.tokens,
-                .session_tag = e.session_tag,
-                .last_used_seq = e.last_used_seq,
-                .mtp_ready = e.snap.mtp_ready,
-                .pos = e.snap.pos,
-                .mtp_pos = e.snap.mtp_pos,
-            };
-        }
-    }
-    return views;
-}
-
 pub fn findBestArchiveMatch(
     self: *const Qwen4Amd,
     prompt_ids: []const u32,
     require_mtp: bool,
     session_tag: u64,
 ) ?kv_archive.ArchiveMatch {
-    if (self.kv_archive_slots == 0) return null;
-    const views = archiveSlotViews(
-        self,
-    );
-    const idx = kv_archive.findBestMatch(views[0..self.kv_archive_slots], prompt_ids, require_mtp, session_tag) orelse return null;
-    const e = self.kv_archive[idx] orelse return null;
-    return .{ .slot = idx, .len = e.snap.tokens.len };
+    return kv_archive.findBestArchiveMatch(self.kv_archive, self.kv_archive_slots, prompt_ids, require_mtp, session_tag);
 }
 
 pub fn archiveLiveSnapshot(
     self: *Qwen4Amd,
-    snap: *const qwen4_nv.Qwen4Nv.PrefixSnapshot,
+    snap: *const kv_archive.Qwen4PrefixSnapshot,
     session_tag: u64,
     pinned_slot: ?usize,
 ) !bool {
@@ -551,9 +512,7 @@ pub fn archiveLiveSnapshot(
     if (snap.model_tag != @intFromPtr(self) or snap.kv_gen != self.kv_gen) return false;
     if (snap.tokens.len < kv_archive.MIN_ARCHIVE_TOKENS or snap.tokens.len != snap.pos or snap.pos > self.max_ctx) return false;
 
-    const views = archiveSlotViews(
-        self,
-    );
+    const views = kv_archive.buildSlotViews(self.kv_archive);
     const target = kv_archive.chooseArchiveSlot(views[0..self.kv_archive_slots], self.kv_archive_slots, snap.tokens, pinned_slot) orelse return false;
 
     const mtp_rows: u32 = if (self.mtp_kv_buf.allocated and snap.mtp_ready and snap.mtp_pos > 0 and snap.mtp_pos <= self.max_ctx)
@@ -613,9 +572,7 @@ pub fn restoreFromKvArchive(self: *Qwen4Amd, slot: usize) !kv_archive.RestoreInf
     const entry = &(self.kv_archive[slot] orelse return error.InvalidSnapshot);
     if (entry.trunk_pos != entry.snap.pos or entry.trunk_pos > self.max_ctx) return error.InvalidSnapshot;
 
-    var ts0: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts0);
-    const t0_ns: u64 = @as(u64, @intCast(ts0.sec)) * 1_000_000_000 + @as(u64, @intCast(ts0.nsec));
+    const t0_ns = nowNs();
 
     var spans: [kv_archive.MAX_SPANS]kv_archive.SpanCopy = undefined;
     const layout = try kv_archive.buildCompactSpans(&spans, self.attn_caches.len, ATTN_NKV, ATTN_HD, self.max_ctx, entry.trunk_pos, entry.mtp_pos, true);
@@ -637,42 +594,20 @@ pub fn restoreFromKvArchive(self: *Qwen4Amd, slot: usize) !kv_archive.RestoreInf
     }
 
     const snap = &entry.snap;
-    const ple_len: usize = 9 * HC_DIM * 2;
-    const tail_len: usize = HC_DIM * 2;
-    const ple_off: usize = @intCast(self.sl.ple_conv_state);
-    const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
-    const bank_off: usize = @intCast(@as(u64, snap.gdn_state_buf_idx) * self.gdn_state_bank_stride);
-    const gdn_st_len: usize = @intCast(self.gdn_state_bank_stride);
-    @memcpy(sc_hp[ple_off .. ple_off + ple_len], snap.ple_conv_state);
-    @memcpy(self.gdn_conv_buf.slice().?, snap.gdn_conv_slab);
-    @memcpy(self.gdn_state_buf.slice().?[bank_off .. bank_off + gdn_st_len], snap.gdn_state_bank);
-    @memcpy(sc_hp[tail_off .. tail_off + tail_len], snap.mtp_prev_tail);
-    capabilities.cpuStoreFence();
-
-    self.pos = snap.pos;
-    self.mtp_pos = snap.mtp_pos;
-    self.mtp_ready = snap.mtp_ready and self.mtp != null and entry.mtp_pos == snap.mtp_pos;
-    self.mtp_redraft_ready = false;
-    self.gdn_state_buf_idx = snap.gdn_state_buf_idx;
-    self.ple_prev_toks = snap.ple_prev_toks;
-    self.mtp_verify_pending = false;
-    self.logits_valid = false;
+    restoreStateFromSnapshot(self, snap, sc_hp, snap.mtp_ready and self.mtp != null and entry.mtp_pos == snap.mtp_pos);
     bumpKvGen(self);
     self.kv_archive_seq +%= 1;
     entry.last_used_seq = self.kv_archive_seq;
     self.poisoned = false;
 
-    var ts1: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts1);
-    const t1_ns: u64 = @as(u64, @intCast(ts1.sec)) * 1_000_000_000 + @as(u64, @intCast(ts1.nsec));
     return .{
         .cached_tokens = snap.tokens.len,
         .backend = .host,
-        .elapsed_ns = t1_ns -| t0_ns,
+        .elapsed_ns = nowNs() -| t0_ns,
     };
 }
 
-pub fn cloneArchiveSnapshotForLive(self: *const Qwen4Amd, slot: usize, allocator: std.mem.Allocator) !qwen4_nv.Qwen4Nv.ClonedLiveSnap {
+pub fn cloneArchiveSnapshotForLive(self: *const Qwen4Amd, slot: usize, allocator: std.mem.Allocator) !kv_archive.Qwen4ClonedLiveSnap {
     if (slot >= self.kv_archive_slots) return error.InvalidSnapshot;
     const entry = &(self.kv_archive[slot] orelse return error.InvalidSnapshot);
     var c = try entry.snap.clone(allocator);

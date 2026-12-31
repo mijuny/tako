@@ -67,13 +67,9 @@ pub const MAX_UNIFORM_RECORD_HALFS: u32 = 64;
 pub const MAX_GPU_VA_BITS: u6 = 40;
 pub const MAX_GPU_VA_MASK: u64 = (@as(u64, 1) << MAX_GPU_VA_BITS) - 1;
 
-// Conservative G13X CDM barrier bitmasks (from Mesa Borealis libagx_dgc.h)
+// Conservative G13X CDM barrier bitmask (from Mesa Borealis libagx_dgc.h)
 // G13X golden barrier: unk_{0,1,2,4,5,6,8} | usc_cache_inval (bit 3) = 0x17f
 pub const CDM_BARRIER_MASK_G13X: u32 = 0x0000_017f;
-// Full sink barrier: bits 0..19 = 0xfffff (used on non-G13X or sparse fallback)
-pub const CDM_BARRIER_MASK_FULL: u32 = 0x000f_ffff;
-// Minimal USC cache invalidate only: bit 3 = 0x008
-pub const CDM_BARRIER_MASK_USC: u32 = 0x0000_0008;
 
 pub const CdmError = error{
     BufferTooSmall,
@@ -86,7 +82,6 @@ pub const CdmError = error{
     InvalidWorkgroupSize,
     InvalidGridSize,
     GridOverflow,
-    GridExceedsBufferBounds,
     InvalidBlockType,
     InvalidCdmMode,
     MissingTerminate,
@@ -162,23 +157,8 @@ pub fn packCdmLaunchWord1(usc_pipeline_offset: u32) CdmError!u32 {
     return usc_pipeline_offset;
 }
 
-pub fn packCdmBarrier(mask: u32) CdmError!u32 {
-    if (mask != CDM_BARRIER_MASK_G13X and mask != CDM_BARRIER_MASK_FULL and mask != CDM_BARRIER_MASK_USC) {
-        return CdmError.UnverifiedBarrierMask;
-    }
-    return mask | (@as(u32, @intFromEnum(CdmBlockType.barrier)) << 29);
-}
-
 pub fn packCdmBarrierG13X() u32 {
     return CDM_BARRIER_MASK_G13X | (@as(u32, @intFromEnum(CdmBlockType.barrier)) << 29);
-}
-
-pub fn packCdmBarrierFull() u32 {
-    return CDM_BARRIER_MASK_FULL | (@as(u32, @intFromEnum(CdmBlockType.barrier)) << 29);
-}
-
-pub fn packCdmBarrierUsc() u32 {
-    return CDM_BARRIER_MASK_USC | (@as(u32, @intFromEnum(CdmBlockType.barrier)) << 29);
 }
 
 pub fn packCdmStreamTerminate() [2]u32 {
@@ -186,25 +166,6 @@ pub fn packCdmStreamTerminate() [2]u32 {
         @as(u32, @intFromEnum(CdmBlockType.stream_terminate)) << 29,
         0,
     };
-}
-
-pub fn packCdmStreamLink(target_va: u64, with_return: bool) CdmError![2]u32 {
-    if (target_va > MAX_GPU_VA_MASK) return CdmError.OutOfBounds;
-    if ((target_va & 3) != 0) return CdmError.MisalignedAddress;
-    const hi: u32 = @intCast((target_va >> 32) & 0xff);
-    const lo: u32 = @truncate(target_va);
-    const w0: u32 = hi |
-        (@as(u32, @intFromBool(with_return)) << 28) |
-        (@as(u32, @intFromEnum(CdmBlockType.stream_link)) << 29);
-    return .{ w0, lo };
-}
-
-pub fn packCdmIndirect(gpu_va: u64) CdmError![2]u32 {
-    if (gpu_va > MAX_GPU_VA_MASK) return CdmError.OutOfBounds;
-    if ((gpu_va & 3) != 0) return CdmError.MisalignedAddress;
-    const hi: u32 = @intCast((gpu_va >> 32) & 0xff);
-    const lo: u32 = @truncate(gpu_va);
-    return .{ hi, lo };
 }
 
 // ---------------------------------------------------------------------------
@@ -377,10 +338,6 @@ pub const CdmBuilder = struct {
         return .{ .words = words };
     }
 
-    pub fn writtenWords(self: *const CdmBuilder) []const u32 {
-        return self.words[0..self.pos];
-    }
-
     pub fn writtenBytes(self: *const CdmBuilder) []const u8 {
         return std.mem.sliceAsBytes(self.words[0..self.pos]);
     }
@@ -418,14 +375,6 @@ pub const CdmBuilder = struct {
 
     pub fn emitBarrierG13X(self: *CdmBuilder) CdmError!void {
         try self.pushWord(packCdmBarrierG13X());
-    }
-
-    pub fn emitBarrierFull(self: *CdmBuilder) CdmError!void {
-        try self.pushWord(packCdmBarrierFull());
-    }
-
-    pub fn emitBarrierUsc(self: *CdmBuilder) CdmError!void {
-        try self.pushWord(packCdmBarrierUsc());
     }
 
     pub fn emitTerminate(self: *CdmBuilder) CdmError!void {
@@ -488,10 +437,6 @@ pub const UscKernelContract = struct {
 ///   - valid 40-bit 4B-aligned uniform VAs (entire `2 * size_halfs` span checked)
 ///   - `USC_SHADER` and optional `USC_PRESHADER` offsets strictly inside `bounds.code_start..code_end`
 ///   - exact termination with `USC_PRESHADER` or `USC_NO_PRESHADER` (no trailing garbage)
-pub fn validateUscPipeline(usc_bytes: []const u8, bounds: UscBounds) CdmError!UscValidationSummary {
-    return validateUscPipelineWithSpans(usc_bytes, bounds, &.{});
-}
-
 pub fn validateUscPipelineWithSpans(
     usc_bytes: []const u8,
     bounds: UscBounds,
@@ -657,32 +602,6 @@ pub fn computeDirectGlobalThreads(grid_groups: [3]u32, wg: [3]u32) CdmError![3]u
     return .{ gx, gy, gz };
 }
 
-/// Static grid-bounds check to prevent `DRM_ASAHI_FEATURE_SOFT_FAULTS` from silently hiding OOB
-/// shader loads/stores. Verifies that a 1D/3D dispatch of `grid_groups * wg` threads accessing
-/// `elems_per_thread` elements of size `elem_bytes` never exceeds `buffer_bytes` (or that the
-/// kernel's explicit `n_elems` bound fits within `buffer_bytes`).
-pub fn validateGridBounds(
-    grid_groups: [3]u32,
-    wg: [3]u32,
-    elems_per_thread: u32,
-    elem_bytes: u64,
-    buffer_bytes: u64,
-    kernel_bounds_checked_elems: ?u64,
-) CdmError!void {
-    const g = try computeDirectGlobalThreads(grid_groups, wg);
-    if (elems_per_thread == 0 or elem_bytes == 0) return CdmError.OutOfBounds;
-    if (kernel_bounds_checked_elems) |n_elems| {
-        const req = std.math.mul(u64, n_elems, elem_bytes) catch return CdmError.GridOverflow;
-        if (req > buffer_bytes) return CdmError.GridExceedsBufferBounds;
-        return;
-    }
-    const xy = std.math.mul(u64, g[0], g[1]) catch return CdmError.GridOverflow;
-    const threads = std.math.mul(u64, xy, g[2]) catch return CdmError.GridOverflow;
-    const total_elems = std.math.mul(u64, threads, elems_per_thread) catch return CdmError.GridOverflow;
-    const total_bytes = std.math.mul(u64, total_elems, elem_bytes) catch return CdmError.GridOverflow;
-    if (total_bytes > buffer_bytes) return CdmError.GridExceedsBufferBounds;
-}
-
 pub const CdmValidationSummary = struct {
     launches: u32 = 0,
     barriers: u32 = 0,
@@ -698,14 +617,10 @@ pub const CdmValidateOpts = struct {
     valid_pipeline_offsets: ?[]const u32 = null,
 };
 
-/// Offline CDM stream validator (Gate 1 strict defaults): walks every block in `cdm_bytes`
-/// and verifies alignment, valid block opcodes, direct launches, verified G13X/full/USC
+/// Offline CDM stream validator: walks every block in `cdm_bytes`
+/// and verifies alignment, valid block opcodes, direct launches, verified G13X
 /// barrier masks, 64B USC pipeline alignment & exact pipeline allow-list membership, and
 /// clean final `CDM_STREAM_TERMINATE` at exact end-of-stream.
-pub fn validateCdmStream(cdm_bytes: []const u8, usc_bounds: UscBounds) CdmError!CdmValidationSummary {
-    return validateCdmStreamOpts(cdm_bytes, usc_bounds, .{});
-}
-
 pub fn validateCdmStreamOpts(
     cdm_bytes: []const u8,
     usc_bounds: UscBounds,
@@ -796,7 +711,7 @@ pub fn validateCdmStreamOpts(
             },
             .barrier => {
                 const mask = w0 & 0x1fff_ffff;
-                if (mask != CDM_BARRIER_MASK_G13X and mask != CDM_BARRIER_MASK_FULL and mask != CDM_BARRIER_MASK_USC) {
+                if (mask != CDM_BARRIER_MASK_G13X) {
                     return CdmError.UnverifiedBarrierMask;
                 }
                 summary.barriers += 1;
@@ -867,21 +782,13 @@ test "CDM and USC encoders match Mesa Borealis agx_pack.h golden bytes bit-for-b
     const w1 = try packCdmLaunchWord1(0x123400);
     try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x34, 0x12, 0x00 }, std.mem.asBytes(&w1));
 
-    // CDM barriers
+    // CDM barrier
     const b_g13x = packCdmBarrierG13X();
     try std.testing.expectEqualSlices(u8, &.{ 0x7f, 0x01, 0x00, 0x60 }, std.mem.asBytes(&b_g13x));
-    const b_full = packCdmBarrierFull();
-    try std.testing.expectEqualSlices(u8, &.{ 0xff, 0xff, 0x0f, 0x60 }, std.mem.asBytes(&b_full));
-    const b_usc = packCdmBarrierUsc();
-    try std.testing.expectEqualSlices(u8, &.{ 0x08, 0x00, 0x00, 0x60 }, std.mem.asBytes(&b_usc));
 
     // CDM_STREAM_TERMINATE
     const term = packCdmStreamTerminate();
     try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00 }, std.mem.asBytes(&term));
-
-    // CDM_STREAM_LINK(0x1234567890, ret=0)
-    const lnk = try packCdmStreamLink(0x12_3456_7890, false);
-    try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x00, 0x00, 0x20, 0x90, 0x78, 0x56, 0x34 }, std.mem.asBytes(&lnk));
 
     // USC_UNIFORM(start=4, size=16, buf=0x1234567890): verifies bit 24..25 overlap with 4B-aligned VA!
     try std.testing.expectEqualSlices(
@@ -977,7 +884,7 @@ test "Offline CDM and USC validators accept valid replay chains and reject unsaf
     try ub_nosh.emitShaderCompute(0x4000);
     try ub_nosh.emitRegistersCompute(32);
     try ub_nosh.emitNoPreshader();
-    try std.testing.expectError(CdmError.MissingSharedRecord, validateUscPipeline(ub_nosh.written(), usc_bounds));
+    try std.testing.expectError(CdmError.MissingSharedRecord, validateUscPipelineWithSpans(ub_nosh.written(), usc_bounds, &.{}));
 
     // Verify encodeToGroups overflow safety
     try std.testing.expectError(CdmError.OutOfBounds, encodeToGroups(std.math.maxInt(u32), 64, 3));
@@ -996,8 +903,8 @@ test "Offline CDM and USC validators accept valid replay chains and reject unsaf
         CdmError.UnknownPipelineOffset,
         validateCdmStreamOpts(cb_s.writtenBytes(), usc_bounds, .{ .valid_pipeline_offsets = &bad_allow }),
     );
-    const link_only = try packCdmStreamLink(0x2_0000_0000, false);
-    try std.testing.expectError(CdmError.IndirectOrLinkNotAllowed, validateCdmStream(std.mem.asBytes(&link_only), usc_bounds));
+    const link_only = [2]u32{ (@as(u32, @intFromEnum(CdmBlockType.stream_link)) << 29) | 0x2, 0 };
+    try std.testing.expectError(CdmError.IndirectOrLinkNotAllowed, validateCdmStreamOpts(std.mem.asBytes(&link_only), usc_bounds, .{}));
 
     // Reject nonzero spill_size at pack time AND at raw validation time
     try std.testing.expectError(CdmError.NonZeroSpillSize, packUscRegistersCompute(48, 1));
@@ -1007,7 +914,7 @@ test "Offline CDM and USC validators accept valid replay chains and reject unsaf
     const reg_off: usize = 26;
     const reg_w = std.mem.readInt(u32, bad_usc[reg_off..][0..4], .little) | (1 << 18);
     std.mem.writeInt(u32, bad_usc[reg_off..][0..4], reg_w, .little);
-    try std.testing.expectError(CdmError.NonZeroSpillSize, validateUscPipeline(bad_usc[0..ub.pos], usc_bounds));
+    try std.testing.expectError(CdmError.NonZeroSpillSize, validateUscPipelineWithSpans(bad_usc[0..ub.pos], usc_bounds, &.{}));
 
     // Reject shader code outside mapped USC executable bounds
     var oob_usc_mem: [64]u8 = undefined;
@@ -1016,7 +923,7 @@ test "Offline CDM and USC validators accept valid replay chains and reject unsaf
     try ub_oob.emitShaderCompute(0x99000); // > code_end
     try ub_oob.emitRegistersCompute(32);
     try ub_oob.emitNoPreshader();
-    try std.testing.expectError(CdmError.CodeOutOfBounds, validateUscPipeline(ub_oob.written(), usc_bounds));
+    try std.testing.expectError(CdmError.CodeOutOfBounds, validateUscPipelineWithSpans(ub_oob.written(), usc_bounds, &.{}));
 
     // Build a valid 2-dispatch + 1-barrier CDM stream
     var cdm_words: [32]u32 = undefined;
@@ -1026,30 +933,22 @@ test "Offline CDM and USC validators accept valid replay chains and reject unsaf
     try cb.emitDirectLaunch(.{ .uniform_register_count = 16 }, 0x20040, .{ 1, 1, 1 }, .{ 32, 1, 1 });
     try cb.emitTerminate();
 
-    const csum = try validateCdmStream(cb.writtenBytes(), usc_bounds);
+    const csum = try validateCdmStreamOpts(cb.writtenBytes(), usc_bounds, .{});
     try std.testing.expectEqual(@as(u32, 2), csum.launches);
     try std.testing.expectEqual(@as(u32, 1), csum.barriers);
 
     // Reject missing terminate (drop last 2 words)
     try std.testing.expectError(
         CdmError.MissingTerminate,
-        validateCdmStream(std.mem.sliceAsBytes(cdm_words[0 .. cb.pos - 2]), usc_bounds),
+        validateCdmStreamOpts(std.mem.sliceAsBytes(cdm_words[0 .. cb.pos - 2]), usc_bounds, .{}),
     );
 
     // Reject misaligned USC pipeline pointer
     try std.testing.expectError(CdmError.MisalignedAddress, packCdmLaunchWord1(0x20004));
 
-    // Static grid-bounds check (SOFT_FAULTS silent-OOB guard)
-    try validateGridBounds(.{ 16, 1, 1 }, .{ 32, 1, 1 }, 1, 4, 16 * 32 * 4, null);
-    try std.testing.expectError(
-        CdmError.GridExceedsBufferBounds,
-        validateGridBounds(.{ 16, 1, 1 }, .{ 32, 1, 1 }, 1, 4, 16 * 32 * 4 - 4, null),
-    );
-    // Bounds-checked kernel with explicit n_elems passes even when grid rounds up
-    try validateGridBounds(.{ 16, 1, 1 }, .{ 32, 1, 1 }, 1, 4, 500 * 4, 500);
     // Reject >1024 threads/workgroup
     try std.testing.expectError(
         CdmError.InvalidWorkgroupSize,
-        validateGridBounds(.{ 1, 1, 1 }, .{ 64, 32, 1 }, 1, 4, 1 << 20, null),
+        computeDirectGlobalThreads(.{ 1, 1, 1 }, .{ 64, 32, 1 }),
     );
 }

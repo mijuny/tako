@@ -2,54 +2,54 @@
 
 const std = @import("std");
 const agx_replay = @import("../../hal/apple/replay.zig");
-const m5_abi = @import("../../kernels/apple/mistral5_abi.zig");
+const m5_glsl = @import("../../kernels/glsl/mistral5_abi.zig");
 const mw = @import("m5_weights.zig");
+const m5_sw = @import("../paged_kv/m5_weights.zig");
 const m5_mod = @import("../mistral5_agx.zig");
 
 const Mistral5Agx = m5_mod.Mistral5Agx;
 const LayerOpenNorm = m5_mod.LayerOpenNorm;
-const DenseLinear = mw.DenseLinear;
-const WideReadCoeff = mw.WideReadCoeff;
-const WideWriteCoeff = mw.WideWriteCoeff;
-const GdpWeights = mw.GdpWeights;
-const MqaWeights = mw.MqaWeights;
+const DenseLinear = m5_sw.DenseLinear;
+const WideReadCoeff = m5_sw.WideReadCoeff;
+const WideWriteCoeff = m5_sw.WideWriteCoeff;
+const GdpWeights = m5_sw.GdpWeights;
+const MqaWeights = m5_sw.MqaWeights;
 const MtpWeights = mw.MtpWeights;
-const LayerWeights = mw.LayerWeights;
-const GdpCachePtrs = mw.GdpCachePtrs;
-const MqaCachePtrs = mw.MqaCachePtrs;
+const LayerWeights = m5_sw.LayerWeights;
+const GdpCachePtrs = m5_sw.GdpCachePtrs;
+const MqaCachePtrs = m5_sw.MqaCachePtrs;
 
-const DIM = mw.DIM;
-const NUM_STREAMS = mw.NUM_STREAMS;
-const VOCAB = mw.VOCAB;
-const NORM_EPS = mw.NORM_EPS;
-const GDP_NH = mw.GDP_NH;
-const GDP_Q_DIM = mw.GDP_Q_DIM;
-const GDP_K_DIM = mw.GDP_K_DIM;
-const GDP_V_DIM = mw.GDP_V_DIM;
-const GDP_O_DIM = mw.GDP_O_DIM;
-const GDP_BETA_DIM = mw.GDP_BETA_DIM;
-const MQA_Q_DIM = mw.MQA_Q_DIM;
-const MQA_KV_DIM = mw.MQA_KV_DIM;
-const MQA_SCALE = mw.MQA_SCALE;
-const DSA_NH = mw.DSA_NH;
-const DSA_HD = mw.DSA_HD;
-const DSA_Q_DIM = mw.DSA_Q_DIM;
-const DSA_TOPK = mw.DSA_TOPK;
-const DSA_EPS = mw.DSA_EPS;
-const DENSE_FFN_INTER = mw.DENSE_FFN_INTER;
-const MOE_NUM_EXPERTS = mw.MOE_NUM_EXPERTS;
-const MOE_TOP_K = mw.MOE_TOP_K;
-const MOE_LATENT = mw.MOE_LATENT;
-const MOE_INTER = mw.MOE_INTER;
-const MOE_SHARED_INTER = mw.MOE_SHARED_INTER;
-const MOE_ROUTED_SCALE = mw.MOE_ROUTED_SCALE;
-const MAX_MOE_TILES = mw.MAX_MOE_TILES;
-const GDP_SPLIT_Y = mw.GDP_SPLIT_Y;
-const DSA_STRIPE = mw.DSA_STRIPE;
-const MAX_CANDS = mw.MAX_CANDS;
-const MAX_RESCORE = mw.MAX_RESCORE;
-const SDPA_SPLITS = mw.SDPA_SPLITS;
-const DSA_TOPK_TMP_SLOT_U32 = mw.DSA_TOPK_TMP_SLOT_U32;
+const DIM = m5_sw.DIM;
+const NUM_STREAMS = m5_sw.NUM_STREAMS;
+const VOCAB = m5_sw.VOCAB;
+const NORM_EPS = m5_sw.NORM_EPS;
+const GDP_NH = m5_sw.GDP_NH;
+const GDP_Q_DIM = m5_sw.GDP_Q_DIM;
+const GDP_K_DIM = m5_sw.GDP_K_DIM;
+const GDP_V_DIM = m5_sw.GDP_V_DIM;
+const GDP_O_DIM = m5_sw.GDP_O_DIM;
+const GDP_BETA_DIM = m5_sw.GDP_BETA_DIM;
+const MQA_Q_DIM = m5_sw.MQA_Q_DIM;
+const MQA_KV_DIM = m5_sw.MQA_KV_DIM;
+const MQA_SCALE = m5_sw.MQA_SCALE;
+const DSA_NH = m5_sw.DSA_NH;
+const DSA_HD = m5_sw.DSA_HD;
+const DSA_Q_DIM = m5_sw.DSA_Q_DIM;
+const DSA_TOPK = m5_sw.DSA_TOPK;
+const DSA_EPS = m5_sw.DSA_EPS;
+const DENSE_FFN_INTER = m5_sw.DENSE_FFN_INTER;
+const MOE_NUM_EXPERTS = m5_sw.MOE_NUM_EXPERTS;
+const MOE_TOP_K = m5_sw.MOE_TOP_K;
+const MOE_LATENT = m5_sw.MOE_LATENT;
+const MOE_INTER = m5_sw.MOE_INTER;
+const MOE_SHARED_INTER = m5_sw.MOE_SHARED_INTER;
+const MOE_ROUTED_SCALE = m5_sw.MOE_ROUTED_SCALE;
+const MAX_MOE_TILES = m5_sw.MAX_MOE_TILES;
+const GDP_SPLIT_Y = m5_sw.GDP_SPLIT_Y;
+const DSA_STRIPE = m5_sw.DSA_STRIPE;
+const MAX_CANDS = m5_sw.MAX_CANDS;
+const MAX_RESCORE = m5_sw.MAX_RESCORE;
+const SDPA_SPLITS = m5_sw.SDPA_SPLITS;
 
 pub fn emitLinear(
     self: *const Mistral5Agx,
@@ -66,7 +66,7 @@ pub fn emitLinear(
 ) !void {
     const b = self.bar(barrier_after);
     if (w.scale_addr != 0) {
-        const a: m5_abi.Fp8MatmulArgs = .{ .x_addr = x_va, .w_addr = w.addr, .s_addr = w.scale_addr, .y_addr = y_va, .extra_addr = extra_va, .M = M, .K = K, .S = S, .out_mode = out_mode };
+        const a: m5_glsl.Fp8MatmulArgs = .{ .x_addr = x_va, .w_addr = w.addr, .s_addr = w.scale_addr, .y_addr = y_va, .extra_addr = extra_va, .M = M, .K = K, .S = S, .out_mode = out_mode };
         if ((S >= 448 and S < 768 and M >= 1536 and M <= 3072) or (S >= 768 and M >= 9216)) {
             try g.add(self.kernels.fp8_gemm_64x128, .{ (M + 63) / 64, (S + 127) / 128, 1 }, a, b);
         } else if (S >= 64) {
@@ -81,7 +81,7 @@ pub fn emitLinear(
             try g.add(self.kernels.fp8_gemv, .{ (M + 3) / 4, S, 1 }, a, b);
         }
     } else {
-        const a: m5_abi.Bf16MatmulArgs = .{ .x_addr = x_va, .w_addr = w.addr, .y_addr = y_va, .extra_addr = extra_va, .M = M, .K = K, .S = S, .out_mode = out_mode };
+        const a: m5_glsl.Bf16MatmulArgs = .{ .x_addr = x_va, .w_addr = w.addr, .y_addr = y_va, .extra_addr = extra_va, .M = M, .K = K, .S = S, .out_mode = out_mode };
         if (S >= 8) {
             try g.add(self.kernels.bf16_gemm, .{ (M + 63) / 64, (S + 31) / 32, 1 }, a, b);
         } else if (S >= 2 and S <= 4) {
@@ -96,7 +96,7 @@ pub fn emitDsaScoreAndTopk(self: *const Mistral5Agx, g: *agx_replay.AgxReplayGra
     var q0: u32 = 0;
     while (q0 < S) : (q0 += DSA_STRIPE) {
         const chunk_s: u32 = @min(DSA_STRIPE, S - q0);
-        const sc: m5_abi.DsaScoreArgs = .{
+        const sc: m5_glsl.DsaScoreArgs = .{
             .q_idx_addr = self.dAddr(self.sl.dsa_q) + @as(u64, q0) * DSA_Q_DIM * 2,
             .k_idx_cache = k_idx_va,
             .w_idx_addr = self.dAddr(self.sl.dsa_w) + @as(u64, q0) * DSA_NH * 4,
@@ -111,7 +111,7 @@ pub fn emitDsaScoreAndTopk(self: *const Mistral5Agx, g: *agx_replay.AgxReplayGra
 
         const topk_dst = self.dAddr(self.sl.dsa_topk) + @as(u64, q0) * DSA_TOPK * 4;
         if (S <= 4) {
-            var a: m5_abi.DsaTopkArgs = .{
+            var a: m5_glsl.DsaTopkArgs = .{
                 .scores_addr = self.dAddr(self.sl.dsa_scores),
                 .topk_addr = topk_dst,
                 .pos_addr = pos_va,
@@ -193,7 +193,7 @@ pub fn emitGdpPrefillBody(
     }, .g13x);
 
     const use_split = (gc_k1 == null and gc_k2 == null and gc_k3 == null);
-    const da: m5_abi.GdpDeltaH3Args = .{
+    const da: m5_glsl.GdpDeltaH3Args = .{
         .q_addr = self.dAddr(self.sl.q_conv),
         .k_addr = self.dAddr(self.sl.k_conv),
         .v_addr = self.dAddr(self.sl.v_conv),
@@ -492,7 +492,7 @@ pub fn recordForwardGraph(
 
             const ffn_open: LayerOpenNorm = .{ .norm1_w = lw.ffn_norm, .out1 = self.dAddr(self.sl.x_norm), .r1 = lw.ffn_read };
             if (S <= 4) {
-                var sdpa: m5_abi.SparseMqaSdpaArgs = .{
+                var sdpa: m5_glsl.SparseMqaSdpaArgs = .{
                     .q_addr = self.dAddr(self.sl.q_buf),
                     .k_cache_addr = ac.k_va,
                     .v_cache_addr = ac.v_va,
@@ -622,7 +622,7 @@ pub fn recordForwardGraph(
     if (self.usesTwoStageLmHead(num_logits) and !force_full_lm) {
         const ovf_va = self.ioAddr(self.io_layout.lm_overflow);
         const delta_va = self.ioAddr(self.io_layout.cand_delta);
-        var csf: m5_abi.LmCsFilterArgs = .{
+        var csf: m5_glsl.LmCsFilterArgs = .{
             .x_addr = self.dAddr(self.sl.x_norm),
             .x_save_addr = self.dAddr(self.sl.lm_x_save),
             .logits_fp8_addr = self.logits_buf.gpu_va,
@@ -648,7 +648,7 @@ pub fn recordForwardGraph(
         csf.phase = 3;
         try g.add(self.kernels.lm_cs_filter, .{ 256, num_logits, 1 }, csf, .g13x);
 
-        var rsc: m5_abi.LmBf16RescoreArgs = .{
+        var rsc: m5_glsl.LmBf16RescoreArgs = .{
             .x_addr = self.dAddr(self.sl.x_norm),
             .w_addr = self.output_weight.addr,
             .rescore_cnt_addr = self.dAddr(self.sl.lm_rescore_cnt),
@@ -677,7 +677,7 @@ pub fn recordForwardGraph(
             const slot_logits_va = self.logits_buf.gpu_va + @as(u64, slot) * VOCAB * 4;
             const slot_val_va = self.ioAddr(self.io_layout.out_val) + @as(u64, slot) * 4;
             const slot_cnt_va = self.ioAddr(self.io_layout.cand_cnt) + @as(u64, slot) * 4;
-            var am: m5_abi.ArgmaxF32Args = .{
+            var am: m5_glsl.ArgmaxF32Args = .{
                 .logits_f32 = slot_logits_va,
                 .part_val_addr = self.dAddr(self.sl.argmax_part_v),
                 .part_idx_addr = self.dAddr(self.sl.argmax_part_i),
@@ -766,7 +766,7 @@ pub fn recordMtpCoreAt(
 
     const routed_va = if (interleave_mtp) self.dAddr(self.sl.dec_routed_out) else self.dAddr(self.sl.routed_out);
     if (interleave_mtp) {
-        var sdpa: m5_abi.SparseMqaSdpaArgs = .{
+        var sdpa: m5_glsl.SparseMqaSdpaArgs = .{
             .q_addr = self.dAddr(self.sl.q_buf),
             .k_cache_addr = ac.k_va,
             .v_cache_addr = ac.v_va,
@@ -823,7 +823,7 @@ pub fn recordMtpCoreAt(
     try g.add(self.kernels.wide_write, .{ 1, 1, 1 }, .{ .streams_addr = self.dAddr(self.sl.mtp_x) + last_off, .update1_addr = self.dAddr(self.sl.sh_out), .update2_addr = routed_va, .dim = DIM, .mode = 1 }, .g13x);
     try g.add(self.kernels.wide_read_norm, .{ 1, 1, 1 }, .{ .streams_addr = self.dAddr(self.sl.mtp_x) + last_off, .norm1_w_addr = mtp.final_norm, .out1_addr = self.dAddr(self.sl.x_norm), .eps = NORM_EPS, .dim = DIM, .num_streams = 1 }, .g13x);
     try self.emitLinear(g, self.dAddr(self.sl.x_norm), mtp.draft_output_weight, mtp.logits_buf.gpu_va, 0, VOCAB, DIM, 1, 2, true);
-    var am: m5_abi.ArgmaxF32Args = .{
+    var am: m5_glsl.ArgmaxF32Args = .{
         .logits_f32 = mtp.logits_buf.gpu_va,
         .part_val_addr = self.dAddr(self.sl.argmax_part_v),
         .part_idx_addr = self.dAddr(self.sl.argmax_part_i),

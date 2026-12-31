@@ -1,0 +1,93 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "../../glsl/qwen4/q4_common.glsl"
+
+// Pure-BDA Intel Xe3 Native SIMD16 S=2 Weight-Sharing Hyper-Connection Up-Proj + Sigmoid * Normed + Mean4!
+// - 8 rows/WG (8 subgroups x 16 lanes = 128 threads), requiredSubgroupSize = 16.
+// - 128-bit Uvec4BufRO weight loads (256B burst = entire 256-dim row!) shared across s0 & s1!
+// Dispatch: (ceil(dim / 8), S / 2, 1) = (256, S / 2, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t a_addr;      // down_act bf16[S, 256]
+    uint64_t b_addr;      // up_w u32[8192, 64]
+    uint64_t c_addr;      // up_s bf16[8192, 4]
+    uint64_t d_addr;      // up_b bf16[8192, 4]
+    uint64_t e_addr;      // normed bf16[S, 8192]
+    uint64_t f_addr;      // mixed bf16[S, 2048]
+    uint dim;             // 2048
+    uint lowrank;         // 256
+    float eps;
+    uint mode;
+} p;
+
+float sum_v4(uvec4 v) {
+    return (uintBitsToFloat((v.x & 0xFFFFu) << 16u) + uintBitsToFloat(v.x & 0xFFFF0000u)
+          + uintBitsToFloat((v.y & 0xFFFFu) << 16u) + uintBitsToFloat(v.y & 0xFFFF0000u))
+         + (uintBitsToFloat((v.z & 0xFFFFu) << 16u) + uintBitsToFloat(v.z & 0xFFFF0000u)
+          + uintBitsToFloat((v.w & 0xFFFFu) << 16u) + uintBitsToFloat(v.w & 0xFFFF0000u));
+}
+
+float dot_v4(uvec4 v, uint wlo, uint whi) {
+    return (uintBitsToFloat((v.x & 0xFFFFu) << 16u) * float((wlo >>  0u) & 0xFFu)
+          + uintBitsToFloat(v.x & 0xFFFF0000u)      * float((wlo >>  8u) & 0xFFu)
+          + uintBitsToFloat((v.y & 0xFFFFu) << 16u) * float((wlo >> 16u) & 0xFFu)
+          + uintBitsToFloat(v.y & 0xFFFF0000u)      * float((wlo >> 24u) & 0xFFu))
+         + (uintBitsToFloat((v.z & 0xFFFFu) << 16u) * float((whi >>  0u) & 0xFFu)
+          + uintBitsToFloat(v.z & 0xFFFF0000u)      * float((whi >>  8u) & 0xFFu)
+          + uintBitsToFloat((v.w & 0xFFFFu) << 16u) * float((whi >> 16u) & 0xFFu)
+          + uintBitsToFloat(v.w & 0xFFFF0000u)      * float((whi >> 24u) & 0xFFu));
+}
+
+void main() {
+    uint d = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (d >= p.dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint s0 = gl_WorkGroupID.y * 2u;
+    uint s1 = s0 + 1u;
+
+    Uvec4BufRO da_v4 = Uvec4BufRO(p.a_addr);
+    uvec4 xa0 = da_v4.v[s0 * 32u + lane * 2u + 0u];
+    uvec4 xa1 = da_v4.v[s0 * 32u + lane * 2u + 1u];
+    uvec4 xb0 = da_v4.v[s1 * 32u + lane * 2u + 0u];
+    uvec4 xb1 = da_v4.v[s1 * 32u + lane * 2u + 1u];
+    float asum = sum_v4(xa0) + sum_v4(xa1);
+    float bsum = sum_v4(xb0) + sum_v4(xb1);
+
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.b_addr);
+    U16BufRO s_buf = U16BufRO(p.c_addr);
+    U16BufRO b_buf = U16BufRO(p.d_addr);
+    U16BufRO norm_buf = U16BufRO(p.e_addr);
+    uint g = lane >> 2u;
+
+    float mixed_acc0 = 0.0;
+    float mixed_acc1 = 0.0;
+    for (uint c = 0u; c < 4u; ++c) {
+        uint row = c * p.dim + d;
+        uvec4 ww = w_v4.v[row * 16u + lane];
+        float sc = bf16_to_f32(s_buf.v[row * 4u + g]);
+        float bi = bf16_to_f32(b_buf.v[row * 4u + g]);
+
+        float dot0 = dot_v4(xa0, ww.x, ww.y) + dot_v4(xa1, ww.z, ww.w);
+        float dot1 = dot_v4(xb0, ww.x, ww.y) + dot_v4(xb1, ww.z, ww.w);
+
+        float u_val0 = subgroupAdd(fma(dot0, sc, asum * bi));
+        float u_val1 = subgroupAdd(fma(dot1, sc, bsum * bi));
+        if (lane == 0u) {
+            float u_bf0 = bf16_to_f32(f32_to_bf16(u_val0));
+            float sig_u0 = 1.0 / (1.0 + exp(-u_bf0));
+            float n_val0 = bf16_to_f32(norm_buf.v[s0 * (4u * p.dim) + row]);
+            mixed_acc0 = fma(sig_u0, n_val0, mixed_acc0);
+
+            float u_bf1 = bf16_to_f32(f32_to_bf16(u_val1));
+            float sig_u1 = 1.0 / (1.0 + exp(-u_bf1));
+            float n_val1 = bf16_to_f32(norm_buf.v[s1 * (4u * p.dim) + row]);
+            mixed_acc1 = fma(sig_u1, n_val1, mixed_acc1);
+        }
+    }
+    if (lane == 0u) {
+        U16BufWO out_b = U16BufWO(p.f_addr);
+        out_b.v[s0 * p.dim + d] = f32_to_bf16(mixed_acc0 * 0.25);
+        out_b.v[s1 * p.dim + d] = f32_to_bf16(mixed_acc1 * 0.25);
+    }
+}

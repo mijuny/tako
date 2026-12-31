@@ -1,4 +1,4 @@
-//! `.agxbin` (`AGX0`) AOT Apple AGX shader bundle format, parser, encoder, and
+//! `.agxbin` (`AGX0`) AOT Apple AGX shader bundle format, parser, and
 //! hard safety validator.
 //!
 //! Matches the single-blob layout emitted by Mesa Borealis `libasahi_compiler.a`:
@@ -125,15 +125,6 @@ pub const KernelEntry = extern struct {
         return self.name[0..end];
     }
 
-    pub fn setName(self: *KernelEntry, s: []const u8) AgxBinError!void {
-        if (s.len == 0 or s.len > MAX_KERNEL_NAME_LEN) return AgxBinError.InvalidKernelName;
-        for (s) |ch| {
-            if (ch == 0) return AgxBinError.InvalidKernelName;
-        }
-        @memset(&self.name, 0);
-        @memcpy(self.name[0..s.len], s);
-    }
-
     pub fn usesTxf(self: *const KernelEntry) bool {
         return (self.flags & FLAG_USES_TXF) != 0;
     }
@@ -145,10 +136,6 @@ pub const KernelEntry = extern struct {
     pub fn usesSamplerHeap(self: *const KernelEntry) bool {
         return (self.flags & FLAG_USES_SAMPLER_HEAP) != 0;
     }
-
-    pub fn hasRodata(self: *const KernelEntry) bool {
-        return self.rodata_size_16 > 0;
-    }
 };
 
 pub const KernelView = struct {
@@ -157,12 +144,6 @@ pub const KernelView = struct {
 
     pub fn name(self: *const KernelView) []const u8 {
         return self.entry.nameSlice();
-    }
-
-    pub fn rodataSlice(self: *const KernelView) []const u8 {
-        const ro_bytes: usize = @as(usize, self.entry.rodata_size_16) * 2;
-        if (ro_bytes == 0) return &.{};
-        return self.binary[self.entry.rodata_offset .. self.entry.rodata_offset + ro_bytes];
     }
 };
 
@@ -334,125 +315,11 @@ pub fn validateKernelEntry(e: *const KernelEntry, payload_size: u32) AgxBinError
     }
 }
 
-pub const CompileKeyMeta = struct {
-    chip: AgxChip,
-    needs_g13x_coherency: bool,
-    soft_fault: bool,
-};
-
-pub const KernelBuildSpec = struct {
-    name: []const u8,
-    binary: []const u8,
-    main_offset: u32 = 0,
-    has_preamble: bool = false,
-    preamble_offset: u32 = 0,
-    rodata_offset: u32 = 0,
-    rodata_size_16: u16 = 0,
-    rodata_base_uniform: u16 = 0,
-    workgroup_size: [3]u32 = .{ 32, 1, 1 },
-    local_size_bytes: u32 = 0,
-    nr_gprs: u16 = 32,
-    nr_preamble_gprs: u16 = 0,
-    push_count: u16 = 16,
-    arg_halfs: u16 = 0,
-    imageblock_stride: u16 = 0,
-    scratch_size: u32 = 0,
-    preamble_scratch_size: u32 = 0,
-    spills: u32 = 0,
-    texture_count: u16 = 0,
-    sampler_count: u16 = 0,
-    uses_txf: bool = false,
-    uses_sampler_heap: bool = false,
-};
-
-/// Serialize a validated `.agxbin` bundle into a caller-owned byte buffer.
-pub fn encodeBundle(
-    allocator: std.mem.Allocator,
-    key: CompileKeyMeta,
-    specs: []const KernelBuildSpec,
-) (AgxBinError || std.mem.Allocator.Error)![]u8 {
-    if (specs.len == 0 or specs.len > 4096) return AgxBinError.InvalidKernelCount;
-    if ((key.chip == .g13x) != key.needs_g13x_coherency) return AgxBinError.CoherencyFlagMismatch;
-
-    var entries = try allocator.alloc(KernelEntry, specs.len);
-    defer allocator.free(entries);
-
-    var payload: std.ArrayListUnmanaged(u8) = .empty;
-    defer payload.deinit(allocator);
-
-    for (specs, 0..) |s, i| {
-        var kflags: u16 = 0;
-        if (s.uses_txf) kflags |= KernelEntry.FLAG_USES_TXF;
-        if (s.has_preamble) kflags |= KernelEntry.FLAG_HAS_PREAMBLE;
-        if (s.uses_sampler_heap) kflags |= KernelEntry.FLAG_USES_SAMPLER_HEAP;
-
-        var e: KernelEntry = .{
-            .main_offset = s.main_offset,
-            .preamble_offset = s.preamble_offset,
-            .rodata_offset = s.rodata_offset,
-            .rodata_size_16 = s.rodata_size_16,
-            .rodata_base_uniform = s.rodata_base_uniform,
-            .workgroup_size = s.workgroup_size,
-            .local_size_bytes = s.local_size_bytes,
-            .nr_gprs = s.nr_gprs,
-            .nr_preamble_gprs = s.nr_preamble_gprs,
-            .push_count = s.push_count,
-            .arg_halfs = s.arg_halfs,
-            .flags = kflags,
-            .imageblock_stride = s.imageblock_stride,
-            .scratch_size = s.scratch_size,
-            .preamble_scratch_size = s.preamble_scratch_size,
-            .spills = s.spills,
-            .texture_count = s.texture_count,
-            .sampler_count = s.sampler_count,
-        };
-        try e.setName(s.name);
-
-        // Append 128B-aligned unified binary blob (matches Mesa USC upload alignment)
-        while ((payload.items.len & (cdm.USC_BINARY_ALIGN - 1)) != 0) try payload.append(allocator, 0);
-        e.binary_offset = @intCast(payload.items.len);
-        e.binary_size = @intCast(s.binary.len);
-        try payload.appendSlice(allocator, s.binary);
-
-        try validateKernelEntry(&e, @intCast(payload.items.len));
-        entries[i] = e;
-    }
-
-    const dir_end = @sizeOf(FileHeader) + specs.len * @sizeOf(KernelEntry);
-    const payload_offset = std.mem.alignForward(usize, dir_end, cdm.USC_BINARY_ALIGN);
-    const total_size = payload_offset + payload.items.len;
-
-    const out = try allocator.alloc(u8, total_size);
-    errdefer allocator.free(out);
-    @memset(out[0..payload_offset], 0);
-    @memcpy(out[@sizeOf(FileHeader)..dir_end], std.mem.sliceAsBytes(entries));
-    @memcpy(out[payload_offset..], payload.items);
-
-    var hdr_flags: u32 = 0;
-    if (key.needs_g13x_coherency) hdr_flags |= FLAG_G13X_COHERENCY;
-    if (key.soft_fault) hdr_flags |= FLAG_SOFT_FAULT;
-
-    const hdr: FileHeader = .{
-        .magic = MAGIC,
-        .version = VERSION,
-        .chip = @intFromEnum(key.chip),
-        .kernel_count = @intCast(specs.len),
-        .payload_offset = @intCast(payload_offset),
-        .payload_size = @intCast(payload.items.len),
-        .bundle_crc32 = std.hash.Crc32.hash(out[@sizeOf(FileHeader)..]),
-        .flags = hdr_flags,
-    };
-    @memcpy(out[0..@sizeOf(FileHeader)], std.mem.asBytes(&hdr));
-
-    _ = try AgxBundle.parseAndValidate(out, .{ .chip = key.chip, .has_soft_faults = key.soft_fault });
-    return out;
-}
-
 // ---------------------------------------------------------------------------
 // Offline Unit Tests
 // ---------------------------------------------------------------------------
 
-test "agxbin unified-blob encode, parse, compile-key matching, and hard assertions" {
+test "agxbin unified-blob parse, compile-key matching, and hard assertions" {
     const allocator = std.testing.allocator;
     // Simulate a realistic compiler blob: [4B rodata][4B preamble @ 4][6B main @ 8] = 14 bytes (even, not 4B mult!)
     const blob0 = [_]u8{
@@ -462,41 +329,63 @@ test "agxbin unified-blob encode, parse, compile-key matching, and hard assertio
     };
     const blob1 = [_]u8{ 0x88, 0x00, 0x00, 0x00, 0x88, 0x00 }; // 6-byte AGX shader
 
-    const key = CompileKeyMeta{
-        .chip = .g13x,
-        .needs_g13x_coherency = true,
-        .soft_fault = true,
-    };
-    const specs = [_]KernelBuildSpec{
-        .{
-            .name = "add_f32",
-            .binary = &blob0,
-            .main_offset = 8,
-            .has_preamble = true,
-            .preamble_offset = 4,
-            .rodata_offset = 0,
-            .rodata_size_16 = 2,
-            .rodata_base_uniform = 32,
-            .workgroup_size = .{ 32, 1, 1 },
-            .local_size_bytes = 0,
-            .nr_gprs = 24,
-            .nr_preamble_gprs = 8,
-            .push_count = 34,
-            .arg_halfs = 16,
-        },
-        .{
-            .name = "membw_read",
-            .binary = &blob1,
-            .main_offset = 0,
-            .workgroup_size = .{ 256, 1, 1 },
-            .local_size_bytes = 1024,
-            .nr_gprs = 32,
-            .push_count = 16,
-            .arg_halfs = 16,
-        },
-    };
+    const packTestBundle = struct {
+        fn build(alloc: std.mem.Allocator, entries_in: []const KernelEntry, blobs: []const []const u8) ![]u8 {
+            const dir_end = @sizeOf(FileHeader) + entries_in.len * @sizeOf(KernelEntry);
+            const payload_offset = std.mem.alignForward(usize, dir_end, cdm.USC_BINARY_ALIGN);
+            var payload_size: usize = 0;
+            for (blobs) |b| payload_size = std.mem.alignForward(usize, payload_size, cdm.USC_BINARY_ALIGN) + b.len;
+            const out = try alloc.alloc(u8, payload_offset + payload_size);
+            @memset(out, 0);
+            var cur: usize = 0;
+            for (entries_in, blobs, 0..) |e_in, b, i| {
+                cur = std.mem.alignForward(usize, cur, cdm.USC_BINARY_ALIGN);
+                var e = e_in;
+                e.binary_offset = @intCast(cur);
+                e.binary_size = @intCast(b.len);
+                @memcpy(out[@sizeOf(FileHeader) + i * @sizeOf(KernelEntry) ..][0..@sizeOf(KernelEntry)], std.mem.asBytes(&e));
+                @memcpy(out[payload_offset + cur ..][0..b.len], b);
+                cur += b.len;
+            }
+            const hdr: FileHeader = .{
+                .chip = @intFromEnum(AgxChip.g13x),
+                .kernel_count = @intCast(entries_in.len),
+                .payload_offset = @intCast(payload_offset),
+                .payload_size = @intCast(payload_size),
+                .bundle_crc32 = std.hash.Crc32.hash(out[@sizeOf(FileHeader)..]),
+                .flags = FLAG_G13X_COHERENCY | FLAG_SOFT_FAULT,
+            };
+            @memcpy(out[0..@sizeOf(FileHeader)], std.mem.asBytes(&hdr));
+            return out;
+        }
+    }.build;
 
-    const raw = try encodeBundle(allocator, key, &specs);
+    var e0: KernelEntry = .{
+        .binary_size = blob0.len,
+        .main_offset = 8,
+        .preamble_offset = 4,
+        .rodata_offset = 0,
+        .rodata_size_16 = 2,
+        .rodata_base_uniform = 32,
+        .workgroup_size = .{ 32, 1, 1 },
+        .nr_gprs = 24,
+        .nr_preamble_gprs = 8,
+        .push_count = 34,
+        .arg_halfs = 16,
+        .flags = KernelEntry.FLAG_HAS_PREAMBLE,
+    };
+    @memcpy(e0.name[0.."add_f32".len], "add_f32");
+    var e1: KernelEntry = .{
+        .binary_size = blob1.len,
+        .workgroup_size = .{ 256, 1, 1 },
+        .local_size_bytes = 1024,
+        .nr_gprs = 32,
+        .push_count = 16,
+        .arg_halfs = 16,
+    };
+    @memcpy(e1.name[0.."membw_read".len], "membw_read");
+
+    const raw = try packTestBundle(allocator, &.{ e0, e1 }, &.{ &blob0, &blob1 });
     defer allocator.free(raw);
 
     const bundle = try AgxBundle.parseAndValidate(raw, .{ .chip = .g13x, .has_soft_faults = true });
@@ -505,7 +394,6 @@ test "agxbin unified-blob encode, parse, compile-key matching, and hard assertio
 
     const k0 = try bundle.findKernel("add_f32");
     try std.testing.expectEqualSlices(u8, &blob0, k0.binary);
-    try std.testing.expectEqualSlices(u8, blob0[0..4], k0.rodataSlice());
     try std.testing.expectEqual(@as(u32, 8), k0.entry.main_offset);
     try std.testing.expectEqual(@as(u32, 4), k0.entry.preamble_offset);
     try std.testing.expectEqual(@as(u16, 16), k0.entry.arg_halfs);
@@ -530,53 +418,41 @@ test "agxbin unified-blob encode, parse, compile-key matching, and hard assertio
     try std.testing.expectError(AgxBinError.ChecksumMismatch, AgxBundle.parseAndValidate(raw, null));
     raw[@sizeOf(FileHeader) + MAX_KERNEL_NAME_LEN] ^= 0x80;
 
-    // Reject duplicate kernel name with zero memory leak (verified by testing.allocator)
-    try std.testing.expectError(
-        AgxBinError.DuplicateKernelName,
-        encodeBundle(allocator, key, &.{ specs[0], specs[0] }),
-    );
+    // Reject duplicate kernel name
+    const dup_raw = try packTestBundle(allocator, &.{ e0, e0 }, &.{ &blob0, &blob0 });
+    defer allocator.free(dup_raw);
+    try std.testing.expectError(AgxBinError.DuplicateKernelName, AgxBundle.parseAndValidate(dup_raw, null));
 
-    // Reject preamble with nr_preamble_gprs == 0
-    var bad = specs[0];
+    // Hard kernel entry assertions: preamble regs, scratch, spills, textures, samplers, txf, sampler_heap, imageblock, rodata
+    var bad = e0;
     bad.nr_preamble_gprs = 0;
-    try std.testing.expectError(AgxBinError.MissingPreambleRegs, encodeBundle(allocator, key, &.{bad}));
-
-    // Hard assertions: scratch, preamble scratch, spills, textures, samplers, uses_txf, sampler_heap, imageblock
-    bad = specs[0];
+    try std.testing.expectError(AgxBinError.MissingPreambleRegs, validateKernelEntry(&bad, blob0.len));
+    bad = e0;
     bad.scratch_size = 16;
-    try std.testing.expectError(AgxBinError.NonZeroScratch, encodeBundle(allocator, key, &.{bad}));
-
-    bad = specs[0];
+    try std.testing.expectError(AgxBinError.NonZeroScratch, validateKernelEntry(&bad, blob0.len));
+    bad = e0;
     bad.preamble_scratch_size = 8;
-    try std.testing.expectError(AgxBinError.NonZeroPreambleScratch, encodeBundle(allocator, key, &.{bad}));
-
-    bad = specs[0];
+    try std.testing.expectError(AgxBinError.NonZeroPreambleScratch, validateKernelEntry(&bad, blob0.len));
+    bad = e0;
     bad.spills = 1;
-    try std.testing.expectError(AgxBinError.NonZeroSpills, encodeBundle(allocator, key, &.{bad}));
-
-    bad = specs[0];
+    try std.testing.expectError(AgxBinError.NonZeroSpills, validateKernelEntry(&bad, blob0.len));
+    bad = e0;
     bad.texture_count = 1;
-    try std.testing.expectError(AgxBinError.NonZeroTextures, encodeBundle(allocator, key, &.{bad}));
-
-    bad = specs[0];
+    try std.testing.expectError(AgxBinError.NonZeroTextures, validateKernelEntry(&bad, blob0.len));
+    bad = e0;
     bad.sampler_count = 1;
-    try std.testing.expectError(AgxBinError.NonZeroSamplers, encodeBundle(allocator, key, &.{bad}));
-
-    bad = specs[0];
-    bad.uses_txf = true;
-    try std.testing.expectError(AgxBinError.UsesTxfNotAllowed, encodeBundle(allocator, key, &.{bad}));
-
-    bad = specs[0];
-    bad.uses_sampler_heap = true;
-    try std.testing.expectError(AgxBinError.UsesSamplerHeapNotAllowed, encodeBundle(allocator, key, &.{bad}));
-
-    bad = specs[0];
+    try std.testing.expectError(AgxBinError.NonZeroSamplers, validateKernelEntry(&bad, blob0.len));
+    bad = e0;
+    bad.flags |= KernelEntry.FLAG_USES_TXF;
+    try std.testing.expectError(AgxBinError.UsesTxfNotAllowed, validateKernelEntry(&bad, blob0.len));
+    bad = e0;
+    bad.flags |= KernelEntry.FLAG_USES_SAMPLER_HEAP;
+    try std.testing.expectError(AgxBinError.UsesSamplerHeapNotAllowed, validateKernelEntry(&bad, blob0.len));
+    bad = e0;
     bad.imageblock_stride = 8;
-    try std.testing.expectError(AgxBinError.NonZeroImageblockStride, encodeBundle(allocator, key, &.{bad}));
-
-    // Reject rodata exceeding rounded launch uniform allocation
-    bad = specs[0];
+    try std.testing.expectError(AgxBinError.NonZeroImageblockStride, validateKernelEntry(&bad, blob0.len));
+    bad = e0;
     bad.push_count = 16;
     bad.rodata_base_uniform = 64;
-    try std.testing.expectError(AgxBinError.InvalidRodataRange, encodeBundle(allocator, key, &.{bad}));
+    try std.testing.expectError(AgxBinError.InvalidRodataRange, validateKernelEntry(&bad, blob0.len));
 }

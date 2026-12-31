@@ -74,7 +74,7 @@
 <!-- RIGHT PANEL: TAKO -->
 <rect class="panel-tako" x="552" y="76" width="504" height="404" rx="10" ry="10"/>
 <text class="coltitle" x="572" y="102">tako (Direct-to-Hardware)</text>
-<text class="sub-g" x="572" y="120">One standalone file (~22–30 MB) · Zero external libraries</text>
+<text class="sub-g" x="572" y="120">One standalone file (~29–37 MB) · Zero external libraries</text>
 
 <rect class="box-trad" x="572" y="134" width="464" height="36" rx="6"/>
 <text class="lbl" x="804" y="156" text-anchor="middle">Your App, Chat UI, or Coding Agent (OpenAI &amp; Ollama APIs)</text>
@@ -90,13 +90,13 @@
 
 <rect class="box-hw" x="572" y="336" width="464" height="46" rx="6"/>
 <text class="lbl" x="804" y="356" text-anchor="middle">Linux Kernel  →  Direct Hardware Control</text>
-<text class="sub" x="804" y="373" text-anchor="middle">NVIDIA RTX  ·  AMD RDNA 4  ·  Apple Silicon GPU + Dual Neural Engines</text>
+<text class="sub" x="804" y="373" text-anchor="middle">NVIDIA RTX  ·  AMD RDNA 4  ·  Apple AGX + ANE  ·  Intel Xe3 + NPU 5</text>
 
 <!-- Bottom badges right -->
 <rect class="pill-g" x="572" y="398" width="464" height="66" rx="7"/>
 <text class="pill-txt-g" x="588" y="418">• 10–49% faster than Vulkan stacks; near-instant repeat prompts</text>
 <text class="pill-txt-g" x="588" y="436">• Copy one file and run — immune to library and OS dependency drift</text>
-<text class="pill-txt-g" x="588" y="454">• Tiny auditable codebase (~62K lines) · Offline · Wipes memory on exit</text>
+<text class="pill-txt-g" x="588" y="454">• Tiny auditable codebase (~77K lines) · Offline · Wipes memory on exit</text>
 
 <text class="foot" x="28" y="502">Verified on every build: readelf -d zig-out/bin/tako → "There is no dynamic section in this file." (both x86_64 and aarch64)</text>
 </svg>

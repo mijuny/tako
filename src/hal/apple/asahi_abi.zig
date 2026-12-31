@@ -113,10 +113,6 @@ pub const DrmAsahiParamsGlobal = extern struct {
     pub fn hasSoftFaults(self: *const DrmAsahiParamsGlobal) bool {
         return (self.features & DRM_ASAHI_FEATURE_SOFT_FAULTS) != 0;
     }
-
-    pub fn isG13D(self: *const DrmAsahiParamsGlobal) bool {
-        return self.gpu_generation == 13 and self.gpu_variant == 'D';
-    }
 };
 
 pub const DrmAsahiGetParams = extern struct {
@@ -731,7 +727,6 @@ test "Asahi 16 KiB UAT VA layout planning, disjointness, guard gaps, and submit 
         .command_timestamp_frequency_hz = 1_000_000_000,
     };
     for (0..8) |i| params.core_masks[i] = 0xed;
-    try std.testing.expect(params.isG13D());
     try std.testing.expect(params.hasSoftFaults());
     try std.testing.expectEqual(@as(u32, 48), params.activeCoreCount());
 

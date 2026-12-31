@@ -10,79 +10,68 @@ const capabilities = @import("../hal/capabilities.zig");
 const agx_dev = @import("../hal/apple/agx_device.zig");
 const agx_replay = @import("../hal/apple/replay.zig");
 const m5_abi = @import("../kernels/apple/mistral5_abi.zig");
-const m5_nv = @import("mistral5_nv.zig");
-const m5_ane = @import("m5_ane_prefill.zig");
+const m5_common = @import("mistral5_common.zig");
+const q4c = @import("qwen4_common.zig");
+const m5_ane = @import("agx/m5_ane_prefill.zig");
 const ane_tmpls = @import("../hal/apple/ane_templates.zig");
-const weights_mod = @import("../weights.zig");
+const weights_mod = @import("../tensor_io.zig");
 const sampler = @import("../sampler.zig");
 const mw = @import("agx/m5_weights.zig");
-const m5_snap = @import("agx/m5_snapshot.zig");
+const m5_sw = @import("paged_kv/m5_weights.zig");
+const m5_snap = @import("paged_kv/m5_snapshot.zig");
 const m5_ane_plan = @import("agx/m5_ane_plan.zig");
 const m5_graphs = @import("agx/m5_graphs.zig");
 
-// Public geometry & types re-exported for server.zig / agx_cli.zig / agx_m5_test.zig
-pub const DIM = mw.DIM;
-pub const NUM_STREAMS = mw.NUM_STREAMS;
-pub const VOCAB = mw.VOCAB;
+// Public geometry & types re-exported for server.zig / agx_cli.zig / agx/m5_kernel_test.zig
+pub const DIM = m5_sw.DIM;
+pub const NUM_STREAMS = m5_sw.NUM_STREAMS;
+pub const VOCAB = m5_sw.VOCAB;
 pub const MAX_SUPPORTED_CTX: u32 = 131072;
-pub const EOS_TOKEN_ID = mw.EOS_TOKEN_ID;
-pub const NORM_EPS = mw.NORM_EPS;
-pub const MAX_FORGET = mw.MAX_FORGET;
-pub const GDP_NH = mw.GDP_NH;
-pub const GDP_DK = mw.GDP_DK;
-pub const GDP_DV = mw.GDP_DV;
-pub const GDP_R = mw.GDP_R;
-pub const GDP_Q_DIM = mw.GDP_Q_DIM;
-pub const GDP_K_DIM = mw.GDP_K_DIM;
-pub const GDP_V_DIM = mw.GDP_V_DIM;
-pub const GDP_O_DIM = mw.GDP_O_DIM;
-pub const GDP_BETA_DIM = mw.GDP_BETA_DIM;
-pub const MQA_NQ = mw.MQA_NQ;
-pub const MQA_NKV = mw.MQA_NKV;
-pub const MQA_HD = mw.MQA_HD;
-pub const MQA_Q_DIM = mw.MQA_Q_DIM;
-pub const MQA_KV_DIM = mw.MQA_KV_DIM;
-pub const MQA_SCALE = mw.MQA_SCALE;
-pub const DSA_NH = mw.DSA_NH;
-pub const DSA_HD = mw.DSA_HD;
-pub const DSA_Q_DIM = mw.DSA_Q_DIM;
-pub const DSA_TOPK = mw.DSA_TOPK;
-pub const DSA_EPS = mw.DSA_EPS;
-pub const DENSE_FFN_INTER = mw.DENSE_FFN_INTER;
-pub const MOE_NUM_EXPERTS = mw.MOE_NUM_EXPERTS;
-pub const MOE_TOP_K = mw.MOE_TOP_K;
-pub const MOE_LATENT = mw.MOE_LATENT;
-pub const MOE_INTER = mw.MOE_INTER;
-pub const MOE_SHARED_INTER = mw.MOE_SHARED_INTER;
-pub const MOE_ROUTED_SCALE = mw.MOE_ROUTED_SCALE;
-pub const MAX_LAYER_ENTRIES = mw.MAX_LAYER_ENTRIES;
-pub const MAX_GDP_LAYERS = mw.MAX_GDP_LAYERS;
-pub const MAX_MQA_LAYERS = mw.MAX_MQA_LAYERS;
-pub const MAX_MOE_LAYERS = mw.MAX_MOE_LAYERS;
-pub const MAX_BATCH = mw.MAX_BATCH;
-pub const MAX_MOE_TILES = mw.MAX_MOE_TILES;
-pub const GDP_SPLIT_Y = mw.GDP_SPLIT_Y;
-pub const DSA_STRIPE = mw.DSA_STRIPE;
-pub const MAX_CANDS = mw.MAX_CANDS;
+pub const EOS_TOKEN_ID = m5_sw.EOS_TOKEN_ID;
+pub const GDP_NH = m5_sw.GDP_NH;
+pub const GDP_DK = m5_sw.GDP_DK;
+pub const GDP_DV = m5_sw.GDP_DV;
+pub const GDP_Q_DIM = m5_sw.GDP_Q_DIM;
+pub const GDP_K_DIM = m5_sw.GDP_K_DIM;
+pub const GDP_V_DIM = m5_sw.GDP_V_DIM;
+pub const GDP_O_DIM = m5_sw.GDP_O_DIM;
+pub const GDP_BETA_DIM = m5_sw.GDP_BETA_DIM;
+pub const MQA_NQ = m5_sw.MQA_NQ;
+pub const MQA_Q_DIM = m5_sw.MQA_Q_DIM;
+pub const MQA_KV_DIM = m5_sw.MQA_KV_DIM;
+pub const DSA_NH = m5_sw.DSA_NH;
+pub const DSA_HD = m5_sw.DSA_HD;
+pub const DSA_Q_DIM = m5_sw.DSA_Q_DIM;
+pub const DSA_TOPK = m5_sw.DSA_TOPK;
+pub const DENSE_FFN_INTER = m5_sw.DENSE_FFN_INTER;
+pub const MOE_NUM_EXPERTS = m5_sw.MOE_NUM_EXPERTS;
+pub const MOE_TOP_K = m5_sw.MOE_TOP_K;
+pub const MOE_LATENT = m5_sw.MOE_LATENT;
+pub const MOE_INTER = m5_sw.MOE_INTER;
+pub const MAX_LAYER_ENTRIES = m5_sw.MAX_LAYER_ENTRIES;
+pub const MAX_GDP_LAYERS = m5_sw.MAX_GDP_LAYERS;
+pub const MAX_MQA_LAYERS = m5_sw.MAX_MQA_LAYERS;
+pub const MAX_MOE_LAYERS = m5_sw.MAX_MOE_LAYERS;
+pub const MAX_BATCH = m5_sw.MAX_BATCH;
+pub const MAX_MOE_TILES = m5_sw.MAX_MOE_TILES;
+pub const DSA_STRIPE = m5_sw.DSA_STRIPE;
+pub const MAX_CANDS = m5_sw.MAX_CANDS;
 
 pub const AgxM5Weights = mw.AgxM5Weights;
-pub const PrefixSnapshot = m5_snap.PrefixSnapshot;
 pub const AgxPrefixSnapshot = m5_snap.AgxPrefixSnapshot;
-pub const StepTiming = m5_nv.StepTiming;
+pub const StepTiming = m5_common.StepTiming;
 pub const computeLmErrCoeffs = mw.computeLmErrCoeffs;
 
-const DenseLinear = mw.DenseLinear;
-const WideReadCoeff = mw.WideReadCoeff;
-const WideWriteCoeff = mw.WideWriteCoeff;
-const GdpWeights = mw.GdpWeights;
-const MqaWeights = mw.MqaWeights;
+const DenseLinear = m5_sw.DenseLinear;
+const WideReadCoeff = m5_sw.WideReadCoeff;
+const MqaWeights = m5_sw.MqaWeights;
 const MtpWeights = mw.MtpWeights;
-const LayerWeights = mw.LayerWeights;
-const GdpCachePtrs = mw.GdpCachePtrs;
-const MqaCachePtrs = mw.MqaCachePtrs;
-const MAX_RESCORE = mw.MAX_RESCORE;
-const SDPA_SPLITS = mw.SDPA_SPLITS;
-const DSA_TOPK_TMP_SLOT_U32 = mw.DSA_TOPK_TMP_SLOT_U32;
+const LayerWeights = m5_sw.LayerWeights;
+const GdpCachePtrs = m5_sw.GdpCachePtrs;
+const MqaCachePtrs = m5_sw.MqaCachePtrs;
+const MAX_RESCORE = m5_sw.MAX_RESCORE;
+const SDPA_SPLITS = m5_sw.SDPA_SPLITS;
+const DSA_TOPK_TMP_SLOT_U32 = m5_sw.DSA_TOPK_TMP_SLOT_U32;
 const STEP_TIMEOUT_NS: u64 = 120_000_000_000;
 const EXACT_GRAPH_SLOTS: usize = 4;
 
@@ -91,18 +80,10 @@ comptime {
     if ((1024 * MOE_TOP_K + 31 * MOE_NUM_EXPERTS) / 32 > MAX_MOE_TILES) @compileError("S=1024 T=32 overflows MAX_MOE_TILES");
 }
 
-pub const VerifyDraftResult = struct {
-    tok0: u32,
-    tok1: u32,
-    logit0: f32,
-    logit1: f32,
-    spec_next_draft: u32,
-    dispatches: u32,
-};
+pub const VerifyDraftResult = m5_common.VerifyDraftResult;
 
-pub const VerifyS4Result = struct { toks: [4]u32, logits: [4]f32, dispatches: u32 };
-pub const Draft3Result = struct { drafts: [3]u32, dispatches: u32 };
-pub const MtpPrefillResult = struct { next_tok: u32, max_logit: f32, dispatches: u32 };
+pub const VerifyS4Result = m5_common.VerifyS4Result;
+pub const MtpPrefillResult = m5_common.MtpPrefillResult;
 
 pub const InitOptions = struct {
     max_ctx: u32 = 8192,
@@ -355,7 +336,7 @@ fn takeChunkSize(max_take: usize) usize {
 
 pub const Mistral5Agx = struct {
     pub const AneFaultStage = enum { gdp, w1, wo, sh };
-    pub const S4NextAction = enum { finish, observe, draft1 };
+    pub const S4NextAction = q4c.S4NextAction;
 
     allocator: std.mem.Allocator,
     dev: *agx_dev.AgxDevice,
@@ -383,7 +364,6 @@ pub const Mistral5Agx = struct {
     exact_lru_clock: u64 = 0,
     s2_verify_graphs: [4][2][2]?agx_replay.AgxReplayGraph = .{.{.{ null, null }} ** 2} ** 4,
     s4_verify_graphs: [4][2]?agx_replay.AgxReplayGraph = .{.{ null, null }} ** 4,
-    mtp_draft3_graphs: [4][2][2]?agx_replay.AgxReplayGraph = .{.{.{ null, null }} ** 2} ** 4,
     mtp_s4_obs_graphs: [4]?agx_replay.AgxReplayGraph = .{null} ** 4, // obs_n = 1..4 (observe-only, no draft head)
     mtp_s4_draft1_graphs: [4][2]?agx_replay.AgxReplayGraph = .{.{ null, null }} ** 4, // obs_cnt = 0..3 x need_sparse (fused observe + draft1)
     mtp_draft_graphs: [2][2]?agx_replay.AgxReplayGraph = .{.{ null, null }} ** 2,
@@ -440,6 +420,8 @@ pub const Mistral5Agx = struct {
     poisoned: bool = false,
     cand_delta: f32 = 0.0,
     total_tokens: u64 = 0,
+    live_kv_blocks: m5_snap.KvLineage = .{},
+    live_mtp_blocks: m5_snap.KvLineage = .{},
 
     pub fn init(allocator: std.mem.Allocator, dev: *agx_dev.AgxDevice, model_dir: []const u8, opts: InitOptions) !Mistral5Agx {
         const params_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{model_dir});
@@ -457,9 +439,9 @@ pub const Mistral5Agx = struct {
             else => return error.InvalidHybridPattern,
         };
 
-        var descs: [MAX_LAYER_ENTRIES]m5_nv.LayerDesc = undefined;
+        var descs: [MAX_LAYER_ENTRIES]m5_common.LayerDesc = undefined;
         var moe_st_ids: [MAX_MOE_LAYERS]u32 = undefined;
-        const counts = try m5_nv.parseHybridPattern(pattern, &descs, &moe_st_ids);
+        const counts = try m5_common.parseHybridPattern(pattern, &descs, &moe_st_ids);
         if (counts.num_gdp > MAX_GDP_LAYERS or counts.num_mqa > MAX_MQA_LAYERS or counts.num_moe > MAX_MOE_LAYERS) return error.UnsupportedLayerCounts;
 
         const idx_path = try std.fmt.allocPrint(allocator, "{s}/consolidated.safetensors.index.json", .{model_dir});
@@ -634,7 +616,6 @@ pub const Mistral5Agx = struct {
         cc(self.dev, &self.s4_verify_graphs);
         cc(self.dev, &self.mtp_observe_graphs);
         cc(self.dev, &self.mtp_draft_graphs);
-        cc(self.dev, &self.mtp_draft3_graphs);
         cc(self.dev, &self.mtp_s4_obs_graphs);
         cc(self.dev, &self.mtp_s4_draft1_graphs);
         cc(self.dev, &self.exact_graphs);
@@ -651,6 +632,10 @@ pub const Mistral5Agx = struct {
     }
 
     pub fn deinitChecked(self: *Mistral5Agx) !void {
+        // Release host-owned KV block references idempotently even on GPU quarantine so
+        // prompt KV copies are always securely wiped and never leaked.
+        self.live_kv_blocks.deinit(self.allocator);
+        self.live_mtp_blocks.deinit(self.allocator);
         if (self.dev.quarantined) return error.DeviceQuarantined;
         self.clearGraphs();
         var ane_err: ?anyerror = null;
@@ -732,6 +717,8 @@ pub const Mistral5Agx = struct {
     }
 
     fn resetTransientState(self: *Mistral5Agx) void {
+        self.live_kv_blocks.clear();
+        self.live_mtp_blocks.clear();
         self.pos = 0;
         self.gdp_bank_idx = 0;
         self.mtp_pos = 0;
@@ -741,6 +728,11 @@ pub const Mistral5Agx = struct {
         self.mtp_redraft_ready = false;
         self.mtp_expect_tok = null;
         self.poisoned = false;
+    }
+
+    pub fn pruneUnsharedLiveBlocks(self: *Mistral5Agx) void {
+        self.live_kv_blocks.pruneUnshared();
+        self.live_mtp_blocks.pruneUnshared();
     }
 
     pub fn resetState(self: *Mistral5Agx) !void {
@@ -773,12 +765,6 @@ pub const Mistral5Agx = struct {
         self.resetTransientState();
     }
 
-    pub fn capturePrefixSnapshot(self: *Mistral5Agx, allocator: std.mem.Allocator, prefix_tokens: []const u32) !PrefixSnapshot {
-        return m5_snap.capturePrefixSnapshot(self, allocator, prefix_tokens);
-    }
-    pub fn restorePrefixSnapshot(self: *Mistral5Agx, snap: *const PrefixSnapshot) !void {
-        return m5_snap.restorePrefixSnapshot(self, snap);
-    }
     pub fn captureAgxPrefixSnapshot(self: *Mistral5Agx, allocator: std.mem.Allocator, prefix_tokens: []const u32, observe_mtp: bool) !AgxPrefixSnapshot {
         return m5_snap.captureAgxPrefixSnapshot(self, allocator, prefix_tokens, observe_mtp);
     }
@@ -1106,38 +1092,6 @@ pub const Mistral5Agx = struct {
         for (0..4) |c| _ = try self.getOrCompileMtpS4Draft1Graph(@intCast(c), need_sparse);
     }
 
-    fn getOrCompileMtpDraft3Graph(self: *Mistral5Agx, obs_cnt: u32, need_sparse: bool, do_draft: bool) !*agx_replay.AgxReplayGraph {
-        const mtp = &(self.mtp orelse return error.MtpNotLoaded);
-        const slot = &self.mtp_draft3_graphs[obs_cnt][@intFromBool(need_sparse)][@intFromBool(do_draft)];
-        if (slot.* == null) {
-            var g = agx_replay.AgxReplayGraph.init(self.allocator);
-            errdefer g.deinit(self.dev);
-            g.leading_barrier = .g13x;
-            const pos_arr_va = self.ioAddr(self.io_layout.mtp_pos_arr);
-            const draft_toks_va = self.ioAddr(self.io_layout.mtp_draft_toks);
-            const draft_vals_va = self.ioAddr(self.io_layout.mtp_draft_vals);
-
-            if (obs_cnt > 0) {
-                try self.emitMtpMix(&g, mtp, obs_cnt, self.ioAddr(self.io_layout.mtp_obs_toks), self.dAddr(self.sl.mtp_h_slots), self.dAddr(self.sl.mtp_eh), 0, 1, true);
-                try self.recordMtpCoreAt(&g, mtp, obs_cnt, pos_arr_va, need_sparse, false, draft_toks_va, draft_vals_va);
-            }
-            if (do_draft) {
-                const steps = .{
-                    .{ self.ioAddr(self.io_layout.mtp_tok_id), self.dAddr(self.sl.mtp_h_tail), @as(u64, 4), @as(u64, 0) },
-                    .{ draft_toks_va, self.dAddr(self.sl.mtp_x), @as(u64, 8), @as(u64, 4) },
-                    .{ draft_toks_va + 4, self.dAddr(self.sl.mtp_x), @as(u64, 12), @as(u64, 8) },
-                };
-                inline for (steps) |st| {
-                    try self.emitMtpMix(&g, mtp, 1, st[0], st[1], self.dAddr(self.sl.mtp_eh), 0, 1, true);
-                    try self.recordMtpCoreAt(&g, mtp, 1, pos_arr_va + st[2], need_sparse, true, draft_toks_va + st[3], draft_vals_va + st[3]);
-                }
-            }
-            try g.compile(self.dev, &self.mod, true);
-            slot.* = g;
-        }
-        return &slot.*.?;
-    }
-
     // -------------------------------------------------------------------------
     // Public inference API (forwardBatch, prefill, decodeOne, S=2 & S=4 MTP)
     // -------------------------------------------------------------------------
@@ -1202,6 +1156,7 @@ pub const Mistral5Agx = struct {
         if (compute_logits) self.ioPtr([4]u32, self.io_layout.out_tok)[0] = 0xffffffff;
         capabilities.cpuStoreFence();
 
+        self.live_kv_blocks.truncateTo(pos0);
         errdefer self.poisoned = true;
         if (S == MAX_BATCH and !compute_logits and self.isAnePrefillActive()) {
             _ = try m5_ane_plan.executeS1024Chunk(self, need_sparse);
@@ -1296,6 +1251,7 @@ pub const Mistral5Agx = struct {
         self.ioPtr(u32, self.io_layout.mtp_tok_id).* = tok_id;
         self.ioPtr(u32, self.io_layout.mtp_pos).* = self.mtp_pos;
         capabilities.cpuStoreFence();
+        self.live_mtp_blocks.truncateTo(self.mtp_pos);
         _ = try self.mtp_observe_tail_graph.?.submitAndWait(self.dev, STEP_TIMEOUT_NS);
         self.mtp_pos += 1;
     }
@@ -1309,6 +1265,7 @@ pub const Mistral5Agx = struct {
         self.ioPtr(f32, self.io_layout.cand_delta).* = 0.0;
         capabilities.cpuStoreFence();
 
+        self.live_kv_blocks.truncateTo(pos0);
         var disps: u32 = 0;
         if (take == MAX_BATCH and self.isAnePrefillActive()) {
             disps += try m5_ane_plan.executeS1024Chunk(self, need_sparse);
@@ -1326,6 +1283,7 @@ pub const Mistral5Agx = struct {
         }
         self.ioPtr(u32, self.io_layout.mtp_pos).* = self.mtp_pos;
         capabilities.cpuStoreFence();
+        self.live_mtp_blocks.truncateTo(self.mtp_pos);
         const mg = try self.getOrCompileMtpObserveExact(obs_n, false, save_tail_slot);
         _ = try mg.submitAndWait(self.dev, STEP_TIMEOUT_NS);
         disps += @intCast(mg.ops.items.len);
@@ -1409,6 +1367,7 @@ pub const Mistral5Agx = struct {
         capabilities.cpuStoreFence();
 
         const g_last = try self.getOrCompileGraph(self.gdp_bank_idx, 0, pos_last + 1 > DSA_TOPK, compute_logits, force_full);
+        self.live_kv_blocks.truncateTo(pos_last);
         _ = try g_last.submitAndWait(self.dev, STEP_TIMEOUT_NS);
         total_dispatches += @intCast(g_last.ops.items.len);
         self.pos += 1;
@@ -1435,6 +1394,7 @@ pub const Mistral5Agx = struct {
         self.ioPtr(u32, self.io_layout.mtp_tok_id).* = tok;
         self.ioPtr(u32, self.io_layout.mtp_pos).* = mtp_pos;
         capabilities.cpuStoreFence();
+        self.live_mtp_blocks.truncateTo(mtp_pos);
         const dg = try self.getOrCompileMtpDraftGraph(use_slot1, mtp_pos + 1 > DSA_TOPK);
         _ = try dg.submitAndWait(self.dev, STEP_TIMEOUT_NS);
         capabilities.cpuLoadFence();
@@ -1467,6 +1427,7 @@ pub const Mistral5Agx = struct {
     pub fn rewindToTail(self: *Mistral5Agx) void {
         if (self.mtp_pending_mode == .none and !self.mtp_ready and self.pos > 0 and self.mtp_pos == self.pos) {
             self.mtp_pos -= 1;
+            self.live_mtp_blocks.truncateTo(self.mtp_pos);
             self.mtp_ready = true;
             self.mtp_redraft_ready = false;
             self.mtp_expect_tok = null;
@@ -1528,6 +1489,8 @@ pub const Mistral5Agx = struct {
         capabilities.cpuStoreFence();
 
         errdefer self.poisoned = true;
+        self.live_kv_blocks.truncateTo(pos0);
+        self.live_mtp_blocks.truncateTo(self.mtp_pos);
         const g = try self.getOrCompileS2VerifyGraph(bank, pos0 + 2 > DSA_TOPK, force_full);
         _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
         capabilities.cpuLoadFence();
@@ -1616,37 +1579,6 @@ pub const Mistral5Agx = struct {
         return draft;
     }
 
-    pub fn mtpDraft3Initial(self: *Mistral5Agx, anchor: u32) !Draft3Result {
-        if (self.isDeviceFaulted()) return error.DeviceFaulted;
-        if (self.poisoned) return error.ModelPoisoned;
-        if (self.mtp == null) return error.MtpNotLoaded;
-        if (self.mtp_pending_mode != .none) return error.MtpVerifyPending;
-        if (!self.mtp_ready or self.pos == 0 or self.mtp_pos + 1 != self.pos) return error.MtpStateDesync;
-        if (anchor >= VOCAB) return error.TokenOutOfRange;
-        if (self.mtp_pos + 3 > self.max_ctx) return error.ContextOverflow;
-
-        self.mtp_ready = false;
-        self.mtp_redraft_ready = false;
-        self.valid_logit_slots = 0;
-        errdefer self.poisoned = true;
-
-        const mpos = self.mtp_pos;
-        const pos_arr = self.ioPtr([4]u32, self.io_layout.mtp_pos_arr);
-        pos_arr.* = .{ mpos, mpos, mpos + 1, mpos + 2 };
-        self.ioPtr(u32, self.io_layout.mtp_tok_id).* = anchor;
-        capabilities.cpuStoreFence();
-
-        const dg = try self.getOrCompileMtpDraft3Graph(0, mpos + 3 > DSA_TOPK, true);
-        _ = try dg.submitAndWait(self.dev, STEP_TIMEOUT_NS);
-        capabilities.cpuLoadFence();
-
-        const dtoks = self.ioPtr([4]u32, self.io_layout.mtp_draft_toks);
-        if (dtoks[0] >= VOCAB or dtoks[1] >= VOCAB or dtoks[2] >= VOCAB) return error.InvalidModelOutput;
-        self.mtp_pos = mpos + 1;
-        self.mtp_expect_tok = anchor;
-        return .{ .drafts = .{ dtoks[0], dtoks[1], dtoks[2] }, .dispatches = @intCast(dg.ops.items.len) };
-    }
-
     pub fn stepVerifyS4(self: *Mistral5Agx, anchor: u32, drafts: [3]u32) !VerifyS4Result {
         if (self.isDeviceFaulted()) return error.DeviceFaulted;
         if (self.poisoned) return error.ModelPoisoned;
@@ -1688,6 +1620,7 @@ pub const Mistral5Agx = struct {
         capabilities.cpuStoreFence();
 
         errdefer self.poisoned = true;
+        self.live_kv_blocks.truncateTo(pos0);
         _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
         capabilities.cpuLoadFence();
 
@@ -1747,6 +1680,7 @@ pub const Mistral5Agx = struct {
                 if (obs_cnt == 0) {
                     capabilities.cpuStoreFence();
                     self.mtp_pos = pos0;
+                    self.live_mtp_blocks.truncateTo(pos0);
                     self.mtp_ready = true;
                     self.mtp_expect_tok = null;
                     return 0;
@@ -1756,6 +1690,7 @@ pub const Mistral5Agx = struct {
                 const obs_dst = self.ioPtr([4]u32, self.io_layout.mtp_obs_toks);
                 for (obs_toks, 0..) |t, i| obs_dst[i] = t;
                 capabilities.cpuStoreFence();
+                self.live_mtp_blocks.truncateTo(pos0);
                 const og = try self.getOrCompileMtpS4ObsGraph(obs_cnt);
                 _ = try og.submitAndWait(self.dev, STEP_TIMEOUT_NS);
                 capabilities.cpuLoadFence();
@@ -1771,6 +1706,7 @@ pub const Mistral5Agx = struct {
                 for (obs_toks, 0..) |t, i| obs_dst[i] = t;
                 obs_dst[obs_cnt] = bonus_tok;
                 capabilities.cpuStoreFence();
+                self.live_mtp_blocks.truncateTo(pos0);
                 const og = try self.getOrCompileMtpS4ObsGraph(accepted_k);
                 _ = try og.submitAndWait(self.dev, STEP_TIMEOUT_NS);
                 capabilities.cpuLoadFence();
@@ -1787,6 +1723,7 @@ pub const Mistral5Agx = struct {
                 for (obs_toks, 0..) |t, i| obs_dst[i] = t;
                 self.ioPtr(u32, self.io_layout.mtp_tok_id).* = bonus_tok;
                 capabilities.cpuStoreFence();
+                self.live_mtp_blocks.truncateTo(pos0);
                 const dg = try self.getOrCompileMtpS4Draft1Graph(obs_cnt, pos0 + accepted_k > DSA_TOPK);
                 _ = try dg.submitAndWait(self.dev, STEP_TIMEOUT_NS);
                 capabilities.cpuLoadFence();
@@ -1798,73 +1735,6 @@ pub const Mistral5Agx = struct {
                 return d0;
             },
         }
-    }
-
-    pub fn commitS4AndDraft3(self: *Mistral5Agx, pos0: u32, accepted_k: u32, obs_toks: []const u32, bonus_tok: u32, want_more: bool) !Draft3Result {
-        if (self.isDeviceFaulted()) return error.DeviceFaulted;
-        if (self.poisoned) return error.ModelPoisoned;
-        if (self.mtp == null) return error.MtpNotLoaded;
-        if (self.mtp_pending_mode != .s4 or pos0 != self.mtp_pending_pos0 or self.gdp_bank_idx != self.mtp_pending_bank) {
-            self.poisoned = true;
-            return error.MtpVerifyNotPending;
-        }
-        if (accepted_k < 1 or accepted_k > 4) return error.InvalidBatchSize;
-        const obs_cnt: u32 = accepted_k - 1;
-        if (obs_toks.len != obs_cnt) return error.InvalidBatchSize;
-        for (obs_toks, 0..) |t, i| {
-            if (t != self.mtp_pending_drafts[i]) {
-                self.poisoned = true;
-                return error.MtpDraftMismatch;
-            }
-        }
-        if (want_more and bonus_tok >= VOCAB) return error.TokenOutOfRange;
-        if (want_more and pos0 + accepted_k + 2 > self.max_ctx) return error.ContextOverflow;
-
-        errdefer self.poisoned = true;
-        self.mtp_pending_mode = .none;
-        self.mtp_redraft_ready = false;
-        self.valid_logit_slots = 0;
-        self.gdp_bank_idx = self.gdp_bank_idx +% @as(u2, @truncate(accepted_k));
-        self.pos = pos0 + accepted_k;
-        self.total_tokens += accepted_k;
-
-        const sc_raw = self.scratch_buf.hostSlice().?;
-        const h_bytes: usize = DIM * 2;
-        const src_off: usize = @intCast(self.sl.mtp_h_slots + @as(u64, obs_cnt) * h_bytes);
-        const dst_off: usize = @intCast(self.sl.mtp_h_tail);
-        @memcpy(sc_raw[dst_off .. dst_off + h_bytes], sc_raw[src_off .. src_off + h_bytes]);
-
-        if (obs_cnt == 0 and !want_more) {
-            capabilities.cpuStoreFence();
-            self.mtp_pos = pos0;
-            self.mtp_ready = true;
-            return .{ .drafts = .{ 0, 0, 0 }, .dispatches = 0 };
-        }
-
-        const pos_arr = self.ioPtr([4]u32, self.io_layout.mtp_pos_arr);
-        pos_arr.* = .{ pos0, pos0 + obs_cnt, pos0 + obs_cnt + 1, pos0 + obs_cnt + 2 };
-        const obs_dst = self.ioPtr([4]u32, self.io_layout.mtp_obs_toks);
-        for (obs_toks, 0..) |t, i| obs_dst[i] = t;
-        self.ioPtr(u32, self.io_layout.mtp_tok_id).* = if (want_more) bonus_tok else 0;
-        capabilities.cpuStoreFence();
-
-        const max_mtp_pos = if (want_more) (pos0 + obs_cnt + 3) else (pos0 + obs_cnt);
-        const dg = try self.getOrCompileMtpDraft3Graph(obs_cnt, max_mtp_pos > DSA_TOPK, want_more);
-        _ = try dg.submitAndWait(self.dev, STEP_TIMEOUT_NS);
-        capabilities.cpuLoadFence();
-
-        if (!want_more) {
-            self.mtp_pos = pos0 + obs_cnt;
-            self.mtp_ready = true;
-            self.mtp_expect_tok = null;
-            return .{ .drafts = .{ 0, 0, 0 }, .dispatches = @intCast(dg.ops.items.len) };
-        }
-        const dtoks = self.ioPtr([4]u32, self.io_layout.mtp_draft_toks);
-        if (dtoks[0] >= VOCAB or dtoks[1] >= VOCAB or dtoks[2] >= VOCAB) return error.InvalidModelOutput;
-        self.mtp_pos = pos0 + accepted_k;
-        self.mtp_ready = false;
-        self.mtp_expect_tok = bonus_tok;
-        return .{ .drafts = .{ dtoks[0], dtoks[1], dtoks[2] }, .dispatches = @intCast(dg.ops.items.len) };
     }
 };
 

@@ -105,8 +105,8 @@ These were development gates for the original port. For current build, test and 
    - Guard x86 fences (`src/amd_cli.zig`, `src/models/qwen4_amd.zig`, `src/hal/amd/kfd.zig`, `src/hal/nv/replay.zig`); fix 16 KiB page size in `src/hal/capabilities.zig`; exclude x86-only SIMD/backends at comptime on ARM64.
    - Verify `zig build -Doptimize=ReleaseFast -Dtarget=aarch64-linux-none` produces a 100% static ARM64 ELF (`readelf -d`: no dynamic section) AND `zig build test -Doptimize=ReleaseSafe` stays green.
    - Ship offline `asahi_abi`, `cdm`, and `agxbin` validators verified against Mesa `agx_pack.h` golden bytes.
-3. **Gate 1 — Minimal AGX Compute Bring-Up (`agx-probe`, `agx-launch-test`, `agx-membw`, `agx-chain-bench`):**
-   - Query `G13D`, execute 1-workgroup `add_f32`, full-grid `membw_read`, and 1,000-dispatch `AgxReplayGraph` with `1 GHz` GPU timestamps, `0` `dmesg` warnings, and `active_allocs == 0`.
+3. **Gate 1 — Minimal AGX Compute Bring-Up (`agx-probe`; bring-up microbenches retired after v0.7.1):**
+   - Query `G13D` (`agx-probe` validates the production `.agxbin` bundles offline), and verify single-submit `AgxReplayGraph` execution with `1 GHz` GPU timestamps, `0` `dmesg` warnings, and `active_allocs == 0`.
 4. **Gate 2 — GPU-Only Bare-Metal Model Bring-Up (Qwen4 and/or Mistral 5 Nano):**
    - Start with single-layer numerical parity tests against reference tensors, then full `S=1` `AgxReplayGraph` decode and `S=128..512` grouped MoE prefill, then wire into `tako serve`.
 5. **Gate 3 — Dual-ANE Prefill Acceleration (Optional, After GPU-Only Cutover):**

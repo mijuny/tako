@@ -10,7 +10,6 @@ fn ioc(dir: u32, nr: u32, size: usize) u32 {
     return (dir << 30) | (@as(u32, @intCast(size)) << 16) | (AMDKFD_IOCTL_BASE << 8) | nr;
 }
 
-const IOC_NONE: u32 = 0;
 const IOC_WRITE: u32 = 1;
 const IOC_READ: u32 = 2;
 const IOC_RW: u32 = 3;
@@ -20,8 +19,6 @@ pub const KfdGetVersionArgs = extern struct {
     minor_version: u32 = 0,
 };
 
-pub const KFD_IOC_QUEUE_TYPE_COMPUTE: u32 = 0x0;
-pub const KFD_IOC_QUEUE_TYPE_SDMA: u32 = 0x1;
 pub const KFD_IOC_QUEUE_TYPE_COMPUTE_AQL: u32 = 0x2;
 pub const KFD_MAX_QUEUE_PERCENTAGE: u32 = 100;
 pub const KFD_DEFAULT_QUEUE_PRIORITY: u32 = 7;
@@ -83,9 +80,6 @@ pub const KfdAcquireVmArgs = extern struct {
 
 pub const KFD_IOC_ALLOC_MEM_FLAGS_VRAM: u32 = 1 << 0;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_GTT: u32 = 1 << 1;
-pub const KFD_IOC_ALLOC_MEM_FLAGS_USERPTR: u32 = 1 << 2;
-pub const KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL: u32 = 1 << 3;
-pub const KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP: u32 = 1 << 4;
 
 pub const KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE: u32 = 1 << 31;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE: u32 = 1 << 30;
@@ -94,8 +88,6 @@ pub const KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE: u32 = 1 << 28;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM: u32 = 1 << 27;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_COHERENT: u32 = 1 << 26;
 pub const KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED: u32 = 1 << 25;
-pub const KFD_IOC_ALLOC_MEM_FLAGS_EXT_COHERENT: u32 = 1 << 24;
-pub const KFD_IOC_ALLOC_MEM_FLAGS_CONTIGUOUS: u32 = 1 << 23;
 
 pub const KfdAllocMemoryOfGpuArgs = extern struct {
     va_addr: u64 = 0,
@@ -124,24 +116,8 @@ pub const KfdUnmapMemoryFromGpuArgs = extern struct {
     n_success: u32 = 0,
 };
 
-pub const KfdGetClockCountersArgs = extern struct {
-    gpu_clock_counter: u64 = 0,
-    cpu_clock_counter: u64 = 0,
-    system_clock_counter: u64 = 0,
-    system_clock_freq: u64 = 0,
-    gpu_id: u32 = 0,
-    pad: u32 = 0,
-};
-
-pub const KfdSmiEventsArgs = extern struct {
-    gpuid: u32 = 0,
-    anon_fd: u32 = 0,
-};
-
 pub const KFD_RUNTIME_ENABLE_MODE_ENABLE_MASK: u32 = 1;
-pub const KFD_RUNTIME_ENABLE_MODE_TTMP_SAVE_MASK: u32 = 2;
 
-pub const KFD_IOC_EVENT_SIGNAL: u32 = 0;
 pub const KFD_IOC_EVENT_HW_EXCEPTION: u32 = 3;
 pub const KFD_IOC_EVENT_MEMORY: u32 = 8;
 
@@ -181,7 +157,6 @@ pub const KfdRuntimeEnableArgs = extern struct {
 pub const AMDKFD_IOC_GET_VERSION: u32 = ioc(IOC_READ, 0x01, @sizeOf(KfdGetVersionArgs));
 pub const AMDKFD_IOC_CREATE_QUEUE: u32 = ioc(IOC_RW, 0x02, @sizeOf(KfdCreateQueueArgs));
 pub const AMDKFD_IOC_DESTROY_QUEUE: u32 = ioc(IOC_RW, 0x03, @sizeOf(KfdDestroyQueueArgs));
-pub const AMDKFD_IOC_GET_CLOCK_COUNTERS: u32 = ioc(IOC_RW, 0x05, @sizeOf(KfdGetClockCountersArgs));
 pub const AMDKFD_IOC_CREATE_EVENT: u32 = ioc(IOC_RW, 0x08, @sizeOf(KfdCreateEventArgs));
 pub const AMDKFD_IOC_DESTROY_EVENT: u32 = ioc(IOC_WRITE, 0x09, @sizeOf(KfdDestroyEventArgs));
 pub const AMDKFD_IOC_GET_PROCESS_APERTURES_NEW: u32 = ioc(IOC_RW, 0x14, @sizeOf(KfdGetProcessAperturesNewArgs));
@@ -190,7 +165,6 @@ pub const AMDKFD_IOC_ALLOC_MEMORY_OF_GPU: u32 = ioc(IOC_RW, 0x16, @sizeOf(KfdAll
 pub const AMDKFD_IOC_FREE_MEMORY_OF_GPU: u32 = ioc(IOC_WRITE, 0x17, @sizeOf(KfdFreeMemoryOfGpuArgs));
 pub const AMDKFD_IOC_MAP_MEMORY_TO_GPU: u32 = ioc(IOC_RW, 0x18, @sizeOf(KfdMapMemoryToGpuArgs));
 pub const AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU: u32 = ioc(IOC_RW, 0x19, @sizeOf(KfdUnmapMemoryFromGpuArgs));
-pub const AMDKFD_IOC_SMI_EVENTS: u32 = ioc(IOC_RW, 0x1F, @sizeOf(KfdSmiEventsArgs));
 pub const AMDKFD_IOC_AVAILABLE_MEMORY: u32 = ioc(IOC_RW, 0x23, @sizeOf(KfdAvailableMemoryArgs));
 pub const AMDKFD_IOC_RUNTIME_ENABLE: u32 = ioc(IOC_RW, 0x25, @sizeOf(KfdRuntimeEnableArgs));
 
@@ -198,14 +172,9 @@ pub const AMDKFD_IOC_RUNTIME_ENABLE: u32 = ioc(IOC_RW, 0x25, @sizeOf(KfdRuntimeE
 // HSA AQL Packet & AMD User Signal & Kernel Descriptor ABI
 // ============================================================================
 
-pub const HSA_PACKET_TYPE_VENDOR_SPECIFIC: u16 = 0;
 pub const HSA_PACKET_TYPE_INVALID: u16 = 1;
 pub const HSA_PACKET_TYPE_KERNEL_DISPATCH: u16 = 2;
-pub const HSA_PACKET_TYPE_BARRIER_AND: u16 = 3;
-pub const HSA_PACKET_TYPE_AGENT_DISPATCH: u16 = 4;
-pub const HSA_PACKET_TYPE_BARRIER_OR: u16 = 5;
 
-pub const HSA_FENCE_SCOPE_NONE: u16 = 0;
 pub const HSA_FENCE_SCOPE_AGENT: u16 = 1;
 pub const HSA_FENCE_SCOPE_SYSTEM: u16 = 2;
 
@@ -240,19 +209,7 @@ pub const HsaKernelDispatchPacket = extern struct {
     completion_signal: u64 = 0,
 };
 
-/// 64-byte HSA AQL Barrier-AND Packet.
-pub const HsaBarrierAndPacket = extern struct {
-    header: u16 = HSA_PACKET_TYPE_INVALID,
-    reserved0: u16 = 0,
-    reserved1: u32 = 0,
-    dep_signal: [5]u64 = .{ 0, 0, 0, 0, 0 },
-    reserved2: u64 = 0,
-    completion_signal: u64 = 0,
-};
-
-pub const AMD_SIGNAL_KIND_INVALID: i64 = 0;
 pub const AMD_SIGNAL_KIND_USER: i64 = 1;
-pub const AMD_SIGNAL_KIND_DOORBELL: i64 = -1;
 
 /// 64-byte AMD HSA user signal (must be 64-byte aligned in GPU-visible coherent memory).
 /// AQL packet `completion_signal` holds the GPU VA of this struct; CP atomically decrements `value`.
@@ -268,9 +225,7 @@ pub const AmdHsaSignal = extern struct {
     reserved3: [2]u32 = .{ 0, 0 },
 };
 
-pub const AMD_QUEUE_PROPERTIES_ENABLE_TRAP_HANDLER: u32 = 1 << 0;
 pub const AMD_QUEUE_PROPERTIES_IS_PTR64: u32 = 1 << 1;
-pub const AMD_QUEUE_PROPERTIES_ENABLE_PROFILING: u32 = 1 << 3;
 
 /// 256-byte AMD HSA AQL Queue Descriptor (`amd_queue_t` from ROCr `amd_hsa_queue.h`).
 /// CP locates this descriptor from `read_pointer_address - read_dispatch_id_field_base_byte_offset`.
@@ -366,7 +321,6 @@ comptime {
     if (@sizeOf(KfdMapMemoryToGpuArgs) != 24) @compileError("KfdMapMemoryToGpuArgs size mismatch");
     if (@sizeOf(KfdUnmapMemoryFromGpuArgs) != 24) @compileError("KfdUnmapMemoryFromGpuArgs size mismatch");
     if (@sizeOf(HsaKernelDispatchPacket) != 64) @compileError("HsaKernelDispatchPacket size mismatch");
-    if (@sizeOf(HsaBarrierAndPacket) != 64) @compileError("HsaBarrierAndPacket size mismatch");
     if (@sizeOf(AmdHsaSignal) != 64) @compileError("AmdHsaSignal size mismatch");
     if (@sizeOf(KfdRuntimeEnableArgs) != 16) @compileError("KfdRuntimeEnableArgs size mismatch");
     if (@sizeOf(KfdCreateEventArgs) != 32) @compileError("KfdCreateEventArgs size mismatch");

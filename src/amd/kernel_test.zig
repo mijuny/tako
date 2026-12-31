@@ -6,9 +6,10 @@ const amd_hsaco = @import("../hal/amd/hsaco.zig");
 const amd_kfd = @import("../hal/amd/kfd.zig");
 const amd_replay = @import("../hal/amd/replay.zig");
 const capabilities = @import("../hal/capabilities.zig");
-const kabi = @import("../kernels/abi.zig");
+const kabi = @import("../kernels/amd/abi.zig");
+const sabi = @import("../kernels/abi.zig");
 const cli_args = @import("../cli_args.zig");
-const weights_mod = @import("../weights.zig");
+const weights_mod = @import("../tensor_io.zig");
 
 const QWEN4_HSACO_GFX1200 = @embedFile("../kernels/amd/hsaco/qwen4_gfx1200.hsaco");
 const nowNs = cli_args.nowNs;
@@ -135,7 +136,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         }
         capabilities.cpuStoreFence();
 
-        const a = kabi.RmsNormArgs{
+        const a = sabi.RmsNormArgs{
             .x_addr = buf_x.gpu_va,
             .w_addr = buf_sb.gpu_va,
             .out_addr = buf_y.gpu_va,
@@ -184,7 +185,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             }
         }
         capabilities.cpuStoreFence();
-        const a = kabi.Qwen4EmbedAffine8Args{
+        const a = sabi.Qwen4EmbedAffine8Args{
             .w_addr = buf_w.gpu_va,
             .s_addr = buf_sb.gpu_va,
             .b_addr = buf_sb.gpu_va + 16384 * 2,
@@ -233,7 +234,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         }
         capabilities.cpuStoreFence();
 
-        const a = kabi.Qwen4QmmAffine8Args{
+        const a = sabi.Qwen4QmmAffine8Args{
             .x_addr = buf_x.gpu_va,
             .w_addr = buf_w.gpu_va,
             .s_addr = buf_sb.gpu_va,
@@ -321,7 +322,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         for (0..M * blk16 * 3) |i| w32[i] = @truncate((i *% 0x27d4_eb2d) ^ 0x1357_9bdf);
         capabilities.cpuStoreFence();
 
-        const a = kabi.Qwen4QmmAffine6Args{
+        const a = sabi.Qwen4QmmAffine6Args{
             .x_addr = buf_x.gpu_va,
             .w_addr = buf_w.gpu_va,
             .s_addr = buf_sb.gpu_va,
@@ -405,7 +406,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         }
         capabilities.cpuStoreFence();
 
-        const gu = kabi.Qwen4MoeGateUpArgs{
+        const gu = sabi.Qwen4MoeGateUpArgs{
             .x_addr = buf_x.gpu_va,
             .gw_addr = buf_w.gpu_va,
             .gs_addr = buf_sb.gpu_va + gs_off * 2,
@@ -473,7 +474,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         sh_eg16[0] = f32ToBf16(0.0); // sigmoid(0) = 0.5
         capabilities.cpuStoreFence();
 
-        const dn = kabi.Qwen4MoeDownFusedArgs{
+        const dn = sabi.Qwen4MoeDownFusedArgs{
             .mid_addr = buf_y.gpu_va,
             .w_addr = buf_w.gpu_va,
             .s_addr = buf_sb.gpu_va + gs_off * 2,
@@ -527,7 +528,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         const k_mgu_t = try dev.getKernel(&mod, QWEN4_HSACO_GFX1200, "amd_moe_gate_up_tier");
         const k_mdn_t = try dev.getKernel(&mod, QWEN4_HSACO_GFX1200, "amd_moe_down_fused_tier");
         const tbl_off: usize = 32768;
-        const tbl_ptr: [*]kabi.AmdExpertTierEntry = @ptrCast(@alignCast(buf_aux.host_ptr.? + tbl_off));
+        const tbl_ptr: [*]sabi.ExpertTierEntry = @ptrCast(@alignCast(buf_aux.host_ptr.? + tbl_off));
         const exp_gu_w_bytes: u64 = H * (K / 2);
         const exp_gu_sb_bytes: u64 = H * gpr_gu * 2;
         const exp_dn_w_bytes: u64 = K * (H / 2);
@@ -609,7 +610,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         }
         capabilities.cpuStoreFence();
 
-        const gd = kabi.Qwen4GdnDeltaArgs{
+        const gd = sabi.Qwen4GdnDeltaArgs{
             .qkv_addr = buf_x.gpu_va,
             .a_addr = buf_sb.gpu_va,
             .b_addr = buf_sb.gpu_va + 256 * 2,
@@ -728,7 +729,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         for (0..NE * D) |i| w16[i] = f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + 5) % 37)) - 18)) * 0.02);
         capabilities.cpuStoreFence();
 
-        const r0 = kabi.Qwen4MoeRouterArgs{
+        const r0 = sabi.Qwen4MoeRouterArgs{
             .x_addr = buf_x.gpu_va,
             .w_addr = buf_w.gpu_va,
             .idx_out_addr = buf_y.gpu_va,
@@ -739,7 +740,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             .phase = 0,
         };
         const us_r0 = try runSingleAmdKernel(&dev, k_rt, .{ NE / 4, S, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&r0));
-        const r1 = kabi.Qwen4MoeRouterArgs{
+        const r1 = sabi.Qwen4MoeRouterArgs{
             .x_addr = buf_y.gpu_va,
             .w_addr = 0,
             .idx_out_addr = buf_aux.gpu_va,
@@ -804,7 +805,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         capabilities.cpuStoreFence();
 
         // KV cache in buf_w: k_cache @0 (2*64*256), v_cache @65536, k_sc @131072, v_sc @196608, q_out @262144
-        const qkr = kabi.Qwen4AttnQkRopeQ8Args{
+        const qkr = sabi.Qwen4AttnQkRopeQ8Args{
             .qg_in_addr = buf_x.gpu_va,
             .k_in_addr = buf_sb.gpu_va,
             .v_in_addr = buf_sb.gpu_va + 32768 * 2,
@@ -823,7 +824,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         const us_qkr = try runSingleAmdKernel(&dev, k_qkr, .{ 20, S, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&qkr));
 
         // Unsplit SDPA (phase 0) -> buf_y @0
-        const sd0 = kabi.Qwen4AttnSdpaQ8Args{
+        const sd0 = sabi.Qwen4AttnSdpaQ8Args{
             .q_addr = buf_w.gpu_va + 262144,
             .qg_addr = buf_x.gpu_va,
             .k_cache_addr = buf_w.gpu_va,
@@ -900,7 +901,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         lb16[248319] = f32ToBf16(11.0);
         capabilities.cpuStoreFence();
 
-        var am = kabi.Qwen4ArgmaxFastArgs{
+        var am = sabi.Qwen4ArgmaxFastArgs{
             .logits_bf16 = buf_w.gpu_va,
             .part_val_addr = buf_aux.gpu_va,
             .part_idx_addr = buf_aux.gpu_va + 4096,
@@ -914,7 +915,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         am.phase = 1;
         const us_a1 = try runSingleAmdKernel(&dev, k_am, .{ 1, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&am));
 
-        const cc = kabi.Qwen4CandCompactArgs{
+        const cc = sabi.Qwen4CandCompactArgs{
             .logits_bf16 = buf_w.gpu_va,
             .out_val_addr = buf_y.gpu_va + 256,
             .cand_cnt_addr = buf_y.gpu_va + 512,
@@ -966,7 +967,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
             dev.destroyQueueChecked() catch {};
             g.deinit(&dev);
         }
-        const rms_a = kabi.RmsNormArgs{
+        const rms_a = sabi.RmsNormArgs{
             .x_addr = buf_x.gpu_va,
             .w_addr = buf_sb.gpu_va,
             .out_addr = buf_x.gpu_va + 65536,
@@ -976,7 +977,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         };
         try g.addDispatch(k_rms, .{ 1, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&rms_a));
         g.addBarrier();
-        const q8_a = kabi.Qwen4QmmAffine8Args{
+        const q8_a = sabi.Qwen4QmmAffine8Args{
             .x_addr = buf_x.gpu_va + 65536,
             .w_addr = buf_w.gpu_va,
             .s_addr = buf_sb.gpu_va + sc_off * 2,
@@ -990,7 +991,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         };
         try g.addDispatch(k_q8, .{ M / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&q8_a));
         g.addBarrier();
-        var am0 = kabi.Qwen4ArgmaxFastArgs{
+        var am0 = sabi.Qwen4ArgmaxFastArgs{
             .logits_bf16 = buf_y.gpu_va,
             .part_val_addr = buf_aux.gpu_va,
             .part_idx_addr = buf_aux.gpu_va + 4096,
@@ -1062,28 +1063,28 @@ test "parse embedded qwen4_gfx1200.hsaco and verify 24 inference kernel ABIs + z
     try amd_hsaco.loadSegments(QWEN4_HSACO_GFX1200, img, buf, 0x2_0000_0000);
 
     const expected = [_]struct { name: []const u8, sz: u32 }{
-        .{ .name = "amd_rmsnorm", .sz = @sizeOf(kabi.RmsNormArgs) },
-        .{ .name = "amd_embed_affine8", .sz = @sizeOf(kabi.Qwen4EmbedAffine8Args) },
-        .{ .name = "amd_qmm_affine8", .sz = @sizeOf(kabi.Qwen4QmmAffine8Args) },
-        .{ .name = "amd_qmm_affine8_wmma", .sz = @sizeOf(kabi.Qwen4QmmAffine8Args) },
-        .{ .name = "amd_qmm_affine6", .sz = @sizeOf(kabi.Qwen4QmmAffine6Args) },
-        .{ .name = "amd_moe_gate_up", .sz = @sizeOf(kabi.Qwen4MoeGateUpArgs) },
-        .{ .name = "amd_moe_down_fused", .sz = @sizeOf(kabi.Qwen4MoeDownFusedArgs) },
-        .{ .name = "amd_gdn_delta", .sz = @sizeOf(kabi.Qwen4GdnDeltaArgs) },
+        .{ .name = "amd_rmsnorm", .sz = @sizeOf(sabi.RmsNormArgs) },
+        .{ .name = "amd_embed_affine8", .sz = @sizeOf(sabi.Qwen4EmbedAffine8Args) },
+        .{ .name = "amd_qmm_affine8", .sz = @sizeOf(sabi.Qwen4QmmAffine8Args) },
+        .{ .name = "amd_qmm_affine8_wmma", .sz = @sizeOf(sabi.Qwen4QmmAffine8Args) },
+        .{ .name = "amd_qmm_affine6", .sz = @sizeOf(sabi.Qwen4QmmAffine6Args) },
+        .{ .name = "amd_moe_gate_up", .sz = @sizeOf(sabi.Qwen4MoeGateUpArgs) },
+        .{ .name = "amd_moe_down_fused", .sz = @sizeOf(sabi.Qwen4MoeDownFusedArgs) },
+        .{ .name = "amd_gdn_delta", .sz = @sizeOf(sabi.Qwen4GdnDeltaArgs) },
         .{ .name = "amd_wmma_bf16_probe", .sz = @sizeOf(WmmaProbeArgs) },
-        .{ .name = "amd_hc_fuse", .sz = @sizeOf(kabi.Qwen4HcFuseArgs) },
-        .{ .name = "amd_ple_gate", .sz = @sizeOf(kabi.Qwen4PlePostArgs) },
-        .{ .name = "amd_ple_conv", .sz = @sizeOf(kabi.Qwen4PlePostArgs) },
-        .{ .name = "amd_gdn_conv", .sz = @sizeOf(kabi.Qwen4GdnConvArgs) },
-        .{ .name = "amd_rmsnorm_gated", .sz = @sizeOf(kabi.Qwen4RmsNormGatedArgs) },
-        .{ .name = "amd_attn_qk_rope_q8", .sz = @sizeOf(kabi.Qwen4AttnQkRopeQ8Args) },
-        .{ .name = "amd_attn_sdpa_q8", .sz = @sizeOf(kabi.Qwen4AttnSdpaQ8Args) },
-        .{ .name = "amd_moe_router", .sz = @sizeOf(kabi.Qwen4MoeRouterArgs) },
-        .{ .name = "amd_sh_gate_up", .sz = @sizeOf(kabi.Qwen4ShGateUpArgs) },
+        .{ .name = "amd_hc_fuse", .sz = @sizeOf(sabi.Qwen4HcFuseArgs) },
+        .{ .name = "amd_ple_gate", .sz = @sizeOf(sabi.Qwen4PlePostArgs) },
+        .{ .name = "amd_ple_conv", .sz = @sizeOf(sabi.Qwen4PlePostArgs) },
+        .{ .name = "amd_gdn_conv", .sz = @sizeOf(sabi.Qwen4GdnConvArgs) },
+        .{ .name = "amd_rmsnorm_gated", .sz = @sizeOf(sabi.Qwen4RmsNormGatedArgs) },
+        .{ .name = "amd_attn_qk_rope_q8", .sz = @sizeOf(sabi.Qwen4AttnQkRopeQ8Args) },
+        .{ .name = "amd_attn_sdpa_q8", .sz = @sizeOf(sabi.Qwen4AttnSdpaQ8Args) },
+        .{ .name = "amd_moe_router", .sz = @sizeOf(sabi.Qwen4MoeRouterArgs) },
+        .{ .name = "amd_sh_gate_up", .sz = @sizeOf(sabi.Qwen4ShGateUpArgs) },
         .{ .name = "amd_sh_gate_up_wmma", .sz = @sizeOf(kabi.AmdShGateUpWmmaArgs) },
-        .{ .name = "amd_argmax_fast", .sz = @sizeOf(kabi.Qwen4ArgmaxFastArgs) },
-        .{ .name = "amd_cand_compact", .sz = @sizeOf(kabi.Qwen4CandCompactArgs) },
-        .{ .name = "amd_mtp_prep", .sz = @sizeOf(kabi.Qwen4MtpPrepArgs) },
+        .{ .name = "amd_argmax_fast", .sz = @sizeOf(sabi.Qwen4ArgmaxFastArgs) },
+        .{ .name = "amd_cand_compact", .sz = @sizeOf(sabi.Qwen4CandCompactArgs) },
+        .{ .name = "amd_mtp_prep", .sz = @sizeOf(sabi.Qwen4MtpPrepArgs) },
         .{ .name = "amd_moe_gate_up_tier", .sz = @sizeOf(kabi.AmdMoeGateUpTierArgs) },
         .{ .name = "amd_moe_down_fused_tier", .sz = @sizeOf(kabi.AmdMoeDownFusedTierArgs) },
     };

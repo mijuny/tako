@@ -8,8 +8,9 @@ const std = @import("std");
 const agx_dev = @import("../hal/apple/agx_device.zig");
 const agx_replay = @import("../hal/apple/replay.zig");
 const m5_abi = @import("../kernels/apple/mistral5_abi.zig");
+const m5_glsl = @import("../kernels/glsl/mistral5_abi.zig");
 const mistral5_agx = @import("../models/mistral5_agx.zig");
-const weights = @import("../weights.zig");
+const weights = @import("../tensor_io.zig");
 const m5_bench = @import("m5_bench.zig");
 
 const BoScope = m5_bench.BoScope;
@@ -75,7 +76,7 @@ fn expectEqF32Bits(a: []const f32, b: []const f32) !void {
     }
 }
 
-fn runDsaTopk32(c: *const Ctx, base: m5_abi.DsaTopkArgs, grid_y: u32) !void {
+fn runDsaTopk32(c: *const Ctx, base: m5_glsl.DsaTopkArgs, grid_y: u32) !void {
     var g = agx_replay.AgxReplayGraph.init(c.allocator);
     defer g.deinit(c.dev);
     g.leading_barrier = .g13x;
@@ -131,7 +132,7 @@ fn test01EmbedAndWide(c: *const Ctx) !void {
 
     const r1 = [3]f32{ 0.6, 0.3, 0.8 };
     const r2 = [3]f32{ 0.2, 0.9, 0.4 };
-    const wrn_a: m5_abi.WideReadNormArgs = .{
+    const wrn_a: m5_glsl.WideReadNormArgs = .{
         .streams_addr = st.va,
         .norm1_w_addr = nw1.va,
         .out1_addr = o1.va,
@@ -179,7 +180,7 @@ fn test01EmbedAndWide(c: *const Ctx) !void {
     const st_before = try c.allocator.dupe(u16, st.s);
     defer c.allocator.free(st_before);
 
-    const ww_a: m5_abi.WideWriteArgs = .{
+    const ww_a: m5_glsl.WideWriteArgs = .{
         .streams_addr = st.va,
         .update1_addr = o1.va,
         .update2_addr = upd2.va,
@@ -219,7 +220,7 @@ fn test01EmbedAndWide(c: *const Ctx) !void {
     wrn_ref.out1_addr = o1_ref.va;
     wrn_ref.out2_addr = o2_ref.va;
     _ = try c.run(c.ks.wide_read_norm, .{ S, 1, 1 }, wrn_ref);
-    const wwrn_a: m5_abi.WideWriteReadNormArgs = .{
+    const wwrn_a: m5_glsl.WideWriteReadNormArgs = .{
         .streams_addr = st_fused.va,
         .update1_addr = o1.va,
         .update2_addr = upd2.va,
@@ -293,7 +294,7 @@ fn test02Bf16Matmul(c: *const Ctx) !void {
     var worst_m: f32 = 0.0;
     for (0..4) |mode_u| {
         const mode: u32 = @intCast(mode_u);
-        const av: m5_abi.Bf16MatmulArgs = .{ .x_addr = x.va, .w_addr = w.va, .y_addr = yg.gpu_va, .extra_addr = ex.va, .M = M, .K = K, .S = S, .out_mode = mode };
+        const av: m5_glsl.Bf16MatmulArgs = .{ .x_addr = x.va, .w_addr = w.va, .y_addr = yg.gpu_va, .extra_addr = ex.va, .M = M, .K = K, .S = S, .out_mode = mode };
         var am = av;
         am.y_addr = ym.gpu_va;
         _ = try c.run(c.ks.bf16_gemv, .{ (M + 3) / 4, S, 1 }, av);
@@ -341,7 +342,7 @@ fn test03Fp8Matmul(c: *const Ctx) !void {
     c.fillBf16(x.s, 0.0, 3.0);
     try weights.quantizeBf16ToFp8Block32(std.mem.sliceAsBytes(w_bf16), wf.s, sf.s);
 
-    const av: m5_abi.Fp8MatmulArgs = .{ .x_addr = x.va, .w_addr = wf.va, .s_addr = sf.va, .y_addr = yv.va, .M = M, .K = K, .S = S, .out_mode = 2 };
+    const av: m5_glsl.Fp8MatmulArgs = .{ .x_addr = x.va, .w_addr = wf.va, .s_addr = sf.va, .y_addr = yv.va, .M = M, .K = K, .S = S, .out_mode = 2 };
     var am = av;
     am.y_addr = ym.va;
     _ = try c.run(c.ks.fp8_gemv, .{ (M + 3) / 4, S, 1 }, av);
@@ -600,7 +601,7 @@ fn test05DsaAndMqa(c: *const Ctx) !void {
         c.fillF32(w5.s, 0.0, 1.2);
         @memset(sc5.s, -999.0);
         @memset(sc5_cm.s, -999.0);
-        const a5: m5_abi.DsaScoreArgs = .{ .q_idx_addr = q5.va, .k_idx_cache = k_idx.va, .w_idx_addr = w5.va, .scores_addr = sc5.va, .pos_addr = pos5.va, .pos0 = 0, .kv_stride = KV_STRIDE, .S = S5, .num_wgs_x = 64 };
+        const a5: m5_glsl.DsaScoreArgs = .{ .q_idx_addr = q5.va, .k_idx_cache = k_idx.va, .w_idx_addr = w5.va, .scores_addr = sc5.va, .pos_addr = pos5.va, .pos0 = 0, .kv_stride = KV_STRIDE, .S = S5, .num_wgs_x = 64 };
         var a5_cm = a5;
         a5_cm.scores_addr = sc5_cm.va;
         _ = try c.run(c.ks.dsa_score, .{ 64, (S5 + 3) / 4, 1 }, a5);
@@ -639,7 +640,7 @@ fn test05DsaAndMqa(c: *const Ctx) !void {
             const cs = @min(STRIPE_N, S_STR - q0_st);
             @memset(sc_st.s, -999.0);
             @memset(sc_st_cm.s, -999.0);
-            const sa_st: m5_abi.DsaScoreArgs = .{
+            const sa_st: m5_glsl.DsaScoreArgs = .{
                 .q_idx_addr = q_st.va + @as(u64, q0_st) * 512 * 2,
                 .k_idx_cache = k_idx.va,
                 .w_idx_addr = w_st.va + @as(u64, q0_st) * 16,
@@ -753,7 +754,7 @@ fn test05DsaAndMqa(c: *const Ctx) !void {
     }
 
     // Sparse MQA SDPA: 1-pass + Split-K 32 (scalar & CM w/ NaN-poisoned partials) + CPU oracle
-    const sdpa_a: m5_abi.SparseMqaSdpaArgs = .{
+    const sdpa_a: m5_glsl.SparseMqaSdpaArgs = .{
         .q_addr = q_mqa.va,
         .k_cache_addr = k_cache.va,
         .v_cache_addr = v_cache.va,
@@ -882,10 +883,10 @@ fn test06MoeDirectAndGrouped(c: *const Ctx) !void {
     const pos5 = std.mem.indexOfScalar(u32, idx.s[0..TOPK], 5) orelse return error.OracleMismatch;
     if (!(pos2 < pos5)) return error.OracleMismatch;
 
-    const exp_bo = try bos.alloc(NUM_TEST_EXPERTS * m5_abi.EXP_TOTAL_BYTES, false, true);
+    const exp_bo = try bos.alloc(NUM_TEST_EXPERTS * m5_glsl.EXP_TOTAL_BYTES, false, true);
     const exp_bytes = exp_bo.hostSlice().?;
     for (0..NUM_TEST_EXPERTS) |e| {
-        const base = e * @as(usize, @intCast(m5_abi.EXP_TOTAL_BYTES));
+        const base = e * @as(usize, @intCast(m5_glsl.EXP_TOTAL_BYTES));
         for (0..1_572_864) |i| exp_bytes[base + i] = if (i < 64) @as(u8, @truncate(i & 0x0f)) else @truncate((i *% 73 +% e *% 19) & 0xff);
         for (0..98_304) |i| exp_bytes[base + 1_572_864 + i] = if (i == 0) 255 else if (i == 1) 128 else if (i == 2) 129 else @as(u8, @intCast(120 + (i + e) % 8));
         for (0..1_572_864) |i| exp_bytes[base + 1_671_168 + i] = if (i < 64) @as(u8, @truncate(i & 0x0f)) else @truncate((i *% 41 +% e *% 29) & 0xff);
@@ -954,7 +955,7 @@ fn test06MoeDirectAndGrouped(c: *const Ctx) !void {
     const mid_cpu = try c.allocator.alloc(u16, H_MOE);
     defer c.allocator.free(mid_cpu);
     for (0..TOPK) |k_slot| {
-        const base = @as(usize, idx.s[k_slot]) * @as(usize, @intCast(m5_abi.EXP_TOTAL_BYTES));
+        const base = @as(usize, idx.s[k_slot]) * @as(usize, @intCast(m5_glsl.EXP_TOTAL_BYTES));
         for (0..H_MOE) |r| {
             var acc: f64 = 0.0;
             for (0..K_LAT / 32) |blk| {
@@ -1006,7 +1007,7 @@ fn test07ArgmaxAndCompact(c: *const Ctx) !void {
     var g = agx_replay.AgxReplayGraph.init(c.allocator);
     defer g.deinit(c.dev);
     g.leading_barrier = .g13x;
-    var am: m5_abi.ArgmaxF32Args = .{
+    var am: m5_glsl.ArgmaxF32Args = .{
         .logits_f32 = l.va,
         .part_val_addr = pv.gpu_va,
         .part_idx_addr = pi.gpu_va,
@@ -1145,7 +1146,7 @@ fn test09Fp8Gemm64AndTwoStageLm(c: *const Ctx) !void {
     c.fillBf16(x64.s, 0.0, 1.2);
     c.fillBf16(wbf_tmp, 0.0, 0.6);
     try weights.quantizeBf16ToFp8Block32(std.mem.sliceAsBytes(wbf_tmp), wf64.s, sf64.s);
-    const a32: m5_abi.Fp8MatmulArgs = .{ .x_addr = x64.va, .w_addr = wf64.va, .s_addr = sf64.va, .y_addr = y32.va, .M = M64, .K = K64, .S = S64, .out_mode = 2 };
+    const a32: m5_glsl.Fp8MatmulArgs = .{ .x_addr = x64.va, .w_addr = wf64.va, .s_addr = sf64.va, .y_addr = y32.va, .M = M64, .K = K64, .S = S64, .out_mode = 2 };
     var a64 = a32;
     a64.y_addr = y64.va;
     _ = try c.run(c.ks.fp8_gemm, .{ (M64 + 63) / 64, (S64 + 31) / 32, 1 }, a32);
@@ -1213,7 +1214,7 @@ fn test09Fp8Gemm64AndTwoStageLm(c: *const Ctx) !void {
         gr.leading_barrier = .g13x;
         try gr.add(c.ks.bf16_gemv_s4, .{ VL / 4, 1, 1 }, .{ .x_addr = xl.va, .w_addr = w_bf.va, .y_addr = log_ref.va, .M = VL, .K = KL, .S = SL, .out_mode = 2 }, .g13x);
         for (0..SL) |sl_i| {
-            var am: m5_abi.ArgmaxF32Args = .{
+            var am: m5_glsl.ArgmaxF32Args = .{
                 .logits_f32 = log_ref.va + @as(u64, sl_i) * VL * 4,
                 .part_val_addr = pv.gpu_va,
                 .part_idx_addr = pi.gpu_va,
@@ -1251,7 +1252,7 @@ fn test09Fp8Gemm64AndTwoStageLm(c: *const Ctx) !void {
         var g2 = agx_replay.AgxReplayGraph.init(c.allocator);
         defer g2.deinit(c.dev);
         g2.leading_barrier = .g13x;
-        var csf: m5_abi.LmCsFilterArgs = .{
+        var csf: m5_glsl.LmCsFilterArgs = .{
             .x_addr = xl.va,
             .x_save_addr = xsave.gpu_va,
             .logits_fp8_addr = log_2s.va,
@@ -1275,7 +1276,7 @@ fn test09Fp8Gemm64AndTwoStageLm(c: *const Ctx) !void {
         try g2.add(c.ks.lm_cs_filter, .{ 16, SL, 1 }, csf, .g13x);
         csf.phase = 3;
         try g2.add(c.ks.lm_cs_filter, .{ 16, SL, 1 }, csf, .g13x);
-        var rsc: m5_abi.LmBf16RescoreArgs = .{
+        var rsc: m5_glsl.LmBf16RescoreArgs = .{
             .x_addr = xl.va,
             .w_addr = w_bf.va,
             .rescore_cnt_addr = rcnt.va,
@@ -1299,7 +1300,7 @@ fn test09Fp8Gemm64AndTwoStageLm(c: *const Ctx) !void {
         try g2.add(c.ks.lm_bf16_rescore, .{ 1, SL, 1 }, rsc, .g13x);
         try g2.add(c.ks.bf16_gemv_s4, .{ VL / 4, 1, 1 }, .{ .x_addr = xl.va, .w_addr = w_bf.va, .y_addr = log_2s.va, .extra_addr = ovf.va, .M = VL, .K = KL, .S = SL, .out_mode = 4 }, .g13x);
         for (0..SL) |sl_i| {
-            var am: m5_abi.ArgmaxF32Args = .{
+            var am: m5_glsl.ArgmaxF32Args = .{
                 .logits_f32 = log_2s.va + @as(u64, sl_i) * VL * 4,
                 .part_val_addr = pv.gpu_va,
                 .part_idx_addr = pi.gpu_va,
@@ -1399,7 +1400,7 @@ fn test10GdpSplit(c: *const Ctx) !void {
     c.fillBf16(on.s, 1.0, 1.0);
     c.fillF32(st_init.s, 0.0, 0.2);
 
-    const da_ref: m5_abi.GdpDeltaH3Args = .{
+    const da_ref: m5_glsl.GdpDeltaH3Args = .{
         .q_addr = q.va,
         .k_addr = k_b.va,
         .v_addr = v_b.va,
@@ -1596,7 +1597,7 @@ fn test12GdpConvDeltaFused(c: *const Ctx) !void {
     try g_ref.compile(c.dev, c.mod, false);
     _ = try g_ref.submitAndWait(c.dev, TIMEOUT_NS);
 
-    const cda: m5_abi.GdpConvDeltaH3Args = .{
+    const cda: m5_glsl.GdpConvDeltaH3Args = .{
         .q_addr = q.va,
         .k_addr = k_b.va,
         .v_addr = v_b.va,
@@ -1663,7 +1664,7 @@ fn test13SparseMqaSdpaCm(c: *const Ctx) !void {
     c.fillBf16(k_d.s, 0.0, 1.4);
     c.fillBf16(v_d.s, 0.0, 2.0);
 
-    var da_ref: m5_abi.SparseMqaSdpaArgs = .{
+    var da_ref: m5_glsl.SparseMqaSdpaArgs = .{
         .q_addr = q.va,
         .k_cache_addr = k_d.va,
         .v_cache_addr = v_d.va,
@@ -1736,7 +1737,7 @@ fn test14Fp8Gemm64x128(c: *const Ctx) !void {
     c.fillBf16(ex.s, 0.0, 1.0);
 
     for ([_]u32{ 0, 1, 2, 3 }) |om| {
-        const ar: m5_abi.Fp8MatmulArgs = .{ .x_addr = x.va, .w_addr = w.va, .s_addr = s_b.va, .y_addr = y_r.gpu_va, .extra_addr = ex.va, .M = M, .K = K, .S = S, .out_mode = om };
+        const ar: m5_glsl.Fp8MatmulArgs = .{ .x_addr = x.va, .w_addr = w.va, .s_addr = s_b.va, .y_addr = y_r.gpu_va, .extra_addr = ex.va, .M = M, .K = K, .S = S, .out_mode = om };
         var an = ar;
         an.y_addr = y_n.gpu_va;
         _ = try c.run(c.ks.fp8_gemm_64, .{ (M + 63) / 64, (S + 63) / 64, 1 }, ar);
@@ -1799,7 +1800,7 @@ fn test15MoeGroupedT32(c: *const Ctx) !void {
             .max_tiles = MAX_T15,
             .tile_t = if (is_t32) 32 else 16,
         }, .g13x);
-        const w1a: m5_abi.MoeW1GroupedArgs = .{
+        const w1a: m5_glsl.MoeW1GroupedArgs = .{
             .x_addr = x.va,
             .experts_base_va = exp_b.gpu_va,
             .tile_expert_addr = te.gpu_va,
@@ -1810,7 +1811,7 @@ fn test15MoeGroupedT32(c: *const Ctx) !void {
             .H = H15,
             .K = K15,
         };
-        const w2a: m5_abi.MoeW2GroupedArgs = .{
+        const w2a: m5_glsl.MoeW2GroupedArgs = .{
             .mid_addr = if (is_t32) mid32.va else mid16.va,
             .experts_base_va = exp_b.gpu_va,
             .tile_expert_addr = te.gpu_va,

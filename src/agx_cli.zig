@@ -3,7 +3,8 @@
 
 const std = @import("std");
 const agx_dev = @import("hal/apple/agx_device.zig");
-const agx_m5_test = @import("agx_m5_test.zig");
+const m5_kernel_test = @import("agx/m5_kernel_test.zig");
+const m5_bench = @import("agx/m5_bench.zig");
 const bringup = @import("agx/bringup_cli.zig");
 const mistral5_agx = @import("models/mistral5_agx.zig");
 const qwen4_agx = @import("models/qwen4_agx.zig");
@@ -13,9 +14,6 @@ const sampler = @import("sampler.zig");
 
 pub const AgxCliError = bringup.AgxCliError;
 pub const cmdAgxProbe = bringup.cmdAgxProbe;
-pub const cmdAgxLaunchTest = bringup.cmdAgxLaunchTest;
-pub const cmdAgxMembw = bringup.cmdAgxMembw;
-pub const cmdAgxChainBench = bringup.cmdAgxChainBench;
 
 fn openAgxDevice(allocator: std.mem.Allocator, render_node: ?[]const u8, uma_mb: u64) !agx_dev.AgxDevice {
     const dev = try agx_dev.AgxDevice.init(allocator, .{ .render_node = render_node, .uma_mb = uma_mb });
@@ -35,17 +33,12 @@ fn rateTokPerSec(tokens: usize, elapsed_ns: u64) f64 {
 
 pub fn cmdAgxM5KernelTest(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     const common = try bringup.parseCommonArgs(args);
-    try agx_m5_test.cmdAgxM5KernelTest(allocator, common.render_node, common.uma_mb);
+    try m5_kernel_test.cmdAgxM5KernelTest(allocator, common.render_node, common.uma_mb);
 }
 
 pub fn cmdAgxM5Bench(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     const common = try bringup.parseCommonArgs(args);
-    for (args) |a| {
-        if (std.mem.eql(u8, a, "--dvfs")) {
-            return agx_m5_test.cmdAgxDvfsProbe(allocator, common.render_node, common.uma_mb);
-        }
-    }
-    try agx_m5_test.cmdAgxM5Bench(allocator, common.render_node, common.uma_mb);
+    try m5_bench.cmdAgxM5Bench(allocator, common.render_node, common.uma_mb);
 }
 
 pub fn cmdAgxM5MtpTest(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
@@ -73,7 +66,7 @@ pub fn cmdAgxM5MtpTest(allocator: std.mem.Allocator, args: []const [:0]const u8)
         }
     }
     if (model_dir.len == 0) return error.MissingModelPath;
-    try agx_m5_test.cmdAgxM5MtpTest(allocator, model_dir, render_node, uma_mb, n_gen, swap_eh);
+    try m5_bench.cmdAgxM5MtpTest(allocator, model_dir, render_node, uma_mb, n_gen, swap_eh);
 }
 
 pub fn cmdAgxMistral5Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {

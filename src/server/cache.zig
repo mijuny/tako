@@ -162,13 +162,29 @@ pub const AnyPrefixSnapshot = union(enum) {
         };
     }
 
-    pub fn byteSize(self: *const AnyPrefixSnapshot) usize {
+    pub fn privateBytes(self: *const AnyPrefixSnapshot) usize {
         return switch (self.*) {
             .qwen4 => |*s| s.tokens.len * @sizeOf(u32) + s.ple_conv_state.len + s.gdn_conv_slab.len + s.gdn_state_bank.len + s.mtp_prev_tail.len,
             .mistral5 => |*s| s.tokens.len * @sizeOf(u32) + s.gdp_state.len + s.gdp_conv.len + s.mqa_kv.len + s.mtp_kv.len + s.mtp_prev_tail.len,
-            .mistral5_agx => |*s| s.tokens.len * @sizeOf(u32) + s.gdp_state.len + s.gdp_conv.len + s.mqa_kv.len + s.mtp_kv.len + s.mtp_h_tail.len,
+            .mistral5_agx => |*s| s.privateBytes(),
+            .qwen4_agx => |*s| s.privateBytes(),
+        };
+    }
+
+    pub fn byteSize(self: *const AnyPrefixSnapshot) usize {
+        return switch (self.*) {
+            .qwen4, .mistral5 => self.privateBytes(),
+            .mistral5_agx => |*s| s.byteSize(),
             .qwen4_agx => |*s| s.byteSize(),
         };
+    }
+
+    pub fn visitKvBlocks(self: *const AnyPrefixSnapshot, ctx: anytype, comptime cb: fn (@TypeOf(ctx), u64, usize) void) void {
+        switch (self.*) {
+            .mistral5_agx => |*s| s.visitKvBlocks(ctx, cb),
+            .qwen4_agx => |*s| s.visitKvBlocks(ctx, cb),
+            .qwen4, .mistral5 => {},
+        }
     }
 };
 
@@ -214,20 +230,95 @@ pub const PrefixCache = struct {
         }
     }
 
-    pub fn totalBytes(self: *const PrefixCache) usize {
-        var total: usize = 0;
-        for (self.snaps) |s_opt| {
-            if (s_opt) |sp| total += sp.byteSize();
+    const BlockDedupAcc = struct {
+        const STACK_CAP: usize = 4096;
+        const STACK_MASK: usize = STACK_CAP - 1;
+        stack_keys: [STACK_CAP]u64 = .{0} ** STACK_CAP,
+        stack_used: usize = 0,
+        overflow: std.AutoHashMapUnmanaged(u64, void) = .{},
+        allocator: std.mem.Allocator,
+        total_bytes: usize = 0,
+
+        fn deinit(self: *@This()) void {
+            self.overflow.deinit(self.allocator);
         }
-        return total;
+
+        fn addBlock(self: *@This(), block_id: u64, byte_len: usize) void {
+            if (block_id == 0) {
+                self.total_bytes += byte_len;
+                return;
+            }
+            if (self.overflow.count() == 0 and self.stack_used < (STACK_CAP * 3) / 4) {
+                var idx: usize = @truncate((block_id *% 0x9E37_79B9_7F4A_7C15) >> 52);
+                while (true) {
+                    const k = self.stack_keys[idx];
+                    if (k == block_id) return;
+                    if (k == 0) {
+                        self.stack_keys[idx] = block_id;
+                        self.stack_used += 1;
+                        self.total_bytes += byte_len;
+                        return;
+                    }
+                    idx = (idx + 1) & STACK_MASK;
+                }
+            }
+            // Spill stack keys into overflow map once if > 3072 unique blocks.
+            if (self.overflow.count() == 0) {
+                self.overflow.ensureTotalCapacity(self.allocator, @intCast(self.stack_used + 64)) catch {
+                    self.total_bytes += byte_len; // Conservative fallback on OOM
+                    return;
+                };
+                for (self.stack_keys) |k| {
+                    if (k != 0) self.overflow.putAssumeCapacity(k, {});
+                }
+            }
+            const gop = self.overflow.getOrPut(self.allocator, block_id) catch {
+                self.total_bytes += byte_len;
+                return;
+            };
+            if (!gop.found_existing) self.total_bytes += byte_len;
+        }
+    };
+
+    /// Compute exact deduplicated physical byte footprint of `slots[lo..hi] \ {exclude_a, exclude_b}`
+    /// union optional `incoming` snapshot.
+    fn unionBytesEx(
+        self: *const PrefixCache,
+        lo: usize,
+        hi: usize,
+        exclude_a: ?usize,
+        exclude_b: ?usize,
+        incoming: ?*const AnyPrefixSnapshot,
+    ) usize {
+        var acc = BlockDedupAcc{ .allocator = self.allocator };
+        defer acc.deinit();
+        const cb = struct {
+            fn visit(a: *BlockDedupAcc, id: u64, len: usize) void {
+                a.addBlock(id, len);
+            }
+        }.visit;
+
+        for (lo..hi) |i| {
+            if (exclude_a != null and i == exclude_a.?) continue;
+            if (exclude_b != null and i == exclude_b.?) continue;
+            if (self.snaps[i]) |*sp| {
+                acc.total_bytes += sp.privateBytes();
+                sp.visitKvBlocks(&acc, cb);
+            }
+        }
+        if (incoming) |inc| {
+            acc.total_bytes += inc.privateBytes();
+            inc.visitKvBlocks(&acc, cb);
+        }
+        return acc.total_bytes;
+    }
+
+    pub fn totalBytes(self: *const PrefixCache) usize {
+        return self.unionBytesEx(0, MAX_SNAPS, null, null, null);
     }
 
     pub fn sysBytes(self: *const PrefixCache) usize {
-        var total: usize = 0;
-        for (self.snaps[0..SYS_SLOTS]) |s_opt| {
-            if (s_opt) |sp| total += sp.byteSize();
-        }
-        return total;
+        return self.unionBytesEx(0, SYS_SLOTS, null, null, null);
     }
 
     const EvictLimit = enum {
@@ -251,6 +342,43 @@ pub const PrefixCache = struct {
         return victim;
     }
 
+    /// Pick the oldest LRU victim in `[lo..hi]` whose eviction actually reduces the post-replacement
+    /// union footprint (`budget_lo..budget_hi`), skipping slots with zero exclusive bytes.
+    fn findEffectiveVictim(
+        self: *const PrefixCache,
+        lo: usize,
+        hi: usize,
+        budget_lo: usize,
+        budget_hi: usize,
+        protect_slot: ?usize,
+        anon_only: bool,
+        incoming: ?*const AnyPrefixSnapshot,
+        cur_union: usize,
+    ) ?usize {
+        var best_with_blk: ?usize = null;
+        var oldest_with_blk: u64 = std.math.maxInt(u64);
+        var best_any: ?usize = null;
+        var oldest_any: u64 = std.math.maxInt(u64);
+        for (lo..hi) |i| {
+            if (protect_slot != null and i == protect_slot.?) continue;
+            const sp = &(self.snaps[i] orelse continue);
+            if (anon_only and self.slot_session[i] != 0) continue;
+            const after = self.unionBytesEx(budget_lo, budget_hi, protect_slot, i, incoming);
+            if (after >= cur_union) continue; // Zero bytes freed -> skip!
+            const freed = cur_union - after;
+            const lru = self.slot_lru[i];
+            if (freed > sp.privateBytes() and lru < oldest_with_blk) {
+                oldest_with_blk = lru;
+                best_with_blk = i;
+            }
+            if (lru < oldest_any) {
+                oldest_any = lru;
+                best_any = i;
+            }
+        }
+        return best_with_blk orelse best_any;
+    }
+
     fn evictSlot(self: *PrefixCache, v: usize) void {
         if (self.snaps[v]) |*old| {
             old.deinit(self.allocator);
@@ -261,27 +389,30 @@ pub const PrefixCache = struct {
         self.slot_lru[v] = 0;
     }
 
-    fn enforceBudget(self: *PrefixCache, incoming_bytes: usize, protect_slot: ?usize, limit: EvictLimit) bool {
-        while (self.totalBytes() + incoming_bytes > self.max_cache_bytes) {
-            // Tier 1a: Evict oldest ANONYMOUS turn-end slot first
-            var victim = self.findOldestInRange(PROMPT_SLOTS, MAX_SNAPS, protect_slot, true);
+    fn enforceBudget(self: *PrefixCache, incoming: *const AnyPrefixSnapshot, target_slot: usize, limit: EvictLimit) bool {
+        while (true) {
+            const cur_union = self.unionBytesEx(0, MAX_SNAPS, target_slot, null, incoming);
+            if (cur_union <= self.max_cache_bytes) return true;
+            // Tier 1a: Evict oldest ANONYMOUS turn-end slot that frees bytes
+            var victim = self.findEffectiveVictim(PROMPT_SLOTS, MAX_SNAPS, 0, MAX_SNAPS, target_slot, true, incoming, cur_union);
             if (victim == null and limit == .anon_turn_only) return false;
             // Tier 1b: Evict oldest remaining turn-end slot before any prompt-end slot
-            if (victim == null) victim = self.findOldestInRange(PROMPT_SLOTS, MAX_SNAPS, protect_slot, false);
+            if (victim == null) victim = self.findEffectiveVictim(PROMPT_SLOTS, MAX_SNAPS, 0, MAX_SNAPS, target_slot, false, incoming, cur_union);
             if (victim == null and limit == .turn_only) return false;
-            // Tier 2: Evict oldest prompt-end slot
-            if (victim == null) victim = self.findOldestInRange(SYS_SLOTS, PROMPT_SLOTS, protect_slot, false);
-            // Tier 3: Evict oldest system/LCP slot
-            if (victim == null) victim = self.findOldestInRange(0, SYS_SLOTS, protect_slot, false);
+            // Tier 2: Evict oldest prompt-end slot that frees bytes
+            if (victim == null) victim = self.findEffectiveVictim(SYS_SLOTS, PROMPT_SLOTS, 0, MAX_SNAPS, target_slot, false, incoming, cur_union);
+            // Tier 3: Evict oldest system/LCP slot that frees bytes
+            if (victim == null) victim = self.findEffectiveVictim(0, SYS_SLOTS, 0, MAX_SNAPS, target_slot, false, incoming, cur_union);
             const v = victim orelse return false;
             self.evictSlot(v);
         }
-        return true;
     }
 
-    fn enforceSysBudget(self: *PrefixCache, incoming_bytes: usize, protect_slot: ?usize) void {
-        while (self.sysBytes() + incoming_bytes > self.sys_budget_bytes) {
-            const v = self.findOldestInRange(0, SYS_SLOTS, protect_slot, false) orelse break;
+    fn enforceSysBudget(self: *PrefixCache, incoming: *const AnyPrefixSnapshot, target_slot: usize) void {
+        while (true) {
+            const cur_sys = self.unionBytesEx(0, SYS_SLOTS, target_slot, null, incoming);
+            if (cur_sys <= self.sys_budget_bytes) break;
+            const v = self.findEffectiveVictim(0, SYS_SLOTS, 0, SYS_SLOTS, target_slot, false, incoming, cur_sys) orelse break;
             self.evictSlot(v);
         }
     }
@@ -355,8 +486,8 @@ pub const PrefixCache = struct {
             owned.deinit(self.allocator);
             return;
         }
-        const in_bytes = owned.byteSize();
-        if (in_bytes > self.max_cache_bytes or (slot < SYS_SLOTS and in_bytes > self.sys_budget_bytes)) {
+        const logical_bytes = owned.byteSize();
+        if (logical_bytes > self.max_cache_bytes or (slot < SYS_SLOTS and logical_bytes > self.sys_budget_bytes)) {
             owned.deinit(self.allocator);
             return;
         }
@@ -364,10 +495,17 @@ pub const PrefixCache = struct {
             (if (session_tag == 0) .anon_turn_only else .turn_only)
         else
             .all;
+        // Validate post-replacement union budget BEFORE replacing `self.snaps[slot]` so a
+        // rejected turn-end save never destroys the existing slot!
         if (evict_limit != .all) {
-            const old_b: usize = if (self.snaps[slot]) |old| old.byteSize() else 0;
-            const net_in = in_bytes -| old_b;
-            if (!self.enforceBudget(net_in, slot, evict_limit)) {
+            if (!self.enforceBudget(&owned, slot, evict_limit)) {
+                owned.deinit(self.allocator);
+                return;
+            }
+        }
+        if (slot < SYS_SLOTS) self.enforceSysBudget(&owned, slot);
+        if (evict_limit == .all) {
+            if (!self.enforceBudget(&owned, slot, .all)) {
                 owned.deinit(self.allocator);
                 return;
             }
@@ -376,11 +514,6 @@ pub const PrefixCache = struct {
             old.deinit(self.allocator);
             self.snaps[slot] = null;
             if (count_replace_as_evict) self.evictions += 1;
-        }
-        if (slot < SYS_SLOTS) self.enforceSysBudget(in_bytes, slot);
-        if (!self.enforceBudget(in_bytes, slot, evict_limit)) {
-            owned.deinit(self.allocator);
-            return;
         }
         self.lru_clock +%= 1;
         self.snaps[slot] = owned;
@@ -712,8 +845,7 @@ fn makeSyntheticM5AgxSnap(allocator: std.mem.Allocator, doc_id: u32, tok_len: us
         .pos = @intCast(tok_len),
         .gdp_state = &.{},
         .gdp_conv = &.{},
-        .mqa_kv = kv,
-        .mtp_kv = &.{},
+        .mqa_tail = kv,
         .mtp_h_tail = tail,
         .mtp_pos = if (mtp_ready and tok_len > 0) @intCast(tok_len - 1) else 0,
         .mtp_ready = mtp_ready,
@@ -737,8 +869,8 @@ fn makeSyntheticQ4AgxSnap(allocator: std.mem.Allocator, doc_id: u32, tok_len: us
         .ple_conv_state = try allocator.dupe(u8, &empty),
         .gdn_conv = try allocator.dupe(u8, &empty),
         .gdn_state = try allocator.dupe(u8, &empty),
-        .attn_kv = kv,
-        .mtp_kv = try allocator.dupe(u8, &empty),
+        .attn_tail = kv,
+        .mtp_tail = try allocator.dupe(u8, &empty),
         .mtp_prev_tail = try allocator.dupe(u8, &empty),
     } };
 }
@@ -923,4 +1055,91 @@ test "PrefixCache initWithBudget and eviction telemetry" {
     try std.testing.expectEqual(ev0, small.evictions);
     small.saveForSession(try makeSyntheticM5AgxSnap(alloc, 14, 16, 16 * K, true), 104);
     try std.testing.expectEqual(ev0 + 1, small.evictions);
+}
+
+test "PrefixCache deduplicated shared KvBlock accounting, multi-51K coexistence & shared-victim eviction" {
+    const alloc = std.testing.allocator;
+    const kv_blocks = @import("../models/paged_kv/kv_blocks.zig");
+    const K: usize = 1024;
+
+    const makeShared = struct {
+        fn build(a: std.mem.Allocator, doc_id: u32, tok_len: usize, shared: []const *kv_blocks.KvBlock, tail_bytes: usize) !AnyPrefixSnapshot {
+            const toks = try a.alloc(u32, tok_len);
+            for (toks, 0..) |*t, i| t.* = doc_id * 100000 + @as(u32, @intCast(i));
+            const blks = try a.alloc(*kv_blocks.KvBlock, shared.len);
+            for (shared, 0..) |b, i| {
+                b.retain();
+                blks[i] = b;
+            }
+            const tail = if (tail_bytes > 0) try a.alloc(u8, tail_bytes) else @as([]u8, &.{});
+            if (tail.len > 0) @memset(tail, 0);
+            const h_tail = try a.alloc(u8, 16);
+            @memset(h_tail, 0);
+            return .{ .mistral5_agx = .{
+                .tokens = toks,
+                .pos = @intCast(tok_len),
+                .gdp_state = &.{},
+                .gdp_conv = &.{},
+                .mqa_blocks = blks,
+                .mqa_tail = tail,
+                .mtp_h_tail = h_tail,
+                .mtp_pos = @intCast(tok_len - 1),
+                .mtp_ready = true,
+            } };
+        }
+    }.build;
+
+    var cache = PrefixCache.initWithBudget(alloc, 2048 * K);
+    defer cache.deinit();
+
+    // 3 distinct 51K sessions (600K each = 1800K total), EACH with both prompt-end AND turn-end
+    // sharing the same 600K blocks! Without dedup this would be 3600K > 2048K; WITH dedup it is ~1830K <= 2048K!
+    var b1 = try kv_blocks.KvBlock.create(alloc, 600 * K);
+    defer b1.release();
+    var b2 = try kv_blocks.KvBlock.create(alloc, 600 * K);
+    defer b2.release();
+    var b3 = try kv_blocks.KvBlock.create(alloc, 600 * K);
+    defer b3.release();
+
+    cache.saveForSession(try makeShared(alloc, 1, 199, &.{b1}, 4 * K), 0x1);
+    cache.saveTurnEnd(try makeShared(alloc, 1, 200, &.{b1}, 6 * K), 0x1);
+    cache.saveForSession(try makeShared(alloc, 2, 199, &.{b2}, 4 * K), 0x2);
+    cache.saveTurnEnd(try makeShared(alloc, 2, 200, &.{b2}, 6 * K), 0x2);
+    cache.saveForSession(try makeShared(alloc, 3, 199, &.{b3}, 4 * K), 0x3);
+    cache.saveTurnEnd(try makeShared(alloc, 3, 200, &.{b3}, 6 * K), 0x3);
+
+    // All 3 prompt-end slots + 2 turn-end slots coexist cleanly under 2048K with zero budget evictions
+    // (1 slot-tier eviction occurs when the 3rd turn-end rotates into the 2-slot turn-end tier).
+    try std.testing.expect(cache.totalBytes() <= 1900 * K);
+    try std.testing.expect(cache.totalBytes() >= 1800 * K);
+    try std.testing.expectEqual(@as(u64, 1), cache.evictions);
+    var q1: [200]u32 = undefined;
+    var q2: [200]u32 = undefined;
+    var q3: [200]u32 = undefined;
+    for (0..200) |i| {
+        q1[i] = 1 * 100000 + @as(u32, @intCast(i));
+        q2[i] = 2 * 100000 + @as(u32, @intCast(i));
+        q3[i] = 3 * 100000 + @as(u32, @intCast(i));
+    }
+    try std.testing.expect(cache.findBestMatch(&q1, true, 0x1) != null);
+    try std.testing.expect(cache.findBestMatch(&q2, true, 0x2) != null);
+    try std.testing.expect(cache.findBestMatch(&q3, true, 0x3) != null);
+
+    // Adding a 4th 600K session must evict cleanly even though turn-end slots share blocks with prompt-end!
+    var b4 = try kv_blocks.KvBlock.create(alloc, 600 * K);
+    defer b4.release();
+    cache.saveForSession(try makeShared(alloc, 4, 199, &.{b4}, 4 * K), 0x4);
+    try std.testing.expect(cache.totalBytes() <= cache.max_cache_bytes);
+
+    var q4: [200]u32 = undefined;
+    for (0..200) |i| q4[i] = 4 * 100000 + @as(u32, @intCast(i));
+    try std.testing.expect(cache.findBestMatch(&q4, true, 0x4) != null);
+
+    // System budget charges a shared block if ANY system slot holds it.
+    cache.clear();
+    var bsys = try kv_blocks.KvBlock.create(alloc, 300 * K);
+    defer bsys.release();
+    cache.saveForSession(try makeShared(alloc, 5, 199, &.{bsys}, 4 * K), 0x5);
+    cache.saveSystemPrompt(try makeShared(alloc, 5, 128, &.{bsys}, 4 * K));
+    try std.testing.expect(cache.sysBytes() >= 300 * K);
 }

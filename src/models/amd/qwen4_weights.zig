@@ -3,9 +3,9 @@
 const std = @import("std");
 const kfd = @import("../../hal/amd/kfd.zig");
 const capabilities = @import("../../hal/capabilities.zig");
-const kabi = @import("../../kernels/abi.zig");
+const sabi = @import("../../kernels/abi.zig");
 const safetensors = @import("../../safetensors.zig");
-const weights_mod = @import("../../weights.zig");
+const weights_mod = @import("../../tensor_io.zig");
 const tako_cache = @import("../../pack/tako_cache.zig");
 const q4c = @import("../qwen4_common.zig");
 
@@ -15,7 +15,6 @@ pub const HC_DIM: u32 = q4c.HC_DIM;
 pub const HC_LOWRANK: u32 = q4c.HC_LOWRANK;
 pub const NUM_LAYERS: usize = q4c.NUM_LAYERS;
 
-pub const GDN_NK: u32 = q4c.GDN_NK;
 pub const GDN_NV: u32 = q4c.GDN_NV;
 pub const GDN_DK: u32 = q4c.GDN_DK;
 pub const GDN_DV: u32 = q4c.GDN_DV;
@@ -51,8 +50,6 @@ pub const EXP_TOTAL_BYTES: u64 = 3 * EXP_ONE_PROJ_BYTES;
 
 pub const QuantLinear = q4c.QuantLinear;
 pub const HcWeights = q4c.HcWeights;
-pub const PleWeights = q4c.PleWeights;
-pub const PleMmapTable = q4c.PleMmapTable;
 
 pub const LayerWeights = struct {
     orig_idx: usize = 0,
@@ -83,8 +80,8 @@ pub const LayerWeights = struct {
 
     router_w: u64 = 0,
     expert_table_va: u64 = 0,
-    expert_table_host: ?[*]kabi.AmdExpertTierEntry = null,
-    orig_expert_table: ?[]kabi.AmdExpertTierEntry = null,
+    expert_table_host: ?[*]sabi.ExpertTierEntry = null,
+    orig_expert_table: ?[]sabi.ExpertTierEntry = null,
     sh_gate: QuantLinear = .{},
     sh_up: QuantLinear = .{},
     sh_down: QuantLinear = .{},
@@ -168,7 +165,7 @@ pub const AmdHotPool = struct {
     decode_promo_ns: u64 = 0,
 };
 
-pub fn makeExpertTierEntry(va: u64, is_vram: bool) kabi.AmdExpertTierEntry {
+pub fn makeExpertTierEntry(va: u64, is_vram: bool) sabi.ExpertTierEntry {
     return .{
         .gw = va + tako_cache.EXP_OFF_GW,
         .gs = va + tako_cache.EXP_OFF_GS,
@@ -221,34 +218,26 @@ pub const AmdWeightStore = struct {
 
     pub fn deinitChecked(self: *AmdWeightStore) !void {
         var had_err = false;
+        const freeSlabs = struct {
+            fn f(dev: *kfd.KfdDevice, alloc: std.mem.Allocator, list: *std.ArrayListUnmanaged(kfd.KfdMem), pack_slot: *?usize, err_flag: *bool) void {
+                var keep: usize = 0;
+                for (list.items) |*s| {
+                    dev.freeMemChecked(s) catch {
+                        list.items[keep] = s.*;
+                        keep += 1;
+                        err_flag.* = true;
+                    };
+                }
+                list.items.len = keep;
+                if (keep == 0) {
+                    list.clearAndFree(alloc);
+                    pack_slot.* = null;
+                }
+            }
+        }.f;
         // Retain any slab whose free fails so handles are never dropped on partial teardown!
-        var v_keep: usize = 0;
-        for (self.vram_slabs.items) |*s| {
-            self.dev.freeMemChecked(s) catch {
-                self.vram_slabs.items[v_keep] = s.*;
-                v_keep += 1;
-                had_err = true;
-            };
-        }
-        self.vram_slabs.items.len = v_keep;
-        if (v_keep == 0) {
-            self.vram_slabs.clearAndFree(self.allocator);
-            self.vram_pack_slab = null;
-        }
-
-        var g_keep: usize = 0;
-        for (self.gtt_slabs.items) |*s| {
-            self.dev.freeMemChecked(s) catch {
-                self.gtt_slabs.items[g_keep] = s.*;
-                g_keep += 1;
-                had_err = true;
-            };
-        }
-        self.gtt_slabs.items.len = g_keep;
-        if (g_keep == 0) {
-            self.gtt_slabs.clearAndFree(self.allocator);
-            self.gtt_pack_slab = null;
-        }
+        freeSlabs(self.dev, self.allocator, &self.vram_slabs, &self.vram_pack_slab, &had_err);
+        freeSlabs(self.dev, self.allocator, &self.gtt_slabs, &self.gtt_pack_slab, &had_err);
 
         for (self.owned_keys.items) |k| self.allocator.free(k);
         self.owned_keys.clearAndFree(self.allocator);
@@ -310,35 +299,23 @@ pub const AmdWeightStore = struct {
             try self.vram_slabs.ensureUnusedCapacity(self.allocator, 1);
             const remaining = self.vram_budget_bytes - self.vram_alloc_bytes;
             const sz = std.mem.alignForward(u64, @max(@min(self.vram_slab_size, remaining), aligned), 4096);
-            if (self.vram_alloc_bytes + sz > self.vram_budget_bytes) {
+            const alloc_sz = if (self.vram_alloc_bytes + sz > self.vram_budget_bytes) blk: {
                 const tight = std.mem.alignForward(u64, aligned, 4096);
                 if (self.vram_alloc_bytes + tight > self.vram_budget_bytes) return null;
-                var slab = self.dev.allocVram(tight, false, true) catch {
-                    self.vram_budget_bytes = self.vram_alloc_bytes;
-                    return null;
-                };
-                if (slab.host_ptr == null) {
-                    self.dev.freeMem(&slab);
-                    return null;
-                }
-                self.vram_slabs.appendAssumeCapacity(slab);
-                self.vram_pack_slab = self.vram_slabs.items.len - 1;
-                self.vram_cur_off = 0;
-                self.vram_alloc_bytes += slab.size;
-            } else {
-                var slab = self.dev.allocVram(sz, false, true) catch {
-                    self.vram_budget_bytes = self.vram_alloc_bytes;
-                    return null;
-                };
-                if (slab.host_ptr == null) {
-                    self.dev.freeMem(&slab);
-                    return null;
-                }
-                self.vram_slabs.appendAssumeCapacity(slab);
-                self.vram_pack_slab = self.vram_slabs.items.len - 1;
-                self.vram_cur_off = 0;
-                self.vram_alloc_bytes += slab.size;
+                break :blk tight;
+            } else sz;
+            var slab = self.dev.allocVram(alloc_sz, false, true) catch {
+                self.vram_budget_bytes = self.vram_alloc_bytes;
+                return null;
+            };
+            if (slab.host_ptr == null) {
+                self.dev.freeMem(&slab);
+                return null;
             }
+            self.vram_slabs.appendAssumeCapacity(slab);
+            self.vram_pack_slab = self.vram_slabs.items.len - 1;
+            self.vram_cur_off = 0;
+            self.vram_alloc_bytes += slab.size;
         }
         const sidx = self.vram_pack_slab.?;
         const off = self.vram_cur_off;
@@ -473,8 +450,8 @@ pub const AmdWeightStore = struct {
     fn initHotPoolBalanced(
         self: *AmdWeightStore,
         num_layers: usize,
-        expert_tables_host: []?[*]kabi.AmdExpertTierEntry,
-        mtp_table_host: ?[*]kabi.AmdExpertTierEntry,
+        expert_tables_host: []?[*]sabi.ExpertTierEntry,
+        mtp_table_host: ?[*]sabi.ExpertTierEntry,
     ) !void {
         if (!self.dev.node.vram_public or num_layers == 0 or num_layers > MAX_TIER_LAYERS) return;
         const rem_vram = self.vram_budget_bytes -| self.vram_alloc_bytes;
@@ -565,9 +542,9 @@ pub const AmdWeightStore = struct {
         need_ple: bool,
         load_mtp: bool,
         expert_tables_va: []u64,
-        expert_tables_host: []?[*]kabi.AmdExpertTierEntry,
+        expert_tables_host: []?[*]sabi.ExpertTierEntry,
         mtp_table_va: *u64,
-        mtp_table_host: *?[*]kabi.AmdExpertTierEntry,
+        mtp_table_host: *?[*]sabi.ExpertTierEntry,
     ) !void {
         const expected_fp = try tako_cache.computeSourceFingerprint(self.allocator, model_dir);
         var cache = try tako_cache.TakoCache.open(self.allocator, cache_path, expected_fp);
@@ -626,13 +603,13 @@ pub const AmdWeightStore = struct {
                 tier_slot: usize,
                 direct_vram: bool,
                 tbl_va_out: *u64,
-                tbl_host_out: *?[*]kabi.AmdExpertTierEntry,
+                tbl_host_out: *?[*]sabi.ExpertTierEntry,
             ) !void {
                 const el = c.findExpertLayer(layer_id) orelse return error.MissingCachedExpertLayer;
-                const tbl_bytes: u64 = @as(u64, NUM_EXPERTS) * @sizeOf(kabi.AmdExpertTierEntry);
+                const tbl_bytes: u64 = @as(u64, NUM_EXPERTS) * @sizeOf(sabi.ExpertTierEntry);
                 const tbl_alloc = try store.allocCoherentTable(tbl_bytes);
-                const tbl_ptr: [*]kabi.AmdExpertTierEntry = @ptrCast(@alignCast(tbl_alloc.host_ptr));
-                @memset(tbl_ptr[0..NUM_EXPERTS], kabi.AmdExpertTierEntry{});
+                const tbl_ptr: [*]sabi.ExpertTierEntry = @ptrCast(@alignCast(tbl_alloc.host_ptr));
+                @memset(tbl_ptr[0..NUM_EXPERTS], sabi.ExpertTierEntry{});
                 tbl_va_out.* = tbl_alloc.addr;
                 tbl_host_out.* = tbl_ptr;
 
@@ -674,9 +651,9 @@ pub const AmdWeightStore = struct {
         need_ple: bool,
         load_mtp: bool,
         expert_tables_va: []u64,
-        expert_tables_host: []?[*]kabi.AmdExpertTierEntry,
+        expert_tables_host: []?[*]sabi.ExpertTierEntry,
         mtp_table_va: *u64,
-        mtp_table_host: *?[*]kabi.AmdExpertTierEntry,
+        mtp_table_host: *?[*]sabi.ExpertTierEntry,
     ) !void {
         const idx_path = try std.fmt.allocPrint(self.allocator, "{s}/model.safetensors.index.json", .{model_dir});
         defer self.allocator.free(idx_path);
@@ -824,12 +801,12 @@ pub const AmdWeightStore = struct {
                 tier_slot: usize,
                 direct_vram: bool,
                 tbl_va_out: *u64,
-                tbl_host_out: *?[*]kabi.AmdExpertTierEntry,
+                tbl_host_out: *?[*]sabi.ExpertTierEntry,
             ) !void {
-                const tbl_bytes: u64 = @as(u64, NUM_EXPERTS) * @sizeOf(kabi.AmdExpertTierEntry);
+                const tbl_bytes: u64 = @as(u64, NUM_EXPERTS) * @sizeOf(sabi.ExpertTierEntry);
                 const tbl_alloc = try store.allocCoherentTable(tbl_bytes);
-                const tbl_ptr: [*]kabi.AmdExpertTierEntry = @ptrCast(@alignCast(tbl_alloc.host_ptr));
-                @memset(tbl_ptr[0..NUM_EXPERTS], kabi.AmdExpertTierEntry{});
+                const tbl_ptr: [*]sabi.ExpertTierEntry = @ptrCast(@alignCast(tbl_alloc.host_ptr));
+                @memset(tbl_ptr[0..NUM_EXPERTS], sabi.ExpertTierEntry{});
                 tbl_va_out.* = tbl_alloc.addr;
                 tbl_host_out.* = tbl_ptr;
 
