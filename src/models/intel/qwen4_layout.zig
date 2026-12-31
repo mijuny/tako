@@ -32,6 +32,15 @@ const MAX_CANDS = q4_sw.MAX_CANDS;
 const bump256 = xe_common.bump256;
 
 pub const SPLIT_BUCKETS: usize = 8;
+/// Intel Xe3 SDPA split-KV scratch holds `4 * 128 = 512` split-slots across `S <= 4` so
+/// `S=1`, `S=2`, and `S=4` always get the identical `num_splits` at every context length.
+pub const MAX_SPLIT_SLOTS_XE: u32 = MAX_SPLIT_SLOTS * 4;
+/// `[0..1023]`: `done_cnt[256]`; `[1024..]`: `wg_sq[S, 32, 8]` f32 for `S <= 15` (16 KiB needed; reserve 17 KiB).
+pub const GDN_SYNC_BYTES: u64 = 1024 + 16 * @as(u64, GDN_NV) * 8 * 4;
+/// WY scratch for C=32 XMX prep: W(+0: 4 MiB), U_tilde(+4 MiB: 4 MiB), L(+8 MiB: 1 MiB), gamma(+9 MiB: 1 MiB) = 10 MiB.
+pub const GDN_WY_BYTES: u64 = 10 * 1024 * 1024;
+/// SDPA split-KV scratch bytes (`16 * 512 * 260 * 4 = 8,519,680` B = 8.125 MiB), aliased onto `gdn_wy`.
+pub const ATTN_SPLIT_BYTES: u64 = @as(u64, ATTN_NH) * MAX_SPLIT_SLOTS_XE * 260 * 4;
 
 pub const GdnCacheEntry = struct {
     conv_off: u64,
@@ -54,8 +63,15 @@ pub fn splitBucket(pos: u32) usize {
     return q4c.splitBucket8(pos);
 }
 
+/// True when an S-token batch starting at `pos0` crosses a split-KV bucket edge
+/// (`splitBucket(pos0) != splitBucket(pos0 + S - 1)`). Callers take a cached S=1
+/// step across the edge instead of building a one-shot per-row graph.
+pub fn crossesSplitBucket(pos0: u32, S: u32) bool {
+    return S > 1 and splitBucket(pos0) != splitBucket(pos0 +| (S - 1));
+}
+
 pub fn bucketNumSplits(bk: usize, S: u32) u32 {
-    return q4c.bucketNumSplits8(bk, S, MAX_SPLIT_SLOTS);
+    return q4c.bucketNumSplits8(bk, S, MAX_SPLIT_SLOTS_XE);
 }
 
 pub const ScratchLayout = struct {
@@ -102,6 +118,7 @@ pub const ScratchLayout = struct {
     moe_down_tmp: u64 = 0,
     mtp_hidden_in: u64 = 0,
     mtp_prev_tail: u64 = 0,
+    mtp_tok_ids: u64 = 0,
     logits_bf16: u64 = 0,
     mtp_logits_bf16: u64 = 0,
     argmax_part_val: u64 = 0,
@@ -136,17 +153,18 @@ pub const ScratchLayout = struct {
         sl.gdn_b = bump256(&cur, mb * GDN_NV * 2);
         sl.gdn_y = bump256(&cur, mb * GDN_VAL_DIM * 2);
         sl.gdn_norm_out = bump256(&cur, mb * GDN_VAL_DIM * 2);
-        // [0..1023]: done_cnt[256]; [1024..]: wg_sq[S, 32, 8] f32 (S=4 -> 5,120 B; reserve 8 KiB)
-        sl.gdn_sync = bump256(&cur, 8192);
-        // WY scratch for C=32 XMX prep: W(+0: 4MiB), U_tilde(+4MiB: 4MiB), L(+8MiB: 1MiB), gamma(+9MiB: 1MiB) = 10 MiB
-        sl.gdn_wy = bump256(&cur, 10 * 1024 * 1024);
+        sl.gdn_sync = bump256(&cur, GDN_SYNC_BYTES);
+        sl.gdn_wy = bump256(&cur, GDN_WY_BYTES);
 
         sl.attn_qg = bump256(&cur, mb * ATTN_QG_DIM * 2);
         sl.attn_q = bump256(&cur, mb * ATTN_Q_DIM * 2);
         sl.attn_k = bump256(&cur, mb * ATTN_KV_DIM * 2);
         sl.attn_v = bump256(&cur, mb * ATTN_KV_DIM * 2);
         sl.attn_out = bump256(&cur, mb * ATTN_Q_DIM * 2);
-        sl.attn_split = bump256(&cur, 2 * @as(u64, ATTN_NH) * MAX_SPLIT_SLOTS * 260 * 4);
+        // Reuse the 10 MiB `gdn_wy` region for `attn_split` (8.125 MiB): WY ends with a compute
+        // barrier on GDN layers and SDPA runs only on separate Full-Attn/MTP layers.
+        comptime std.debug.assert(GDN_WY_BYTES >= ATTN_SPLIT_BYTES);
+        sl.attn_split = sl.gdn_wy;
 
         sl.router_logits = bump256(&cur, mb * NUM_EXPERTS * 4);
         sl.top8_idx = bump256(&cur, mb * TOP_K * 4);
@@ -164,6 +182,7 @@ pub const ScratchLayout = struct {
 
         sl.mtp_hidden_in = bump256(&cur, (mb + 1) * HC_DIM * 2);
         sl.mtp_prev_tail = bump256(&cur, HC_DIM * 2);
+        sl.mtp_tok_ids = bump256(&cur, 256);
 
         sl.logits_bf16 = bump256(&cur, 4 * @as(u64, VOCAB) * 2);
         sl.mtp_logits_bf16 = bump256(&cur, @as(u64, VOCAB) * 2);
@@ -237,8 +256,20 @@ test "Qwen4Xe offline ScratchLayout & IoLayout fit cleanly in UMA" {
     try std.testing.expect(io.total_bytes >= 8192 and io.total_bytes < 64 * 1024);
     try std.testing.expectEqual(@as(usize, 0), splitBucket(128));
     try std.testing.expectEqual(@as(usize, 4), splitBucket(12000));
-    try std.testing.expectEqual(@as(u32, 1), bucketNumSplits(0, 1));
-    try std.testing.expectEqual(@as(u32, 64), bucketNumSplits(7, 2));
+    // Intel Xe3 keeps num_splits identical across S=1, S=2, S=4 for all 8 buckets (zero split-cap drift).
+    const want_splits = [_]u32{ 1, 8, 16, 32, 48, 64, 96, 128 };
+    for (want_splits, 0..) |want, bk| {
+        try std.testing.expectEqual(want, bucketNumSplits(bk, 1));
+        try std.testing.expectEqual(want, bucketNumSplits(bk, 2));
+        try std.testing.expectEqual(want, bucketNumSplits(bk, 4));
+    }
+    // Shared qwen4_common.bucketNumSplits8 remains unchanged for non-Intel callers (MAX_SPLIT_SLOTS=128).
+    try std.testing.expectEqual(@as(u32, 64), q4c.bucketNumSplits8(7, 2, MAX_SPLIT_SLOTS));
+    // `attn_split` aliases `gdn_wy` (zero scratch growth over v0.8.0) and `gdn_sync` fits S=15 without OOB.
+    try std.testing.expectEqual(sl.gdn_wy, sl.attn_split);
+    try std.testing.expect(sl.attn_qg - sl.gdn_wy >= ATTN_SPLIT_BYTES);
+    try std.testing.expect(sl.gdn_wy - sl.gdn_sync >= 1024 + 15 * @as(u64, GDN_NV) * 8 * 4);
+    try std.testing.expect(sl.total_bytes < 144 * 1024 * 1024);
 }
 
 test "Qwen4Xe combineRoutedSharedHyperCpu matches GPU moe_down_fused formula bit-for-bit" {

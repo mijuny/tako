@@ -52,11 +52,13 @@ void main() {
     uint s_tok = q_row >> 3u;
     uint row_vk = base_pos + s_tok + 1u;
     uint total_kv = base_pos + p.S;
-    uint pad_len = min(p.k_stride, (total_kv + 31u) & ~31u);
+    // Split strictly by this token's own row_vk so l_part[0..sm_splits-1] matches S=1 bitwise!
+    uint pad_row   = min(p.k_stride, (row_vk + 31u) & ~31u);
+    uint pad_total = min(p.k_stride, (total_kv + 31u) & ~31u);
     uint n_tiles = (row_vk + 127u) >> 7u;
 
     uint hkv_row_idx = hkv * q_rows_total + q_row;
-    uint n_v4 = pad_len >> 2u;
+    uint n_v4 = pad_row >> 2u;
     uint v4_per_sp = (n_v4 + p.sm_splits - 1u) / p.sm_splits;
     uint v4_start = sm_sp * v4_per_sp;
     uint v4_end   = min(v4_start + v4_per_sp, n_v4);
@@ -125,6 +127,14 @@ void main() {
                 packHalf2x16(vec2(e2 * s2, 0.0))
             );
         } else {
+            p_u2.v[score_v4_base + v4i] = uvec2(0u, 0u);
+        }
+    }
+
+    if (sm_sp == p.sm_splits - 1u && pad_row < pad_total) {
+        uint extra_start = pad_row >> 2u;
+        uint extra_end   = pad_total >> 2u;
+        for (uint v4i = extra_start + tid; v4i < extra_end; v4i += 256u) {
             p_u2.v[score_v4_base + v4i] = uvec2(0u, 0u);
         }
     }

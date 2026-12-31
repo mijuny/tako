@@ -1064,6 +1064,29 @@ pub const Qwen4Nv = struct {
         return .{ .next_tok = out.tok, .max_logit = out.val, .dispatches = dispatches };
     }
 
+    /// Execute one ordinary S=1 step while keeping MTP KV/tail state aligned (`mtp_ready = true`,
+    /// `mtp_pos + 1 == pos`, `mtp_prev_tail = hyper[pos - 1]`) so the next iteration can call
+    /// `mtpDraftInitial`. Used at split-KV bucket edges so S=2 never spans two split buckets.
+    pub fn stepOneTrackedMtp(self: *Qwen4Nv, tok: u32) !StepResult {
+        if (self.mtp != null and self.mtp_ready and self.mtp_pos + 1 == self.pos) {
+            return try self.prefillForMtp(&.{tok});
+        }
+        const res = try self.stepOne(tok, .flat);
+        if (self.mtp != null and self.mtp_pos + 1 == self.pos) {
+            errdefer self.poisoned = true;
+            try self.dev.copySync(
+                &self.vram_scratch,
+                self.sl.mtp_prev_tail,
+                &self.vram_scratch,
+                self.sl.hyper,
+                @as(u64, HC_DIM) * 2,
+                STEP_TIMEOUT_NS,
+            );
+            self.mtp_ready = true;
+        }
+        return res;
+    }
+
     /// Prefill a prompt of arbitrary length. When `observe_mtp == true` and MTP is loaded,
     /// also populates `mtp_kv_cache` for `tokens[1..]` paired with `hyper[0..N-2]` and saves
     /// `hyper[N-1]` -> `mtp_prev_tail` so `mtpDraftInitial(first_pred)` is immediately ready!
@@ -1259,6 +1282,7 @@ pub const Qwen4Nv = struct {
         if (self.mtp_verify_pending) return error.MtpVerifyAlreadyPending;
         if (self.mtp_pos != self.pos) return error.MtpPositionDesync;
         if (self.pos + 2 > self.max_ctx or self.mtp_pos + 2 > self.max_ctx) return error.ContextFull;
+        if (splitBucket(self.pos) != splitBucket(self.pos + 1)) return error.SplitBucketEdge;
         const toks = [_]u32{ anchor, draft };
         try validateTokens(&toks);
 
@@ -1758,6 +1782,17 @@ test "Qwen4Nv offline dispatch-stream digest lock (S=1, S=2 MTP, S=16 GEMM)" {
         0x4234b802c488f5ae,
         0x96ff7b8fc3e08a20,
     }, &digests);
+
+    // Split count must be independent of S for S=1,2, and stepVerifyAndDraft must refuse bucket edges.
+    for (0..6) |bk| {
+        try std.testing.expectEqual(Qwen4Nv.bucketNumSplits(bk, 1), Qwen4Nv.bucketNumSplits(bk, 2));
+    }
+    model.max_ctx = 65536;
+    for ([_]u32{ 255, 767, 2047, 8191, 32767 }) |edge_pos| {
+        model.pos = edge_pos;
+        model.mtp_pos = edge_pos;
+        try std.testing.expectError(error.SplitBucketEdge, model.stepVerifyAndDraft(10, 11));
+    }
 }
 
 test {

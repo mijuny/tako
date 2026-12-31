@@ -105,7 +105,7 @@ pub fn recordPleLayer1(self: *const Qwen4Xe, g: *replay.XeReplayGraph, S: u32, s
 
 pub fn recordHcMix(self: *const Qwen4Xe, g: *replay.XeReplayGraph, hc: HcWeights, hyper_addr: u64, S: u32) !void {
     const has_inj = (hc.inject.w != 0);
-    if (S <= 2) {
+    if (S <= 4) {
         try g.add(self.kernels.hc_norm_down_xmx16, .{ if (has_inj) 33 else 32, S, 1 }, q4_glsl.HcNormDownArgs{
             .hyper_addr = hyper_addr,
             .hc_norm_addr = hc.hc_norm,
@@ -120,6 +120,7 @@ pub fn recordHcMix(self: *const Qwen4Xe, g: *replay.XeReplayGraph, hc: HcWeights
             .inj_out_addr = if (has_inj) self.dAddr(self.sl.hc_inject) else 0,
             .eps = RMS_EPS,
         }, .compute);
+        const use_s2 = ((S & 1) == 0);
         const up: q4_glsl.HcFuseArgs = .{
             .a_addr = self.dAddr(self.sl.hc_down),
             .b_addr = hc.up.w,
@@ -130,12 +131,12 @@ pub fn recordHcMix(self: *const Qwen4Xe, g: *replay.XeReplayGraph, hc: HcWeights
             .dim = DIM,
             .lowrank = HC_LOWRANK,
             .eps = RMS_EPS,
-            .mode = if (S == 2) 4 else 1,
+            .mode = if (use_s2) 4 else 1,
         };
-        if (S == 2) {
-            try g.add(self.kernels.hc_up_s2_xmx16, .{ DIM / 8, 1, 1 }, up, .compute);
+        if (use_s2) {
+            try g.add(self.kernels.hc_up_s2_xmx16, .{ DIM / 8, S / 2, 1 }, up, .compute);
         } else {
-            try g.add(self.kernels.hc_up_xmx16, .{ DIM / 8, 1, 1 }, up, .compute);
+            try g.add(self.kernels.hc_up_xmx16, .{ DIM / 8, S, 1 }, up, .compute);
         }
     } else {
         try g.add(self.kernels.hc_fuse, .{ HC_COUNT, S, 1 }, q4_glsl.HcFuseArgs{
@@ -314,8 +315,10 @@ pub fn recordAttnSdpaOrFlash(
     pos_addr: u64,
 ) !void {
     const scale: f32 = 1.0 / @sqrt(@as(f32, ATTN_HD));
-    if (S >= 3 and pos_addr == 0) {
-        // Single fused zero-spill Xe3 XMX FlashAttention-2 (2 heads x 4 D-quarters -> grid.x = 8)
+    if (S >= 5 and pos_addr == 0) {
+        // Single fused zero-spill Xe3 XMX FlashAttention-2 (2 heads x 4 D-quarters -> grid.x = 8).
+        // Kept for plain prefill S>=5 (25-145% faster than SDPA for S=5..15 at 1K-4K ctx),
+        // while S<=4 decode/verification uses bit-exact attn_sdpa_q8 (also faster at S=3..4).
         try g.add(self.kernels.attn_flash_xmx, .{ 8, (S + 15) / 16, 1 }, q4_glsl.AttnFlashQ8Args{
             .q_addr = q_addr,
             .qg_addr = qg_addr,
@@ -877,7 +880,26 @@ pub fn recordMtpStep(
     try g.add(self.kernels.mtp_prep, .{ S, 1, 1 }, q4_glsl.MtpPrepArgs{ .a_addr = self.dAddr(self.sl.ple_emb), .b_addr = mtp.pre_fc_norm_embedding, .c_addr = self.dAddr(self.sl.ple_val), .dim = DIM, .eps = RMS_EPS, .mode = 0 }, .none);
     try g.add(self.kernels.mtp_prep, .{ S, 1, 1 }, q4_glsl.MtpPrepArgs{ .a_addr = hidden_in_addr, .b_addr = mtp.pre_fc_norm_hidden, .c_addr = self.dAddr(self.sl.hc_normed), .dim = HC_DIM, .eps = RMS_EPS, .mode = 0 }, .compute);
     try self.recordQmm8(g, mtp.fc_embedding, self.dAddr(self.sl.ple_val), self.dAddr(self.sl.block_out), 0, DIM, DIM, S, 0, .none);
-    try self.recordQmm8(g, mtp.fc_hidden, self.dAddr(self.sl.hc_normed), self.dAddr(self.sl.ple_key), 0, DIM, DIM, S * HC_COUNT, 0, .compute);
+    if (S <= 4) {
+        // Keep S<=4 (including k=4 -> 16-row) MTP fc_hidden on exact scalar qmm_affine8 so
+        // full S=4 commits match 2x S=2 MTP KV, scales, and drafts bit-for-bit (never BF16 XMX).
+        try g.add(self.kernels.qmm_affine8, .{ (DIM + 3) / 4, S * HC_COUNT, 1 }, q4_glsl.QmmAffine8Args{
+            .x_addr = self.dAddr(self.sl.hc_normed),
+            .w_addr = mtp.fc_hidden.w,
+            .s_addr = mtp.fc_hidden.s,
+            .b_addr = mtp.fc_hidden.b,
+            .y_addr = self.dAddr(self.sl.ple_key),
+            .extra_addr = 0,
+            .M = DIM,
+            .K = DIM,
+            .group_size = mtp.fc_hidden.group_size,
+            .S = S * HC_COUNT,
+            .out_mode = 0,
+            .split_k = 1,
+        }, .compute);
+    } else {
+        try self.recordQmm8(g, mtp.fc_hidden, self.dAddr(self.sl.hc_normed), self.dAddr(self.sl.ple_key), 0, DIM, DIM, S * HC_COUNT, 0, .compute);
+    }
     try g.add(self.kernels.mtp_prep, .{ DIM / 256, S, 1 }, q4_glsl.MtpPrepArgs{ .a_addr = self.dAddr(self.sl.ple_key), .b_addr = self.dAddr(self.sl.block_out), .c_addr = self.dAddr(self.sl.hyper), .dim = DIM, .eps = RMS_EPS, .mode = 1 }, .compute);
 
     const lw = mtp.layer;
@@ -1026,6 +1048,16 @@ pub fn recordForwardTail(
             am.phase = 1;
             am.cand_cnt_addr = self.dAddr(self.sl.cand_cnt);
             try g.add(self.kernels.argmax_fast, .{ 1, 2, 1 }, am, .compute);
+            // Build [actual_draft (tok_ids[1]), target_argmax1 (out_tok[1])] on GPU so non-argmax
+            // temperature>0 draft acceptances seed MTP row 0 with the actually emitted draft token!
+            try g.add(self.kernels.mtp_prep, .{ 1, 1, 1 }, q4_glsl.MtpPrepArgs{
+                .a_addr = self.ioAddr(self.io_layout.tok_ids),
+                .b_addr = self.ioAddr(self.io_layout.out_tok),
+                .c_addr = self.dAddr(self.sl.mtp_tok_ids),
+                .dim = 2,
+                .eps = 0.0,
+                .mode = 3,
+            }, .none);
             try g.add(self.kernels.cand_compact, .{ 64, 2, 1 }, q4_glsl.CandCompactArgs{
                 .logits_bf16 = self.dAddr(self.sl.logits_bf16),
                 .out_val_addr = self.ioAddr(self.io_layout.out_val),
@@ -1037,8 +1069,8 @@ pub fn recordForwardTail(
                 .delta = 0.0,
                 .delta_addr = self.ioAddr(self.io_layout.cand_delta),
             }, .compute);
-            // 3. Fused speculative MTP draft assuming draft token was accepted (consumes out_tok[0..1]!)
-            try self.recordMtpStep(g, self.mtp.?, self.ioAddr(self.io_layout.out_tok), self.dAddr(self.sl.mtp_hidden_in), 2, pos0, bk, self.ioAddr(self.io_layout.mtp_draft_toks), true, mtp_pos_qk_addr, mtp_pos_sdpa_addr);
+            // 3. Fused speculative MTP draft assuming draft token was accepted (consumes [tok_ids[1], out_tok[1]]!)
+            try self.recordMtpStep(g, self.mtp.?, self.dAddr(self.sl.mtp_tok_ids), self.dAddr(self.sl.mtp_hidden_in), 2, pos0, bk, self.ioAddr(self.io_layout.mtp_draft_toks), true, mtp_pos_qk_addr, mtp_pos_sdpa_addr);
         },
         .s4_verify => {
             // S=4 Prompt-Lookup + Reflex verify tail (no speculative MTP draft until commitS4):

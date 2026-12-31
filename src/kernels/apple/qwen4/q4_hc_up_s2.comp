@@ -69,15 +69,16 @@ void main() {
         float w1 = float((ww.x >>  8u) & 0xFFu);
         float w2 = float((ww.x >> 16u) & 0xFFu);
         float w3 = float((ww.x >> 24u) & 0xFFu);
-        float dot0 = a0 * w0 + a1 * w1 + a2 * w2 + a3 * w3;
-        float dot1 = b0 * w0 + b1 * w1 + b2 * w2 + b3 * w3;
+        // Exact left-associative 8-term summation order matching q4_hc_fuse.comp (S=1) bit-for-bit!
+        float dot0 = (((a0 * w0) + a1 * w1) + a2 * w2) + a3 * w3;
+        float dot1 = (((b0 * w0) + b1 * w1) + b2 * w2) + b3 * w3;
 
         w0 = float((ww.y >>  0u) & 0xFFu);
         w1 = float((ww.y >>  8u) & 0xFFu);
         w2 = float((ww.y >> 16u) & 0xFFu);
         w3 = float((ww.y >> 24u) & 0xFFu);
-        dot0 += a4 * w0 + a5 * w1 + a6 * w2 + a7 * w3;
-        dot1 += b4 * w0 + b5 * w1 + b6 * w2 + b7 * w3;
+        dot0 = (((dot0 + a4 * w0) + a5 * w1) + a6 * w2) + a7 * w3;
+        dot1 = (((dot1 + b4 * w0) + b5 * w1) + b6 * w2) + b7 * w3;
 
         float u_val0 = subgroupAdd(fma(dot0, sc, asum * bi));
         float u_val1 = subgroupAdd(fma(dot1, sc, bsum * bi));

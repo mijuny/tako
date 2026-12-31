@@ -256,27 +256,48 @@ pub fn runQwen4MtpLoop(
         }
     }.check;
 
+    const has_tracked_s1 = @hasDecl(M, "stepOneTrackedMtp");
     const t_dec0 = nowNs();
     if (gen_toks.items.len < bounded_max and !isStop(anchor, stop_on_eos, eos_id, im_end_id)) {
-        const td0 = nowNs();
-        var cur_draft = model.mtpDraftInitial(anchor) catch |e| {
-            std.debug.print("  [MTP FAIL] mtpDraftInitial failed: {s}\n", .{@errorName(e)});
-            return e;
-        };
-        init_draft_ns = nowNs() - td0;
-        rollback_ns += init_draft_ns;
+        var cur_draft: u32 = 0;
+        var have_draft = false;
+        if (!(has_tracked_s1 and model.pos + 1 < model.max_ctx and M.splitBucket(model.pos) != M.splitBucket(model.pos + 1))) {
+            const td0 = nowNs();
+            cur_draft = model.mtpDraftInitial(anchor) catch |e| {
+                std.debug.print("  [MTP FAIL] mtpDraftInitial failed: {s}\n", .{@errorName(e)});
+                return e;
+            };
+            init_draft_ns = nowNs() - td0;
+            rollback_ns += init_draft_ns;
+            have_draft = true;
+        }
 
         while (gen_toks.items.len < bounded_max) {
             if (isStop(anchor, stop_on_eos, eos_id, im_end_id)) break;
-            if (model.pos + 2 > model.max_ctx or model.mtp_pos + 2 > model.max_ctx) {
+            const at_ctx_tail = (model.pos + 2 > model.max_ctx or model.mtp_pos + 2 > model.max_ctx);
+            const at_split_edge = !at_ctx_tail and has_tracked_s1 and (M.splitBucket(model.pos) != M.splitBucket(model.pos + 1));
+            if (at_ctx_tail or at_split_edge) {
                 if (model.pos >= model.max_ctx) break;
-                const r = if (@hasDecl(M, "stepVerifyAndDraftMode"))
+                const r = if (has_tracked_s1)
+                    try model.stepOneTrackedMtp(anchor)
+                else if (@hasDecl(M, "stepVerifyAndDraftMode"))
                     try model.stepOne(anchor, .flat)
                 else
                     try model.stepOne(anchor);
                 anchor = r.next_tok;
                 gen_toks.appendAssumeCapacity(anchor);
-                break;
+                if (at_ctx_tail) break;
+                have_draft = false;
+                continue;
+            }
+            if (!have_draft) {
+                const td0 = nowNs();
+                cur_draft = model.mtpDraftInitial(anchor) catch |e| {
+                    std.debug.print("  [MTP FAIL] mtpDraftInitial after edge S=1 failed: {s}\n", .{@errorName(e)});
+                    return e;
+                };
+                rollback_ns += nowNs() - td0;
+                have_draft = true;
             }
 
             const pos0 = model.pos;

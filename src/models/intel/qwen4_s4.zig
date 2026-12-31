@@ -25,6 +25,96 @@ const splitBucket = q4_layout.splitBucket;
 const clflushRange = xe_common.clflushRange;
 
 const STEP_TIMEOUT_NS: u64 = 7 * std.time.ns_per_s;
+/// Minimum free UMA budget kept before running S=4 verification when a commit graph for
+/// `(bank, bk)` is not yet cached (one S=4 commit graph uses ~40 KiB of push + batch BOs).
+pub const S4_COMMIT_HEADROOM_BYTES: u64 = 256 * 1024;
+/// Conservative UMA footprint estimate for an uncached S=4 verify plan so tight budgets
+/// (~600 KiB free) decline S=4 before allocating plans that would crowd out S=2 fallback.
+pub const S4_VERIFY_FULL_EST_BYTES: u64 = 256 * 1024;
+pub const S4_VERIFY_HYBRID_BASE_BYTES: u64 = 160 * 1024;
+pub const S4_VERIFY_HYBRID_PER_COLD_BYTES: u64 = 16 * 1024;
+
+/// Only recoverable allocation / UMA-budget failures while the device is healthy may fall
+/// back to S=2 via `S4UmaUnavailable`; driver/ioctl/validation/quarantine errors propagate.
+pub fn isRecoverableUmaOom(dev_quarantined: bool, err: anyerror) bool {
+    if (dev_quarantined) return false;
+    return err == error.UmaBudgetExceeded or err == error.VaSpaceExhausted or err == error.OutOfMemory;
+}
+
+/// Permanently disable S=4 lookup and release all idle cached S=4 verify/commit plans
+/// so their UMA budget is immediately reclaimed for the S=2 fallback path.
+pub fn disableS4AndRelease(self: *Qwen4Xe) void {
+    self.s4_uma_disabled = true;
+    if (self.dev.quarantined) return;
+    for (0..2) |bank| {
+        for (0..q4_layout.SPLIT_BUCKETS) |bk| {
+            if (self.s4_graphs[bank][bk]) |*g| {
+                g.deinit(self.dev);
+                self.s4_graphs[bank][bk] = null;
+            }
+            if (self.s4_hybrid[bank][bk]) |*hp| {
+                hp.deinit(self.dev, self.allocator);
+                self.s4_hybrid[bank][bk] = null;
+            }
+        }
+        for (0..4) |ki| {
+            if (self.s4_commit_finish_graphs[bank][ki]) |*g| {
+                g.deinit(self.dev);
+                self.s4_commit_finish_graphs[bank][ki] = null;
+            }
+            if (self.s4_commit_observe_graphs[bank][ki]) |*g| {
+                g.deinit(self.dev);
+                self.s4_commit_observe_graphs[bank][ki] = null;
+            }
+            for (0..q4_layout.SPLIT_BUCKETS) |bk| {
+                if (self.s4_commit_draft1_graphs[bank][ki][bk]) |*g| {
+                    g.deinit(self.dev);
+                    self.s4_commit_draft1_graphs[bank][ki][bk] = null;
+                }
+            }
+        }
+    }
+}
+
+fn mapS4BuildError(self: *Qwen4Xe, err: anyerror) anyerror {
+    if (isRecoverableUmaOom(self.dev.quarantined, err)) {
+        disableS4AndRelease(self);
+        return error.S4UmaUnavailable;
+    }
+    return err;
+}
+
+fn allCommitGraphsCached(self: *const Qwen4Xe, bank: u1, bk: usize) bool {
+    for (0..4) |ki| {
+        if (self.s4_commit_finish_graphs[bank][ki] == null or
+            self.s4_commit_observe_graphs[bank][ki] == null or
+            self.s4_commit_draft1_graphs[bank][ki][bk] == null)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn hasCommitGraphHeadroom(self: *const Qwen4Xe, bank: u1, bk: usize) bool {
+    if (allCommitGraphsCached(self, bank, bk)) return true;
+    return self.dev.allocated_bytes + S4_COMMIT_HEADROOM_BYTES <= self.dev.uma_budget_bytes;
+}
+
+fn hasVerifyAndCommitHeadroom(self: *const Qwen4Xe, bank: u1, bk: usize) bool {
+    const verify_cached = if (self.wstore.isFullUma())
+        (self.s4_graphs[bank][bk] != null)
+    else
+        (self.s4_hybrid[bank][bk] != null);
+    const need_verify: u64 = if (verify_cached) 0 else if (self.wstore.isFullUma())
+        S4_VERIFY_FULL_EST_BYTES
+    else
+        S4_VERIFY_HYBRID_BASE_BYTES + @as(u64, q4_sw.NUM_LAYERS - self.wstore.num_hot_layers) * S4_VERIFY_HYBRID_PER_COLD_BYTES;
+    const need_commit: u64 = if (allCommitGraphsCached(self, bank, bk)) 0 else S4_COMMIT_HEADROOM_BYTES;
+    const need = need_verify + need_commit;
+    if (need == 0) return true;
+    return self.dev.allocated_bytes + need <= self.dev.uma_budget_bytes;
+}
 
 /// Record the S=4 commit graph (offline-testable): preserves `mtp_prev_tail`, rolls back
 /// PLE/GDN state when `accepted_k < 4`, and advances MTP according to `next_action`.
@@ -175,26 +265,30 @@ pub fn stepVerifyS4(self: *Qwen4Xe, anchor: u32, drafts: [3]u32) !VerifyS4Result
     if (self.pos == 0 or self.mtp_ready or self.mtp_pos != self.pos) return error.MtpPositionDesync;
     if (self.mtp_expect_tok == null or self.mtp_expect_tok.? != anchor) return error.MtpTokenDesync;
     if (self.pos + 4 > self.max_ctx) return error.ContextFull;
+    if (q4_layout.crossesSplitBucket(self.pos, 4)) return error.SplitBucketEdgeUnsupported;
     if (anchor >= VOCAB or drafts[0] >= VOCAB or drafts[1] >= VOCAB or drafts[2] >= VOCAB) return error.InvalidTokenId;
 
-    const bk = splitBucket(self.pos + 3);
+    const bk = splitBucket(self.pos);
     const bank = self.gdn_state_buf_idx;
 
-    // Pre-compile S=4 graph before touching live GPU state so UMA budget failure falls back to S=2 cleanly!
+    // Check combined verify+commit headroom BEFORE building S=4 plans; if insufficient (or if
+    // building still leaves too little commit headroom), permanently disable S=4 and release all
+    // idle S=4 plans so S=2 fallback keeps the full free UMA budget.
+    if (!hasVerifyAndCommitHeadroom(self, bank, bk)) {
+        disableS4AndRelease(self);
+        return error.S4UmaUnavailable;
+    }
     var full_g: ?*replay.XeReplayGraph = null;
     var hyb_p: ?*q4_mod.HybridPlan = null;
+
     if (self.wstore.isFullUma()) {
-        full_g = self.ensureS4Full(bank, bk) catch |err| {
-            if (err == error.DeviceQuarantined or err == error.ExecQueueBanned) return err;
-            self.s4_uma_disabled = true;
-            return error.S4UmaUnavailable;
-        };
+        full_g = self.ensureS4Full(bank, bk) catch |err| return mapS4BuildError(self, err);
     } else {
-        hyb_p = self.ensureS4Hybrid(bank, bk) catch |err| {
-            if (err == error.DeviceQuarantined or err == error.ExecQueueBanned) return err;
-            self.s4_uma_disabled = true;
-            return error.S4UmaUnavailable;
-        };
+        hyb_p = self.ensureS4Hybrid(bank, bk) catch |err| return mapS4BuildError(self, err);
+    }
+    if (!hasCommitGraphHeadroom(self, bank, bk)) {
+        disableS4AndRelease(self);
+        return error.S4UmaUnavailable;
     }
 
     self.mtp_redraft_ready = false;
@@ -318,4 +412,94 @@ pub fn commitS4(
             return try self.readMtpDraftTok();
         },
     }
+}
+
+test "S=4 UMA fallback only translates recoverable OOM while healthy" {
+    try std.testing.expect(isRecoverableUmaOom(false, error.UmaBudgetExceeded));
+    try std.testing.expect(isRecoverableUmaOom(false, error.VaSpaceExhausted));
+    try std.testing.expect(isRecoverableUmaOom(false, error.OutOfMemory));
+    // Quarantined device must never swallow an OOM as a safe S=2 retry.
+    try std.testing.expect(!isRecoverableUmaOom(true, error.UmaBudgetExceeded));
+    try std.testing.expect(!isRecoverableUmaOom(true, error.OutOfMemory));
+    // Unrelated errors (ioctl/bind/validation/ban) must propagate untouched.
+    try std.testing.expect(!isRecoverableUmaOom(false, error.IoctlFailed));
+    try std.testing.expect(!isRecoverableUmaOom(false, error.InvalidArg));
+    try std.testing.expect(!isRecoverableUmaOom(false, error.DeviceQuarantined));
+    try std.testing.expect(!isRecoverableUmaOom(false, error.ExecQueueBanned));
+}
+
+test "S=4 tight UMA (~600 KiB free) declines before build and releases idle S=4 plans for S=2" {
+    const xe_dev = @import("../../hal/intel/xe_device.zig");
+    const alloc = std.testing.allocator;
+    const initFake = struct {
+        fn make(a: std.mem.Allocator, d: *xe_dev.XeDevice, hot: usize) Qwen4Xe {
+            var m: Qwen4Xe = undefined;
+            m.allocator = a;
+            m.dev = d;
+            m.wstore = .{ .allocator = a, .num_hot_layers = hot };
+            m.max_ctx = 4096;
+            m.pos = 10;
+            m.mtp_pos = 10;
+            m.mtp_ready = false;
+            m.mtp_pending_mode = .none;
+            m.mtp_expect_tok = 42;
+            m.gdn_state_buf_idx = 0;
+            m.poisoned = false;
+            m.s4_uma_disabled = false;
+            m.mtp = std.mem.zeroes(MtpWeights);
+            m.s4_graphs = .{.{null} ** q4_layout.SPLIT_BUCKETS} ** 2;
+            m.s4_hybrid = .{.{null} ** q4_layout.SPLIT_BUCKETS} ** 2;
+            m.s4_commit_finish_graphs = .{.{null} ** 4} ** 2;
+            m.s4_commit_observe_graphs = .{.{null} ** 4} ** 2;
+            m.s4_commit_draft1_graphs = .{.{.{null} ** q4_layout.SPLIT_BUCKETS} ** 4} ** 2;
+            return m;
+        }
+    }.make;
+
+    // Case 1: Hybrid (23/40 hot -> 17 cold layers, est 432 KiB verify + 256 KiB commit = 688 KiB > 600 KiB free).
+    // Pre-build headroom check must decline S=4 BEFORE allocating an S=4 plan, release any idle cached S=4 plan,
+    // and leave the full 600 KiB free + model unpoisoned for S=2 fallback.
+    var dev = xe_dev.XeDevice{
+        .allocator = alloc,
+        .fd = -1,
+        .info = .{},
+        .uma_budget_bytes = 1000 * 1024,
+        .allocated_bytes = 400 * 1024, // 600 KiB free
+    };
+    var fake = initFake(alloc, &dev, 23);
+    // Seed an idle cached S=4 graph on another bank to prove permanent disable reclaims all S=4 slots.
+    var idle_g = replay.XeReplayGraph.init(alloc);
+    try idle_g.push_staging.appendNTimes(alloc, 0x5A, 128);
+    fake.s4_graphs[1][0] = idle_g;
+
+    try std.testing.expectError(error.S4UmaUnavailable, stepVerifyS4(&fake, 42, .{ 1, 2, 3 }));
+    try std.testing.expect(fake.s4_uma_disabled);
+    try std.testing.expect(!fake.poisoned);
+    try std.testing.expect(!dev.quarantined);
+    try std.testing.expectEqual(@as(u64, 400 * 1024), dev.allocated_bytes); // 600 KiB still untouched for S=2
+    try std.testing.expect(fake.s4_hybrid[0][0] == null);
+    try std.testing.expect(fake.s4_graphs[1][0] == null); // idle S=4 plan released
+
+    // Case 2: Already-cached S=4 verify plan + commit graph when remaining free UMA drops below 256 KiB:
+    // headroom check must disable S=4 and release BOTH verify and commit plans cleanly with zero leaks.
+    var dev2 = xe_dev.XeDevice{
+        .allocator = alloc,
+        .fd = -1,
+        .info = .{},
+        .uma_budget_bytes = 600 * 1024,
+        .allocated_bytes = 400 * 1024, // only 200 KiB free < 256 KiB commit headroom
+    };
+    var fake2 = initFake(alloc, &dev2, q4_sw.NUM_LAYERS);
+    var v_g = replay.XeReplayGraph.init(alloc);
+    try v_g.push_staging.appendNTimes(alloc, 0x33, 256);
+    fake2.s4_graphs[0][0] = v_g;
+    var c_g = replay.XeReplayGraph.init(alloc);
+    try c_g.push_staging.appendNTimes(alloc, 0x44, 128);
+    fake2.s4_commit_finish_graphs[0][0] = c_g;
+
+    try std.testing.expectError(error.S4UmaUnavailable, stepVerifyS4(&fake2, 42, .{ 1, 2, 3 }));
+    try std.testing.expect(fake2.s4_uma_disabled);
+    try std.testing.expect(!fake2.poisoned);
+    try std.testing.expect(fake2.s4_graphs[0][0] == null);
+    try std.testing.expect(fake2.s4_commit_finish_graphs[0][0] == null);
 }

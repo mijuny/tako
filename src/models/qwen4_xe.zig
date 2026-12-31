@@ -106,7 +106,7 @@ pub const HybridPlan = struct {
     total_dispatches: u32 = 0,
     cpu_cold_moe: bool = false,
 
-    fn deinit(self: *HybridPlan, dev: *xe_dev.XeDevice, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *HybridPlan, dev: *xe_dev.XeDevice, allocator: std.mem.Allocator) void {
         for (0..self.num_prefix) |i| self.prefix_chunks[i].deinit(dev);
         self.num_prefix = 0;
         for (self.cont) |*g| g.deinit(dev);
@@ -170,6 +170,8 @@ pub const Qwen4Xe = struct {
     cpu_cold_moe_dispatches: u64 = 0,
     /// Default prefill chunk starts at 128 on desktop so every CCS submit stays short (< 500 ms).
     adaptive_chunk_s: u32 = 128,
+    /// When true (e.g. `--parity`), keep the prefill chunk schedule fixed across runs.
+    freeze_adaptive_chunk: bool = false,
     max_chunk_ms: f64 = 0.0,
     max_submit_ms: f64 = 0.0,
 
@@ -618,8 +620,9 @@ pub const Qwen4Xe = struct {
     pub const recordStandardHead = q4_graphs.recordStandardHead;
     pub const recordForwardTail = q4_graphs.recordForwardTail;
     pub const recordForwardFull = q4_graphs.recordForwardFull;
+    pub const crossesSplitBucket = q4_layout.crossesSplitBucket;
 
-    fn buildHybridPlan(
+    pub fn buildHybridPlan(
         self: *Qwen4Xe,
         S: u32,
         pos0: u32,
@@ -1095,6 +1098,28 @@ pub const Qwen4Xe = struct {
 
         if (!with_mtp and tokens.len == 1 and compute_head) return self.stepOne(tokens[0]);
 
+        // Cached S=1 tracked-MTP fast path (used at split-KV bucket edges and context-end tail):
+        // reuses cached `ensureMtpPrimeGraph` + cached `stepOne` with ZERO one-shot graphs!
+        if (with_mtp and tokens.len == 1 and compute_head and self.pos > 0 and self.mtp_ready and self.mtp_pos + 1 == self.pos) {
+            const mtp = self.mtp.?;
+            const mg = try self.ensureMtpPrimeGraph(mtp);
+            errdefer self.poisoned = true;
+            self.stageMtpSingle(tokens[0], self.mtp_pos);
+            self.live_mtp_blocks.truncateTo(self.mtp_pos);
+            try mg.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+            self.mtp_pos += 1;
+            const res = try self.stepOne(tokens[0]);
+            const sc = self.scratch_buf.hostSlice().?;
+            const hyp_off: usize = @intCast(self.sl.hyper);
+            const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
+            clflushRange(sc.ptr + hyp_off, HC_DIM * 2);
+            @memcpy(sc[tail_off .. tail_off + HC_DIM * 2], sc[hyp_off .. hyp_off + HC_DIM * 2]);
+            capabilities.cpuStoreFence();
+            self.mtp_ready = true;
+            self.mtp_expect_tok = null;
+            return res;
+        }
+
         errdefer self.poisoned = true;
         var last_res: StepResult = .{ .next_tok = 0, .max_logit = 0.0, .dispatches = 0 };
         var off: usize = 0;
@@ -1139,7 +1164,7 @@ pub const Qwen4Xe = struct {
             const chunk_ms: f64 = @as(f64, @floatFromInt(monotonicNs() -| t_chunk0)) / 1e6;
             if (chunk_ms > self.max_chunk_ms) self.max_chunk_ms = chunk_ms;
             // Adapt chunk size based on per-submit GPU time (NOT disk staging), and recover when fast!
-            if (!npu_ready) {
+            if (!npu_ready and !self.freeze_adaptive_chunk) {
                 if (peak_submit_ms > 1500.0 and self.adaptive_chunk_s > 64) {
                     self.adaptive_chunk_s = @max(@as(u32, 64), self.adaptive_chunk_s / 2);
                 } else if (peak_submit_ms > 0.0 and peak_submit_ms < 350.0 and self.adaptive_chunk_s < MAX_DESKTOP_PREFILL_CHUNK) {
@@ -1221,25 +1246,36 @@ pub const Qwen4Xe = struct {
         if (self.pos == 0 or self.mtp_ready or self.mtp_pos != self.pos) return error.MtpPositionDesync;
         if (self.mtp_expect_tok == null or self.mtp_expect_tok.? != anchor) return error.MtpTokenDesync;
         if (self.pos + 2 > self.max_ctx or self.mtp_pos + 2 > self.max_ctx) return error.ContextFull;
+        if (crossesSplitBucket(self.pos, 2)) return error.SplitBucketEdgeUnsupported;
         if (anchor >= VOCAB or draft >= VOCAB) return error.InvalidTokenId;
+
+        const bk = splitBucket(self.pos);
+        const bank = self.gdn_state_buf_idx;
+
+        // Build/compile cached S=2 graph BEFORE staging inputs or arming `poisoned` so a pre-submit
+        // build/UMA failure leaves live model state clean (matching `stepVerifyS4`).
+        var full_g: ?*replay.XeReplayGraph = null;
+        var hyb_p: ?*HybridPlan = null;
+        if (self.wstore.isFullUma()) {
+            full_g = try self.ensureS2Full(bank, bk);
+        } else {
+            hyb_p = try self.ensureS2Hybrid(bank, bk);
+        }
 
         self.mtp_redraft_ready = false;
         self.logits_valid = false;
         self.valid_logit_slots = 0;
         const next_prev = self.stageInputs(&[_]u32{ anchor, draft }, self.pos, self.mtp_pos);
-        const bk = splitBucket(self.pos + 1);
-        const bank = self.gdn_state_buf_idx;
-
-        errdefer self.poisoned = true;
         self.live_kv_blocks.truncateTo(self.pos);
         self.live_mtp_blocks.truncateTo(self.mtp_pos);
+
+        errdefer self.poisoned = true;
         var dispatches: u32 = 0;
-        if (self.wstore.isFullUma()) {
-            const g = try self.ensureS2Full(bank, bk);
+        if (full_g) |g| {
             try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
             dispatches = @intCast(g.numDispatches());
         } else {
-            const hp = try self.ensureS2Hybrid(bank, bk);
+            const hp = hyb_p.?;
             _ = try self.executeHybridPlan(hp, 2, STEP_TIMEOUT_NS);
             dispatches = hp.total_dispatches;
         }
@@ -1569,4 +1605,136 @@ test "Qwen4Xe offline Wyhash dispatch-stream digest lock (S=1, S=2 MTP, S=64 XMX
     try fake.recordLayerPreRoutedNpu(&gn1, fake.layers[0], fake.dAddr(fake.sl.hyper), 512, 0, 0, 0, 0x4_9000_0000, 0x4_9100_0000, null);
     try fake.recordRoutedMoeGemmOnly(&gn1, fake.layers[0], fake.dAddr(fake.sl.top8_idx), 512);
     try std.testing.expect(gn1.numDispatches() >= 10);
+
+    // Bit-exact S=1/S=2/S=4 invariants inside buckets + edge detection:
+    // (a) Bucket-edge predicate flags every split-KV boundary and stays false inside buckets.
+    for ([_]u32{ 255, 1023, 4095, 8191, 16383, 32767, 65535 }) |p| {
+        try std.testing.expect(Qwen4Xe.crossesSplitBucket(p, 2));
+    }
+    for ([_]u32{ 253, 254, 255, 1021, 4093, 32765 }) |p| {
+        try std.testing.expect(Qwen4Xe.crossesSplitBucket(p, 4));
+    }
+    for ([_]u32{ 0, 256, 1024, 32768, 65536 }) |p| {
+        try std.testing.expect(!Qwen4Xe.crossesSplitBucket(p, 2));
+        try std.testing.expect(!Qwen4Xe.crossesSplitBucket(p, 4));
+    }
+
+    // (b) S=4 HC mix uses SIMD16 hc_norm_down_xmx16 + hc_up_s2_xmx16 (zero SIMD32 hc_fuse/qmm8 drift).
+    var ghc = replay.XeReplayGraph.init(alloc);
+    defer ghc.dispatches.deinit(alloc);
+    defer ghc.push_staging.deinit(alloc);
+    try fake.recordHcMix(&ghc, fake.layers[0].attn_hc, fake.dAddr(fake.sl.hyper), 4);
+    try std.testing.expectEqual(@as(usize, 2), ghc.numDispatches());
+    try std.testing.expectEqual(kernels.hc_norm_down_xmx16.raw.ksp, ghc.dispatches.items[0].kernel.ksp);
+    try std.testing.expectEqual([3]u32{ 33, 4, 1 }, ghc.dispatches.items[0].grid);
+    try std.testing.expectEqual(kernels.hc_up_s2_xmx16.raw.ksp, ghc.dispatches.items[1].kernel.ksp);
+    try std.testing.expectEqual([3]u32{ DIM / 8, 2, 1 }, ghc.dispatches.items[1].grid);
+
+    // (c) S<=4 with pos_addr=0 uses exact attn_sdpa_q8; S>=5 plain prefill uses attn_flash_xmx.
+    var g_s4_int = replay.XeReplayGraph.init(alloc);
+    defer g_s4_int.dispatches.deinit(alloc);
+    defer g_s4_int.push_staging.deinit(alloc);
+    try fake.recordAttnSdpaOrFlash(&g_s4_int, fake.attn_kv_buf.gpu_va, fake.attn_caches[0], fake.dAddr(fake.sl.attn_q), fake.dAddr(fake.sl.attn_qg), fake.dAddr(fake.sl.attn_out), 100, 4, 0, 0);
+    try std.testing.expectEqual(@as(usize, 1), g_s4_int.numDispatches());
+    try std.testing.expectEqual(kernels.attn_sdpa_q8.raw.ksp, g_s4_int.dispatches.items[0].kernel.ksp);
+
+    var g_s5_pre = replay.XeReplayGraph.init(alloc);
+    defer g_s5_pre.dispatches.deinit(alloc);
+    defer g_s5_pre.push_staging.deinit(alloc);
+    try fake.recordAttnSdpaOrFlash(&g_s5_pre, fake.attn_kv_buf.gpu_va, fake.attn_caches[0], fake.dAddr(fake.sl.attn_q), fake.dAddr(fake.sl.attn_qg), fake.dAddr(fake.sl.attn_out), 1024, 5, 2, 0);
+    try std.testing.expectEqual(@as(usize, 1), g_s5_pre.numDispatches());
+    try std.testing.expectEqual(kernels.attn_flash_xmx.raw.ksp, g_s5_pre.dispatches.items[0].kernel.ksp);
+
+    // (d) Interior S=4 graphs at 32K (bk=6 -> 96 splits) and 64K (bk=7 -> 128 splits) use dynamic pos
+    //     and full S=1 split counts (old 128-slot cap would drop S=2 to 64 and S=4 to 32).
+    for ([_]struct { bk: usize, splits: u32 }{
+        .{ .bk = 6, .splits = 96 },
+        .{ .bk = 7, .splits = 128 },
+    }) |tc| {
+        var g_v4_hi = replay.XeReplayGraph.init(alloc);
+        defer g_v4_hi.dispatches.deinit(alloc);
+        defer g_v4_hi.push_staging.deinit(alloc);
+        try fake.recordForwardFull(&g_v4_hi, 4, 0, tc.bk, 0, true, .s4_verify, true);
+        var layer_sdpa: usize = 0;
+        for (g_v4_hi.dispatches.items) |d| {
+            if (d.kernel.ksp != kernels.attn_sdpa_q8.raw.ksp) continue;
+            const sa: *const q4_glsl.AttnSdpaQ8Args = @ptrCast(@alignCast(g_v4_hi.push_staging.items[d.push_off..].ptr));
+            try std.testing.expectEqual(fake.ioAddr(fake.io_layout.step_ctrl), sa.pos_addr);
+            try std.testing.expectEqual(@as(u32, 4), sa.s_total);
+            try std.testing.expectEqual(tc.splits, sa.num_splits);
+            try std.testing.expectEqual(@as(u32, if ((layer_sdpa & 1) == 0) 1 else 2), sa.phase);
+            try std.testing.expectEqual(replay.BarrierKind.compute, d.barrier_after);
+            layer_sdpa += 1;
+        }
+        try std.testing.expectEqual(@as(usize, NUM_ATTN_LAYERS * 2), layer_sdpa);
+    }
+
+    // (e) k=4 S=4 MTP commit (`S*HC_COUNT == 16`) uses exact scalar `qmm_affine8` for `fc_hidden` (never BF16 XMX).
+    {
+        var gc4 = replay.XeReplayGraph.init(alloc);
+        defer gc4.dispatches.deinit(alloc);
+        defer gc4.push_staging.deinit(alloc);
+        try fake.recordS4CommitGraph(&gc4, fake.mtp.?, 0, 4, .draft1, 0);
+        var found_fc_hidden = false;
+        for (gc4.dispatches.items) |d| {
+            if (d.push_len < @sizeOf(q4_glsl.QmmAffine8Args)) continue;
+            const qa: *const q4_glsl.QmmAffine8Args = @ptrCast(@alignCast(gc4.push_staging.items[d.push_off..].ptr));
+            if (qa.w_addr == fake.mtp.?.fc_hidden.w) {
+                try std.testing.expectEqual(kernels.qmm_affine8.raw.ksp, d.kernel.ksp);
+                try std.testing.expectEqual([3]u32{ (DIM + 3) / 4, 4 * HC_COUNT, 1 }, d.grid);
+                try std.testing.expectEqual(@as(u32, 4 * HC_COUNT), qa.S);
+                found_fc_hidden = true;
+            }
+        }
+        try std.testing.expect(found_fc_hidden);
+    }
+
+    // (f) S=2 speculative MTP tail builds [tok_ids[1], out_tok[1]] via mtp_prep mode=3 into sl.mtp_tok_ids
+    //     and feeds sl.mtp_tok_ids (not io.out_tok) to recordMtpStep's embed_affine8.
+    var g_s2_tail = replay.XeReplayGraph.init(alloc);
+    defer g_s2_tail.dispatches.deinit(alloc);
+    defer g_s2_tail.push_staging.deinit(alloc);
+    try fake.recordForwardTail(&g_s2_tail, 2, 0, 0, true, .s2_mtp, true);
+    var found_seed_prep = false;
+    var found_mtp_embed = false;
+    for (g_s2_tail.dispatches.items) |d| {
+        if (d.kernel.ksp == kernels.mtp_prep.raw.ksp and d.push_len >= @sizeOf(q4_glsl.MtpPrepArgs)) {
+            const pa: *const q4_glsl.MtpPrepArgs = @ptrCast(@alignCast(g_s2_tail.push_staging.items[d.push_off..].ptr));
+            if (pa.mode == 3) {
+                try std.testing.expectEqual(fake.ioAddr(fake.io_layout.tok_ids), pa.a_addr);
+                try std.testing.expectEqual(fake.ioAddr(fake.io_layout.out_tok), pa.b_addr);
+                try std.testing.expectEqual(fake.dAddr(fake.sl.mtp_tok_ids), pa.c_addr);
+                try std.testing.expectEqual(@as(u32, 2), pa.dim);
+                found_seed_prep = true;
+            }
+        }
+        if (d.kernel.ksp == kernels.embed_affine8.raw.ksp and d.push_len >= @sizeOf(q4_glsl.EmbedAffine8Args)) {
+            const ea: *const q4_glsl.EmbedAffine8Args = @ptrCast(@alignCast(g_s2_tail.push_staging.items[d.push_off..].ptr));
+            try std.testing.expectEqual(fake.dAddr(fake.sl.mtp_tok_ids), ea.tok_ids_addr);
+            found_mtp_embed = true;
+        }
+    }
+    try std.testing.expect(found_seed_prep and found_mtp_embed);
+
+    // (g) Backend guards: stepVerifyAndDraft and stepVerifyS4 must refuse every split-KV bucket edge.
+    // Using anchor=VOCAB ensures removing either guard returns InvalidTokenId cleanly.
+    var dummy_xe_dev: xe_dev.XeDevice = undefined;
+    dummy_xe_dev.quarantined = false;
+    fake.dev = &dummy_xe_dev;
+    fake.max_ctx = 131072;
+    fake.poisoned = false;
+    fake.s4_uma_disabled = false;
+    fake.mtp_ready = false;
+    fake.mtp_pending_mode = .none;
+    fake.mtp_expect_tok = VOCAB;
+    for ([_]u32{ 255, 1023, 4095, 8191, 16383, 32767, 65535 }) |p| {
+        fake.pos = p;
+        fake.mtp_pos = p;
+        try std.testing.expectError(error.SplitBucketEdgeUnsupported, fake.stepVerifyAndDraft(VOCAB, VOCAB));
+    }
+    for ([_]u32{ 253, 254, 255, 1021, 1022, 1023, 65533, 65534, 65535 }) |p| {
+        fake.pos = p;
+        fake.mtp_pos = p;
+        try std.testing.expectError(error.SplitBucketEdgeUnsupported, fake.stepVerifyS4(VOCAB, .{ VOCAB, VOCAB, VOCAB }));
+    }
 }

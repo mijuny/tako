@@ -3,7 +3,8 @@
 #include "q4_common.glsl"
 
 // Pure-BDA Dedicated S=2 Ultra-Low-Register 6-bit Affine LM Head!
-// - Zero shared memory, single weight unpack shared across s=0 & s=1 (4 weights at a time -> <=60 GPRs!)
+// - Zero shared memory, single weight unpack shared across s=0 & s=1 (4 weights at a time; zero spill on AGX & Xe3)
+// - Bit-for-bit identical 8+8 reduction order to q4_qmm_affine6.comp!
 // Dispatch: (ceil(M / 4), 1, 1), local_size_x = 128.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -19,36 +20,62 @@ layout(push_constant) uniform Params {
     uint S;               // 2
 } p;
 
-#define HALF4_6BIT(Q0, Q1, Q2, Q3, X0A, X0B, X1A, X1B) { \
+#define FIRST4_6BIT(Q0, Q1, Q2, Q3, X0A, X0B, X1A, X1B, D0, S0, D1, S1) { \
     float q0 = float(Q0), q1 = float(Q1), q2 = float(Q2), q3 = float(Q3); \
     float f0 = uintBitsToFloat((X0A) << 16u); \
     float f1 = uintBitsToFloat((X0A) & 0xFFFF0000u); \
     float f2 = uintBitsToFloat((X0B) << 16u); \
     float f3 = uintBitsToFloat((X0B) & 0xFFFF0000u); \
-    d0 += f0 * q0 + f1 * q1 + f2 * q2 + f3 * q3; \
-    s0 += (f0 + f1) + (f2 + f3); \
+    (D0) = f0 * q0 + f1 * q1 + f2 * q2 + f3 * q3; \
+    (S0) = f0 + f1 + f2 + f3; \
     f0 = uintBitsToFloat((X1A) << 16u); \
     f1 = uintBitsToFloat((X1A) & 0xFFFF0000u); \
     f2 = uintBitsToFloat((X1B) << 16u); \
     f3 = uintBitsToFloat((X1B) & 0xFFFF0000u); \
-    d1 += f0 * q0 + f1 * q1 + f2 * q2 + f3 * q3; \
-    s1 += (f0 + f1) + (f2 + f3); \
+    (D1) = f0 * q0 + f1 * q1 + f2 * q2 + f3 * q3; \
+    (S1) = f0 + f1 + f2 + f3; \
+}
+
+#define NEXT4_6BIT(Q4, Q5, Q6, Q7, X0C, X0D, X1C, X1D, D0, S0, D1, S1) { \
+    float q4 = float(Q4), q5 = float(Q5), q6 = float(Q6), q7 = float(Q7); \
+    float f4 = uintBitsToFloat((X0C) << 16u); \
+    float f5 = uintBitsToFloat((X0C) & 0xFFFF0000u); \
+    float f6 = uintBitsToFloat((X0D) << 16u); \
+    float f7 = uintBitsToFloat((X0D) & 0xFFFF0000u); \
+    (D0) = (D0) + f4 * q4 + f5 * q5 + f6 * q6 + f7 * q7; \
+    (S0) = (S0) + (f4 + f5 + f6 + f7); \
+    f4 = uintBitsToFloat((X1C) << 16u); \
+    f5 = uintBitsToFloat((X1C) & 0xFFFF0000u); \
+    f6 = uintBitsToFloat((X1D) << 16u); \
+    f7 = uintBitsToFloat((X1D) & 0xFFFF0000u); \
+    (D1) = (D1) + f4 * q4 + f5 * q5 + f6 * q6 + f7 * q7; \
+    (S1) = (S1) + (f4 + f5 + f6 + f7); \
 }
 
 void accum16_6bit_s2(Uvec4BufRO x_v4, uint v4_per_row, uint xb, uint u0, uint u1, uint u2,
-                     inout float d0, inout float s0, inout float d1, inout float s1) {
+                     out float d0, out float s0, out float d1, out float s1) {
+    float d0_lo, s0_lo, d1_lo, s1_lo;
     {
         uvec4 x0v = x_v4.v[xb];
         uvec4 x1v = x_v4.v[v4_per_row + xb];
-        HALF4_6BIT((u0 >>  0u) & 0x3Fu, (u0 >>  6u) & 0x3Fu, (u0 >> 12u) & 0x3Fu, (u0 >> 18u) & 0x3Fu, x0v.x, x0v.y, x1v.x, x1v.y)
-        HALF4_6BIT((u0 >> 24u) & 0x3Fu, ((u0 >> 30u) | ((u1 & 0xFu) << 2u)) & 0x3Fu, (u1 >>  4u) & 0x3Fu, (u1 >> 10u) & 0x3Fu, x0v.z, x0v.w, x1v.z, x1v.w)
+        FIRST4_6BIT((u0 >>  0u) & 0x3Fu, (u0 >>  6u) & 0x3Fu, (u0 >> 12u) & 0x3Fu, (u0 >> 18u) & 0x3Fu,
+                    x0v.x, x0v.y, x1v.x, x1v.y, d0_lo, s0_lo, d1_lo, s1_lo)
+        NEXT4_6BIT((u0 >> 24u) & 0x3Fu, ((u0 >> 30u) | ((u1 & 0xFu) << 2u)) & 0x3Fu, (u1 >>  4u) & 0x3Fu, (u1 >> 10u) & 0x3Fu,
+                   x0v.z, x0v.w, x1v.z, x1v.w, d0_lo, s0_lo, d1_lo, s1_lo)
     }
+    float d0_hi, s0_hi, d1_hi, s1_hi;
     {
         uvec4 x0v = x_v4.v[xb + 1u];
         uvec4 x1v = x_v4.v[v4_per_row + xb + 1u];
-        HALF4_6BIT((u1 >> 16u) & 0x3Fu, (u1 >> 22u) & 0x3Fu, ((u1 >> 28u) | ((u2 & 0x3u) << 4u)) & 0x3Fu, (u2 >>  2u) & 0x3Fu, x0v.x, x0v.y, x1v.x, x1v.y)
-        HALF4_6BIT((u2 >>  8u) & 0x3Fu, (u2 >> 14u) & 0x3Fu, (u2 >> 20u) & 0x3Fu, (u2 >> 26u) & 0x3Fu, x0v.z, x0v.w, x1v.z, x1v.w)
+        FIRST4_6BIT((u1 >> 16u) & 0x3Fu, (u1 >> 22u) & 0x3Fu, ((u1 >> 28u) | ((u2 & 0x3u) << 4u)) & 0x3Fu, (u2 >>  2u) & 0x3Fu,
+                    x0v.x, x0v.y, x1v.x, x1v.y, d0_hi, s0_hi, d1_hi, s1_hi)
+        NEXT4_6BIT((u2 >>  8u) & 0x3Fu, (u2 >> 14u) & 0x3Fu, (u2 >> 20u) & 0x3Fu, (u2 >> 26u) & 0x3Fu,
+                   x0v.z, x0v.w, x1v.z, x1v.w, d0_hi, s0_hi, d1_hi, s1_hi)
     }
+    d0 = d0_lo + d0_hi;
+    s0 = s0_lo + s0_hi;
+    d1 = d1_lo + d1_hi;
+    s1 = s1_lo + s1_hi;
 }
 
 void main() {

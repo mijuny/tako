@@ -61,15 +61,16 @@ void main() {
 
     uint base_pos = (p.pos_addr != 0ul) ? UintBufRO(p.pos_addr).v[0u] : p.pos0;
     uint s_last   = min(s_base + 1u, p.S_total - 1u);
-    uint total_kv = base_pos + s_last + 1u;
-    uint chunk    = (total_kv + p.num_splits - 1u) / p.num_splits;
-    uint kp_start = sp * chunk;
-    uint kp_end   = min(kp_start + chunk, total_kv);
+    uint total_kv0 = base_pos + s_base + 1u;
+    uint total_kv1 = base_pos + s_last + 1u;
+    uint chunk0    = (total_kv0 + p.num_splits - 1u) / p.num_splits;
+    uint chunk1    = (total_kv1 + p.num_splits - 1u) / p.num_splits;
+    bool split_passes = (s_last > s_base) && (chunk0 != chunk1);
 
     F32BufWO s_f32 = F32BufWO(p.split_addr);
 
-    // Fast path for empty splits (when total_kv < num_splits)
-    if (kp_start >= kp_end) {
+    // Fast path for empty splits (when both slots have kp_start >= kp_end)
+    if (!split_passes && (sp * chunk1) >= total_kv1) {
         if (tid < 16u) {
             uint s_idx = s_base + (tid >> 3u);
             if (s_idx < p.S_total) {
@@ -80,11 +81,6 @@ void main() {
             }
         }
         return;
-    }
-
-    if (tid < 16u) {
-        s_m[tid] = -1e30;
-        s_l[tid] = 0.0;
     }
 
     Uvec4BufRO q_v4 = Uvec4BufRO(p.q_addr);
@@ -141,8 +137,31 @@ void main() {
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
     uint v_col_sg = sg * 32u;
+    uint num_passes = split_passes ? 2u : 1u;
 
-    for (uint kv0 = kp_start; kv0 < kp_end; kv0 += 32u) {
+    // When chunk0 == chunk1 (87.5%-97% of steps and 100% of S=1), run 1 fused pass.
+    // Only on the 1/num_splits steps where (base_pos + 1) % num_splits == 0, run pass 0
+    // for slot 0 with chunk0 and pass 1 for slot 1 with chunk1 so every split matches S=1 bitwise!
+    for (uint pass = 0u; pass < num_passes; ++pass) {
+        uint total_kv = (split_passes && pass == 0u) ? total_kv0 : total_kv1;
+        uint chunk    = (split_passes && pass == 0u) ? chunk0 : chunk1;
+        uint kp_start = sp * chunk;
+        uint kp_end   = min(kp_start + chunk, total_kv);
+        bool write_s0 = (!split_passes) || (pass == 0u);
+        bool write_s1 = (s_last > s_base) && ((!split_passes) || (pass == 1u));
+
+        if (tid < 16u) {
+            s_m[tid] = -1e30;
+            s_l[tid] = 0.0;
+        }
+        barrier();
+
+        O0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        O1 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        O2 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        O3 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+        for (uint kv0 = kp_start; kv0 < kp_end; kv0 += 32u) {
         uint tile_end = min(kv0 + 32u, kp_end);
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s_acc =
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -319,15 +338,16 @@ void main() {
     uint s1  = s_base + 1u;
     uint p0  = ((s0 * 16u + hq) * p.num_splits + sp) * 260u;
     uint p1  = ((s1 * 16u + hq) * p.num_splits + sp) * 260u;
-    bool has_s1 = (s1 < p.S_total);
 
 #define DUMP_SPLIT(ACC, DOFF) { \
         uint _db = (DOFF) + f_col; \
-        s_f32.v[p0 + _db + 0u] = (ACC)[0] * INV_128; \
-        s_f32.v[p0 + _db + 1u] = (ACC)[1] * INV_128; \
-        s_f32.v[p0 + _db + 8u] = (ACC)[2] * INV_128; \
-        s_f32.v[p0 + _db + 9u] = (ACC)[3] * INV_128; \
-        if (has_s1) { \
+        if (write_s0) { \
+            s_f32.v[p0 + _db + 0u] = (ACC)[0] * INV_128; \
+            s_f32.v[p0 + _db + 1u] = (ACC)[1] * INV_128; \
+            s_f32.v[p0 + _db + 8u] = (ACC)[2] * INV_128; \
+            s_f32.v[p0 + _db + 9u] = (ACC)[3] * INV_128; \
+        } \
+        if (write_s1) { \
             s_f32.v[p1 + _db + 0u] = (ACC)[4] * INV_128; \
             s_f32.v[p1 + _db + 1u] = (ACC)[5] * INV_128; \
             s_f32.v[p1 + _db + 8u] = (ACC)[6] * INV_128; \
@@ -341,12 +361,16 @@ void main() {
 #undef DUMP_SPLIT
 
     if (tid < 16u) {
-        uint s_idx = s_base + (tid >> 3u);
-        if (s_idx < p.S_total) {
+        uint s_loc = tid >> 3u;
+        uint s_idx = s_base + s_loc;
+        bool want = (s_loc == 0u) ? write_s0 : write_s1;
+        if (want && s_idx < p.S_total) {
             uint thq = kv_h * 8u + (tid & 7u);
             uint part_base = ((s_idx * 16u + thq) * p.num_splits + sp) * 260u;
             s_f32.v[part_base + 256u] = s_m[tid];
             s_f32.v[part_base + 257u] = s_l[tid];
         }
+    }
+    if (pass + 1u < num_passes) barrier();
     }
 }

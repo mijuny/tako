@@ -347,7 +347,7 @@ pub fn cmdAgxQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
                 try s1_out.append(allocator, cur);
                 const piece = tok.tokenBytes(cur);
                 if (piece.len > 0) std.debug.print("{s}", .{piece});
-                if (s1_out.items.len >= max_tokens) break;
+                if (s1_out.items.len >= max_tokens or model.pos >= model.max_ctx) break;
                 cur = (try model.stepOne(cur)).next_tok;
                 steps += 1;
             }
@@ -375,7 +375,12 @@ pub fn cmdAgxQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
             var mtp_out: std.ArrayListUnmanaged(u32) = .empty;
             defer mtp_out.deinit(allocator);
             var cur = pf.next_tok;
-            var draft = try model.mtpDraftInitial(cur);
+            var draft: u32 = 0;
+            var draft_primed = false;
+            if (max_tokens > 1 and cur != qwen4_agx.EOS_TOKEN_ID and model.pos + 2 <= model.max_ctx and !qwen4_agx.Qwen4Agx.crossesSplitBucket(model.pos, 2)) {
+                draft = try model.mtpDraftInitial(cur);
+                draft_primed = true;
+            }
             var accepts: usize = 0;
             var rounds: usize = 0;
 
@@ -389,6 +394,24 @@ pub fn cmdAgxQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
                     if (piece.len > 0) std.debug.print("{s}", .{piece});
                 }
                 if (mtp_out.items.len >= max_tokens) break;
+                if (model.pos + 2 > model.max_ctx or model.mtp_pos + 2 > model.max_ctx) {
+                    if (model.pos >= model.max_ctx) break;
+                    model.rewindToTail();
+                    cur = (try model.stepOne(cur)).next_tok;
+                    draft_primed = false;
+                    continue;
+                }
+                if (qwen4_agx.Qwen4Agx.crossesSplitBucket(model.pos, 2)) {
+                    model.rewindToTail();
+                    cur = (try model.prefillForMtpChunk(&.{cur}, true, null)).next_tok;
+                    draft_primed = false;
+                    continue;
+                }
+                if (!draft_primed) {
+                    model.rewindToTail();
+                    draft = try model.mtpDraftInitial(cur);
+                    draft_primed = true;
+                }
 
                 const pos0 = model.pos;
                 const vr = try model.stepVerifyAndDraft(cur, draft);
@@ -405,8 +428,10 @@ pub fn cmdAgxQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
                     cur = vr.tok1;
                     draft = vr.spec_next_draft;
                 } else {
-                    const need_more = (mtp_out.items.len + 1 < max_tokens and vr.tok0 != qwen4_agx.EOS_TOKEN_ID);
+                    const next_pos = pos0 + 1;
+                    const need_more = (mtp_out.items.len + 1 < max_tokens and vr.tok0 != qwen4_agx.EOS_TOKEN_ID and next_pos + 2 <= model.max_ctx and !qwen4_agx.Qwen4Agx.crossesSplitBucket(next_pos, 2));
                     draft = try model.mtpRollbackAndDraft(pos0, vr.tok0, need_more);
+                    draft_primed = need_more;
                     cur = vr.tok0;
                 }
             }
@@ -447,13 +472,86 @@ pub fn cmdAgxQwen4Gen(allocator: std.mem.Allocator, args: []const [:0]const u8) 
                     mismatches,                                                         n_cmp, snap_mismatches, check_k,
                     @as(f64, @floatFromInt(snap_opt.?.byteSize())) / (1024.0 * 1024.0),
                 });
-                if (mismatches != 0 or snap_mismatches != 0) return error.ParityMismatch;
+
+                // Raw BF16 logit bitwise parity check across both S=2 rows inside buckets:
+                // direct (bank 0), post-accept (bank 1), rejected wrong-draft step itself +
+                // post-rollback, post-rollback from pos-1, and bank 1 directly at pos.
+                var logit_mismatches: usize = 0;
+                var skipped_probes: usize = 0;
+                if (prompt_ids.len >= 2 and prompt_ids.len + 4 <= max_ctx and !qwen4_agx.Qwen4Agx.crossesSplitBucket(@intCast(prompt_ids.len), 4)) {
+                    const bp_prompt = try model.verifyS2LogitBitwiseParity(allocator, prompt_ids);
+                    logit_mismatches += reportBitwiseParity(bp_prompt);
+                } else {
+                    skipped_probes += 1;
+                    std.debug.print("BITWISE LOGIT PARITY SKIPPED (prompt pos={d}, need >=2 tokens, 4-token non-edge window, and 4 spare slots in max_ctx={d})\n", .{ prompt_ids.len, max_ctx });
+                }
+
+                // In-bucket (pos+1) % num_splits == 0 / pv_dec split-chunk boundaries that fit max_ctx.
+                const in_bucket_lens = [_]usize{ 263, 1039, 4127, 8447, 16639, 32770 };
+                for (in_bucket_lens) |elen| {
+                    if (elen + 4 > max_ctx) {
+                        skipped_probes += 1;
+                        std.debug.print("BITWISE LOGIT PARITY SKIPPED (pos={d}, need 4 spare slots in max_ctx={d})\n", .{ elen, max_ctx });
+                        continue;
+                    }
+                    const etoks = try allocator.alloc(u32, elen);
+                    defer allocator.free(etoks);
+                    for (0..elen) |ei| etoks[ei] = @intCast(500 + (ei * 37) % 10000);
+                    const bp_e = try model.verifyS2LogitBitwiseParity(allocator, etoks);
+                    logit_mismatches += reportBitwiseParity(bp_e);
+                }
+
+                // All 7 splitBucket transition edges: verify stepVerifyAndDraft rejects them with
+                // error.SplitBucketEdgeUnsupported and one cached tracked S=1 step + MTP resume
+                // at pos+1 matches sequential S=1 bitwise.
+                const edge_lens = [_]usize{ 255, 1023, 4095, 8191, 16383, 32767, 65535 };
+                for (edge_lens) |elen| {
+                    if (elen + 4 > max_ctx) {
+                        skipped_probes += 1;
+                        std.debug.print("SPLIT EDGE GUARD SKIPPED (pos={d}, need 4 spare slots in max_ctx={d})\n", .{ elen, max_ctx });
+                        continue;
+                    }
+                    const etoks = try allocator.alloc(u32, elen);
+                    defer allocator.free(etoks);
+                    for (0..elen) |ei| etoks[ei] = @intCast(500 + (ei * 37) % 10000);
+                    const ep = try model.verifySplitBucketEdgeFallback(allocator, etoks);
+                    std.debug.print("SPLIT EDGE GUARD (pos={d}, s1={d:.2}ms): rejected={} edge_s1_diffs={d} post_edge_s2=({d},{d})/{d}\n", .{
+                        ep.pos,           ep.edge_s1_ms,            ep.guard_rejected,
+                        ep.edge_s1_diffs, ep.post_edge_slot0_diffs, ep.post_edge_slot1_diffs,
+                        qwen4_agx.VOCAB,
+                    });
+                    logit_mismatches += ep.totalDiffs();
+                }
+                if (skipped_probes > 0) {
+                    std.debug.print("BITWISE LOGIT PARITY SUMMARY: skipped={d} probes (exceed max_ctx={d})\n", .{ skipped_probes, max_ctx });
+                }
+
+                if (mismatches != 0 or snap_mismatches != 0 or logit_mismatches != 0) return error.ParityMismatch;
             }
         }
     }
 
     try dev.deinitChecked();
     std.debug.print("AGX teardown: active_allocs=0, active_syncobjs=0, live_binds=0 (CLEAN)\n", .{});
+}
+
+fn reportBitwiseParity(bp: qwen4_agx.Qwen4Agx.BitwiseLogitParity) usize {
+    std.debug.print(
+        "BITWISE LOGIT PARITY (pos={d}, {d:.2}ms): direct=({d},{d}) post_acc=({d},{d}) rej_cur=({d},{d}) post_rej=({d},{d}) prev_rej=({d},{d}) bank1=({d},{d})/{d} (tok0 {d}/{d}, tok1 {d}/{d})\n",
+        .{
+            bp.pos,                  bp.s2_ms,
+            bp.slot0_diffs,          bp.slot1_diffs,
+            bp.acc_slot0_diffs,      bp.acc_slot1_diffs,
+            bp.rej_cur_slot0_diffs,  bp.rej_cur_slot1_diffs,
+            bp.rej_slot0_diffs,      bp.rej_slot1_diffs,
+            bp.prev_rej_slot0_diffs, bp.prev_rej_slot1_diffs,
+            bp.bank1_slot0_diffs,    bp.bank1_slot1_diffs,
+            qwen4_agx.VOCAB,         bp.s1_tok0,
+            bp.s2_tok0,              bp.s1_tok1,
+            bp.s2_tok1,
+        },
+    );
+    return bp.totalDiffs();
 }
 
 test {

@@ -128,6 +128,23 @@ pub const ServeEngine = union(enum) {
         };
     }
 
+    /// True when an S-token batch starting at `pos` crosses a Qwen4 split-KV bucket edge
+    /// (`splitBucket(pos) != splitBucket(pos + S - 1)`), so row 0 would otherwise use a
+    /// different split-KV reduction count than `S=1`.
+    pub fn crossesSplitBucketAt(self: ServeEngine, pos: u32, S: u32) bool {
+        if (S <= 1) return false;
+        const end_pos = pos +| (S - 1);
+        return switch (self) {
+            .nv, .amd => q4_common.splitBucket6(pos) != q4_common.splitBucket6(end_pos),
+            .q4_agx, .q4_xe => q4_common.splitBucket8(pos) != q4_common.splitBucket8(end_pos),
+            else => false,
+        };
+    }
+
+    pub fn crossesSplitBucket(self: ServeEngine, S: u32) bool {
+        return self.crossesSplitBucketAt(self.curPos(), S);
+    }
+
     /// Compute backend-appropriate GPU candidate-compaction delta and full-LM fallback flag.
     pub fn planCandDelta(self: ServeEngine, s_cfg: sampler.SampleConfig) CandDeltaPlan {
         var use_gpu_cands = !s_cfg.isGreedy() and !s_cfg.hasPenalties() and s_cfg.top_k >= 1 and s_cfg.top_k <= sampler.FilteredDist.MAX_CANDS;
@@ -440,6 +457,7 @@ pub const ServeEngine = union(enum) {
 
     pub fn stepOneTrackedMtp(self: ServeEngine, anchor: u32) !qwen4.StepResult {
         return switch (self) {
+            inline .nv, .amd => |m| m.stepOneTrackedMtp(anchor),
             inline .m5_agx, .m5_xe => |m| toStepResult(try m.prefillForMtpChunk(&.{anchor}, true, null)),
             inline .q4_agx, .q4_xe => |m| m.prefillForMtpChunk(&.{anchor}, true, null),
             else => self.stepOnePlain(anchor),
@@ -552,4 +570,26 @@ test "ServeEngine family / selfContainedSnapshots split (AGX & Xe3 Qwen4 share U
     try std.testing.expect(q4x.kvQ8());
     try std.testing.expectEqualStrings("qwen4", q4a.family().str());
     try std.testing.expectEqualStrings("95B-A7B", m5a.family().parameterSize());
+
+    // Real ServeEngine.crossesSplitBucketAt predicates for all four Qwen4 vendors + Mistral.
+    const m5n: ServeEngine = .{ .m5_nv = undefined };
+    const m5x: ServeEngine = .{ .m5_xe = undefined };
+    for ([_]u32{ 255, 767, 2047, 8191, 32767 }) |p| {
+        try std.testing.expect(q4n.crossesSplitBucketAt(p, 2));
+        try std.testing.expect(q4amd.crossesSplitBucketAt(p, 2));
+        try std.testing.expect(!q4n.crossesSplitBucketAt(p, 1));
+        try std.testing.expect(!m5n.crossesSplitBucketAt(p, 2));
+    }
+    for ([_]u32{ 255, 1023, 4095, 8191, 16383, 32767, 65535 }) |p| {
+        try std.testing.expect(q4a.crossesSplitBucketAt(p, 2));
+        try std.testing.expect(q4x.crossesSplitBucketAt(p, 2));
+        try std.testing.expect(!q4a.crossesSplitBucketAt(p, 1));
+        try std.testing.expect(!m5a.crossesSplitBucketAt(p, 2));
+        try std.testing.expect(!m5x.crossesSplitBucketAt(p, 2));
+    }
+    // 6-bucket vs 8-bucket differences and S=4 span checks
+    try std.testing.expect(!q4n.crossesSplitBucketAt(1023, 2) and !q4amd.crossesSplitBucketAt(65535, 2));
+    try std.testing.expect(!q4a.crossesSplitBucketAt(767, 2) and !q4x.crossesSplitBucketAt(2047, 2));
+    try std.testing.expect(!q4x.crossesSplitBucketAt(252, 4));
+    try std.testing.expect(q4x.crossesSplitBucketAt(253, 4) and q4x.crossesSplitBucketAt(254, 4) and q4x.crossesSplitBucketAt(255, 4));
 }

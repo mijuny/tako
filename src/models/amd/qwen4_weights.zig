@@ -37,7 +37,7 @@ pub const VOCAB: u32 = q4c.VOCAB;
 pub const EOS_TOKEN_ID: u32 = q4c.EOS_TOKEN_ID;
 pub const RMS_EPS: f32 = q4c.RMS_EPS;
 pub const ROPE_THETA: f32 = q4c.ROPE_THETA;
-pub const MAX_SPLIT_SLOTS: u32 = 128;
+pub const MAX_SPLIT_SLOTS: u32 = 256;
 pub const MAX_BATCH: u32 = q4c.MAX_BATCH;
 pub const MAX_MOE_TILES: u32 = NUM_EXPERTS + (MAX_BATCH * TOP_K) / 32;
 pub const MAX_CANDS: u32 = q4c.MAX_CANDS;
@@ -1015,8 +1015,10 @@ pub const ScratchLayout = struct {
     cand_cnt: u64,
     total_size: u64,
 
-    pub fn compute() ScratchLayout {
+    pub fn compute(max_ctx: u32) ScratchLayout {
         var off: u64 = 0;
+        // Keep 128 split slots (v0.8.0 layout: 134,414,336 B) when bk=5 (pos >= 32768) is unreachable.
+        const split_slots: u64 = if (max_ctx > 32768) MAX_SPLIT_SLOTS else 128;
         const next = struct {
             fn f(cur: *u64, bytes: u64) u64 {
                 const s = cur.*;
@@ -1054,7 +1056,7 @@ pub const ScratchLayout = struct {
         l.attn_k = next(&off, B * ATTN_KV_DIM * 2);
         l.attn_v = next(&off, B * ATTN_KV_DIM * 2);
         l.attn_out = next(&off, B * ATTN_Q_DIM * 2);
-        l.attn_split = next(&off, @as(u64, MAX_SPLIT_SLOTS) * ATTN_NH * 260 * 4);
+        l.attn_split = next(&off, split_slots * ATTN_NH * 260 * 4);
 
         l.router_logits = next(&off, B * NUM_EXPERTS * 4);
         l.top8_idx = next(&off, B * TOP_K * 4);

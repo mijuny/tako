@@ -21,6 +21,7 @@ test {
     _ = m5_cli;
     _ = @import("hal/intel/npu_templates.zig");
     _ = @import("models/intel/qwen4_layout.zig");
+    _ = @import("models/intel/qwen4_s4.zig");
     _ = @import("models/intel/qwen4_npu.zig");
     _ = @import("kernels/intel/qwen4_abi.zig");
     _ = @import("models/qwen4_xe.zig");

@@ -6,7 +6,7 @@ This page contains the full hardware benchmark tables, verification gates, low-l
 
 ## 1. Measurements
 
-**Version:** `tako` v0.8.0 (`70c6121`), static release builds, December 31, 2026. The Intel runs used commit `4b3c3b5`, whose machine code is identical to the release.
+**Version:** `tako` v0.8.0 (`70c6121`), static release builds, December 31, 2026. The Intel runs used commit `4b3c3b5`, whose machine code is identical to the release. The tables were not measured again for v0.8.1; the [changelog](../CHANGELOG.md#v081) compares its writing speed with v0.8.0.
 
 **Method:**
 
@@ -26,7 +26,11 @@ This page contains the full hardware benchmark tables, verification gates, low-l
 | Apple M1 Ultra 64 GB | 48 GPU cores, two Neural Engines, Asahi Linux 7.3.7, `omarchy-ane` 0.5.14 |
 | Intel Core Ultra X7 358H 32 GB | Arc B390 GPU, NPU 5, Linux 7.3.6, mains power, `performance` profile |
 
-**Model files:** Qwen4 is [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp). The Intel laptop used revision `b2ba2a33a33b` (December 7, 2026, updated MTP weights) and the other computers revision `1818a053e7a7` (December 4). The versions differ in the small predictor used for drafting ahead, so MTP speeds may differ slightly between them. Mistral 5 Nano is the original from [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
+**Model files used for the tables below:** Qwen4 is [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp). The Intel laptop used revision `b2ba2a33a33b` (December 7, 2026, updated MTP weights) and the other computers revision `1818a053e7a7` (December 4). Mistral 5 Nano is the original from [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
+
+**Which Qwen4 revision:** We recommend December 4 for now. Only the 76 tensors of the small predictor (MTP) changed on December 7. In a separate CPU test, the December 7 predictor did better on second and third drafts, but `tako` asks the predictor for one token. On the M1 Ultra we replayed the same greedy answers to 50 prompts. The first draft matched the target at 10,447 of 11,833 positions (88.3%) with December 4 and at 10,264 (86.7%) with December 7. On the RTX 5090, the December 7 median writing speed was 2.1% lower on one prose prompt, 3.8% lower after a long prompt and within 0.1% on both code prompts.
+
+**Difference from the reference implementation:** From 2,052 tokens on, the Transformers reference code can skip blocks of earlier text in ten Qwen4 layers. `tako` reads all of them. In a CPU comparison of both settings on one sequence of 6,144 tokens, the most likely next token differed at 5.66% of the 4,042 positions checked (from position 2,100 on). We have not measured which gives better answers.
 
 ### Qwen4-35B-A3B (`oQ4e-mtp`, `Q8_0` conversation memory)
 
@@ -161,10 +165,10 @@ Every release is gated by offline unit tests, bit-exact greedy parity checks, lo
 
 | Verification Gate | Verified Result | Scope & Invariant |
 |---|---|---|
-| **Offline Unit Test Suite** | **120/120 PASS** (`ReleaseSafe`, native + `x86_64_v3`) | `asahi_abi`, `cdm`, `agxbin`, `hsaco`, `qmd`, `xe_abi`, `xe_cmd`, `xebin`, `npu_abi`, `npu_templates`, `ane_templates` SHA-256, `packAffine8H13`, `umax.8h` bounds, `PrefixCache`, `ThinkingBudget`, `NgramLookup` & `ReflexController`, offline dispatch-stream digest locks (`Qwen4Amd`, `Qwen4Nv`, `Qwen4Xe`, `Mistral5Nv`, `Mistral5Xe`), vendor-isolation guard, Tekken/Tiktoken, AVX2/MXFP4 SIMD parity, CLI parsers |
+| **Offline Unit Test Suite** | **125/125 PASS** (`ReleaseSafe`, native + `x86_64_v3`) | `asahi_abi`, `cdm`, `agxbin`, `hsaco`, `qmd`, `xe_abi`, `xe_cmd`, `xebin`, `npu_abi`, `npu_templates`, `ane_templates` SHA-256, `packAffine8H13`, `umax.8h` bounds, `PrefixCache`, `ThinkingBudget`, `NgramLookup` & `ReflexController`, offline dispatch-stream digest checks (`Qwen4Amd`, `Qwen4Nv`, `Qwen4Xe`, `Mistral5Nv`, `Mistral5Xe`), vendor-isolation guard, Tekken/Tiktoken, AVX2/MXFP4 SIMD parity, CLI parsers |
 | **Static ELF Invariant** | **`0` dynamic libraries** (`x86_64_v3` & `aarch64-linux-none`) | `readelf -d zig-out/bin/tako` prints `There is no dynamic section in this file.` |
 | **Zero-Spill Kernel Invariant** | **`0` stack spills** across all NVIDIA, AMD, Apple & Intel kernels | Exact IEEE CUDA (`-O3`, no `--use_fast_math`, `local_mem_high_bytes=0`), RDNA 4 `.hsaco`, all **43** Qwen4 + **40** Mistral 5 G13X `.agxbin` shaders, and all **67** Intel Xe3 `.xebin` shaders (`36` Qwen4 + `31` Mistral 5) |
-| **Greedy `S=1 == S=2` MTP Parity** | **0 mismatches** on all 4 vendors | RTX 5090: `128/128` Qwen4 & `0-ULP` Mistral 5; RX 9060 XT: `32/32`; M1 Ultra: `0/64` short, `0/10` @ `28K`, identical 400-tok HTTP MD5 (`MTP == S=1`); Intel Panther Lake: `64/64` Qwen4 |
+| **Greedy `S=1 == MTP` Parity (Qwen4)** | v0.8.1: **same text in every tested prompt** on all 4 vendors | Temperature 0, up to 256 tokens per prompt, prompts from about 40 to 34,000 tokens: RTX 5090 `14/14`, RTX 3070 Ti `6/6`, RX 9060 XT `14/14`, M1 Ultra `13/13`, Intel Panther Lake `14/14` (there also with lookup, and with 23 of 40 layers on the GPU in both modes). All with the December 4 model files. **v0.8.0 did not meet this:** its row here said 0 mismatches, but the tests were too few to show the fault. Verifying two or more tokens at once could sum numbers in another order than writing one at a time, and so sometimes change a word. In hybrid CPU+GPU mode texts can still differ |
 | **Long-Context Needle Retrieval** | v0.8.0 on M1 Ultra: Mistral 5 `6/6` (`21K`, `55K`); Qwen4 `3/3` at `22K`, `2/3` at `35K` and `58K` (both misses reached the 400-token reply cap while still thinking) | Earlier versions, exact secret codes (`2468-SAMMAL`, `4821-KORPPI`, `9157-LAAKSO`, `8429-KUUSI`) with decoy codes present; verified at `84.1K` tokens on M1 Ultra (`742.6 tok/s` Dual-ANE cold prefill, `167 ms` `N-1` cache repeat, `77.1 tok/s` MTP decode) |
 | **ANE Numerical & Fault Safety** | **`nf=0`** across `4,324` production `S=1024` M5 chunks + `109` `S=512` Qwen4 chunks | Branchless `umax.8h` catches `|x| >= 32768`, `Inf`, `NaN`; CLI `--ane-fault-at` / `--ane-fault-stage` verified `0`-mismatch lazy GPU recovery across every stage (`gdn_qkv`, `gdn_z`, `se`, `attn_q`, `gdp`, `w1`, `wo`, `sh`) |
 | **Real-World Agent Coding (`Pi`)** | **15/15 unit tests PASS** (tests untouched) + **1,082 continuous reqs (`0` errors)** | Multi-file debugging, refactoring, and 6h+ document-ingestion workloads over LAN SSE with OpenAI tool calls, `cached == prev_prompt - 1`, and multilingual quality checks |

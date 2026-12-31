@@ -576,6 +576,7 @@ pub const XeDevice = struct {
             self.fd = -1;
         }
         self.live_binds.deinit(self.allocator);
+        self.live_binds = .empty;
     }
 
     pub fn deinitChecked(self: *XeDevice) XeError!void {
@@ -587,6 +588,7 @@ pub const XeDevice = struct {
                 self.fd = -1;
             }
             self.live_binds.deinit(self.allocator);
+            self.live_binds = .empty;
             return XeError.DeviceQuarantined;
         }
         const leaked = self.active_allocs != 0 or self.live_binds.items.len != 0 or self.active_syncobjs != 0;
@@ -968,4 +970,47 @@ test "xe_device desktop UMA admission enforces >=5-6 GiB headroom & MemTotal cap
     // Live runtime pre-allocation headroom guard refuses pinning into the 4 GiB Normal-zone floor
     try checkRuntimeMemHeadroom(256 * MiB, 6 * GiB);
     try std.testing.expectError(XeError.UmaBudgetExceeded, checkRuntimeMemHeadroom(256 * MiB, 4 * GiB + 128 * MiB));
+}
+
+test "xe_device failed deinitChecked followed by errdefer deinit is idempotent" {
+    // Reproduces a failed syncobj destroy leaving active_syncobjs=1 so deinitChecked() returns
+    // TeardownLeak and caller's `errdefer dev.deinit()` runs a second time (must not double-free).
+    var dev = XeDevice{
+        .allocator = std.testing.allocator,
+        .fd = -1,
+        .info = .{},
+        .uma_budget_bytes = 0,
+        .active_syncobjs = 1,
+    };
+    try dev.live_binds.append(std.testing.allocator, .{
+        .handle = 1,
+        .gpu_va = abi.DATA_WINDOW_BASE,
+        .size = abi.PAGE_SIZE,
+        .in_instr_window = false,
+        .gpu_writable = true,
+        .is_userptr = false,
+    });
+    try std.testing.expectError(XeError.TeardownLeak, dev.deinitChecked());
+    try std.testing.expectEqual(@as(usize, 0), dev.live_binds.items.len);
+    dev.deinit();
+
+    // Same idempotency when quarantined before teardown.
+    var qdev = XeDevice{
+        .allocator = std.testing.allocator,
+        .fd = -1,
+        .info = .{},
+        .uma_budget_bytes = 0,
+        .quarantined = true,
+    };
+    try qdev.live_binds.append(std.testing.allocator, .{
+        .handle = 2,
+        .gpu_va = abi.DATA_WINDOW_BASE,
+        .size = abi.PAGE_SIZE,
+        .in_instr_window = false,
+        .gpu_writable = false,
+        .is_userptr = false,
+    });
+    try std.testing.expectError(XeError.DeviceQuarantined, qdev.deinitChecked());
+    try std.testing.expectEqual(@as(usize, 0), qdev.live_binds.items.len);
+    qdev.deinit();
 }

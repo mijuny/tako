@@ -200,7 +200,7 @@ pub const Qwen4Amd = struct {
 
         // Compute runtime scratch + cache sizes
         const io_layout = IoLayout.compute();
-        const sl = ScratchLayout.compute();
+        const sl = ScratchLayout.compute(max_ctx);
         const one_gdn_state_sz: u64 = (@as(u64, GDN_NV) * GDN_DK * GDN_DV * 4 + 255) & ~@as(u64, 255); // 2 MiB
         const one_gdn_conv_sz: u64 = (3 * GDN_CONV_DIM * 2 + 255) & ~@as(u64, 255); // 48 KiB
         const one_gdn_hist_sz: u64 = (5 * GDN_CONV_DIM * 2 + 255) & ~@as(u64, 255); // 80 KiB
@@ -648,7 +648,9 @@ pub const Qwen4Amd = struct {
     }
 
     pub fn bucketNumSplits(bk: usize, S: u32) u32 {
-        return q4c.bucketNumSplits6(bk, S, MAX_SPLIT_SLOTS);
+        // S=2 must match S=1's exact split count across all 6 buckets (including bk=5 -> 128 splits),
+        // while keeping v0.8.0's exact prefill (S > 2) split schedule so S=1 outputs stay unchanged.
+        return q4c.bucketNumSplits6(bk, if (S == 2) 1 else S, 128);
     }
 
     fn prepareHostInputsStaged(self: *Qwen4Amd, tokens: []const u32, pos0: u32, mtp_pos0: u32) [2]u32 {
@@ -689,6 +691,15 @@ pub const Qwen4Amd = struct {
     /// Execute one token step via a cached 1-doorbell `AmdReplayGraph`!
     pub fn stepOne(self: *Qwen4Amd, tok: u32) !StepResult {
         return self.stepOneInner(tok, true);
+    }
+
+    /// Execute one cached `S=1` step while keeping MTP KV (`mtp_kv`, `mtp_pos`, `mtp_prev_tail`)
+    /// synchronized and ready for `mtpDraftInitial(next_tok)` on the following step.
+    pub fn stepOneTrackedMtp(self: *Qwen4Amd, tok: u32) !StepResult {
+        if (self.mtp != null and self.mtp_ready and self.pos > 0 and self.mtp_pos + 1 == self.pos) {
+            _ = try self.mtpDraftInitial(tok);
+        }
+        return self.stepOne(tok);
     }
 
     fn stepOneInner(self: *Qwen4Amd, tok: u32, compute_head: bool) !StepResult {
@@ -737,6 +748,18 @@ pub const Qwen4Amd = struct {
         self.ple_prev_toks = next_prev;
         self.pos += 1;
         self.logits_valid = true;
+        // When stepping S=1 from a synced MTP state (e.g. a split-bucket edge where mtp_pos == pos0),
+        // preserve `hyper[pos0] -> mtp_prev_tail` so the caller can resume MTP with `mtpDraftInitial`.
+        if (self.mtp != null and self.mtp_pos + 1 == self.pos) {
+            if (self.scratch_buf.host_ptr) |sc_base| {
+                const h_bytes: usize = @as(usize, HC_DIM) * 2;
+                const src = sc_base + @as(usize, @intCast(self.sl.hyper));
+                const dst = sc_base + @as(usize, @intCast(self.sl.mtp_prev_tail));
+                @memcpy(dst[0..h_bytes], src[0..h_bytes]);
+                capabilities.cpuStoreFence();
+                self.mtp_ready = true;
+            }
+        }
         return .{
             .next_tok = next_tok,
             .max_logit = max_logit,
@@ -922,7 +945,9 @@ pub const Qwen4Amd = struct {
     }
 
     /// 1-Submit Fused Speculative Verify (`[anchor, draft]`) + Next-Round MTP Draft 1!
-    /// Caller MUST call either `commitFastAccept(pos0)` OR `mtpRollbackAndDraft(pos0, tok0, draft_next)`!
+    /// Caller MUST avoid split-bucket edges (`splitBucket(pos) != splitBucket(pos + 1)`) by taking
+    /// one cached `S=1` step first, and MUST call either `commitFastAccept(pos0)` or
+    /// `mtpRollbackAndDraft(pos0, tok0, draft_next)` afterwards.
     pub fn stepVerifyAndDraft(self: *Qwen4Amd, anchor: u32, draft: u32) !VerifyDraftResult {
         if (self.poisoned) return error.ModelPoisoned;
         if (self.isDeviceFaulted() or !self.dev.queue.isIdle()) return error.DeviceFaulted;
@@ -932,22 +957,26 @@ pub const Qwen4Amd = struct {
         if (self.pos + 2 > self.max_ctx or self.mtp_pos + 2 > self.max_ctx) return error.ContextFull;
         if (anchor >= VOCAB or draft >= VOCAB) return error.InvalidTokenId;
 
+        const bk0 = splitBucket(self.pos);
+        const bk1 = splitBucket(self.pos + 1);
+        if (bk0 != bk1) return error.SplitBucketEdgeUnsupported;
+
         self.mtp_redraft_ready = false;
         self.logits_valid = false;
         const toks = [_]u32{ anchor, draft };
         const next_prev = self.prepareHostInputsStaged(&toks, self.pos, self.mtp_pos);
-        const bk = splitBucket(self.pos + 1);
         const bank = self.gdn_state_buf_idx;
 
         errdefer self.poisoned = true;
-        if (self.s2_mtp_graphs[bank][bk] == null) {
+        if (self.s2_mtp_graphs[bank][bk0] == null) {
             var g = replay.AmdReplayGraph.init(self.allocator);
             errdefer g.deinit(self.dev);
-            try qg.recordForward(self, &g, 2, bk, bank, true, true);
+            try qg.recordForward(self, &g, 2, bk0, bank, true, true);
             try g.compile(self.dev);
-            self.s2_mtp_graphs[bank][bk] = g;
+            self.s2_mtp_graphs[bank][bk0] = g;
         }
-        const g = &self.s2_mtp_graphs[bank][bk].?;
+        const g = &self.s2_mtp_graphs[bank][bk0].?;
+        const dispatches: u32 = @intCast(g.templates.len);
         try g.submitAndWait(&self.dev.queue, 0, STEP_TIMEOUT_NS);
 
         capabilities.cpuLoadFence();
@@ -971,7 +1000,7 @@ pub const Qwen4Amd = struct {
             .logit0 = out_val[0],
             .logit1 = out_val[1],
             .spec_next_draft = draft_ptr.*,
-            .dispatches = @intCast(g.templates.len),
+            .dispatches = dispatches,
         };
     }
 
@@ -1340,7 +1369,7 @@ test "Qwen4Amd offline dispatch-stream digest lock (S=1, S=2 MTP, S=16/64 WMMA)"
         .store = undefined,
         .io_layout = IoLayout.compute(),
         .io_buf = .{ .gpu_va = 0x1_0000_0000 },
-        .sl = ScratchLayout.compute(),
+        .sl = ScratchLayout.compute(4096),
         .scratch_buf = .{ .gpu_va = 0x1_1000_0000 },
         .gdn_state_buf = .{ .gpu_va = 0x1_2000_0000 },
         .gdn_state_bank_stride = 0x60_0000,
@@ -1414,6 +1443,31 @@ test "Qwen4Amd offline dispatch-stream digest lock (S=1, S=2 MTP, S=16/64 WMMA)"
         0x3027f322f508f2db,
         0x2b23fd65523b0a72,
     }, &digests);
+
+    // Regression: keep v0.8.0 128-slot scratch size (134,414,336 B) when max_ctx <= 32768
+    // and only expand to 256 slots (136,544,256 B) when bk=5 (pos >= 32768) is reachable.
+    try std.testing.expectEqual(@as(u64, 134_414_336), ScratchLayout.compute(4096).total_size);
+    try std.testing.expectEqual(@as(u64, 134_414_336), ScratchLayout.compute(32768).total_size);
+    try std.testing.expectEqual(@as(u64, 136_544_256), ScratchLayout.compute(32769).total_size);
+    try std.testing.expectEqual(@as(u64, 136_544_256), ScratchLayout.compute(65536).total_size);
+
+    // Regression: S=2 must use S=1's exact split count across all 6 buckets (incl. bk=5 -> 128).
+    for (0..6) |bk| {
+        const s1 = Qwen4Amd.bucketNumSplits(bk, 1);
+        const s2 = Qwen4Amd.bucketNumSplits(bk, 2);
+        try std.testing.expectEqual(s1, s2);
+        try std.testing.expect(2 * s2 <= MAX_SPLIT_SLOTS);
+    }
+    // Verify the 5 bucket edges (255, 767, 2047, 8191, 32767) transition buckets cleanly
+    // and stepVerifyAndDraft refuses every edge.
+    dummy_dev.queue = .{};
+    model.max_ctx = 65536;
+    for ([_]u32{ 255, 767, 2047, 8191, 32767 }) |edge_pos| {
+        try std.testing.expectEqual(Qwen4Amd.splitBucket(edge_pos) + 1, Qwen4Amd.splitBucket(edge_pos + 1));
+        model.pos = edge_pos;
+        model.mtp_pos = edge_pos;
+        try std.testing.expectError(error.SplitBucketEdgeUnsupported, model.stepVerifyAndDraft(10, 11));
+    }
 }
 
 test {

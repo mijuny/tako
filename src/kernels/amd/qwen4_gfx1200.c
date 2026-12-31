@@ -3402,8 +3402,12 @@ void amd_qmm_affine6_s2(QmmAffine6Args p) {
                 dot = fma_f32(x4, q4, dot); dot = fma_f32(x5, q5, dot); dot = fma_f32(x6, q6, dot); dot = fma_f32(x7, q7, dot);
                 dot = fma_f32(x8, q8, dot); dot = fma_f32(x9, q9, dot); dot = fma_f32(x10, q10, dot); dot = fma_f32(x11, q11, dot);
                 dot = fma_f32(x12, q12, dot); dot = fma_f32(x13, q13, dot); dot = fma_f32(x14, q14, dot); dot = fma_f32(x15, q15, dot);
-                const float xsum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))
-                                 + ((x8 + x9) + (x10 + x11)) + ((x12 + x13) + (x14 + x15));
+                // Sequential xsum matching amd_qmm_affine6 (S=1) bit-for-bit under -ffp-contract=off
+                float xsum = 0.0f;
+                xsum += x0;  xsum += x1;  xsum += x2;  xsum += x3;
+                xsum += x4;  xsum += x5;  xsum += x6;  xsum += x7;
+                xsum += x8;  xsum += x9;  xsum += x10; xsum += x11;
+                xsum += x12; xsum += x13; xsum += x14; xsum += x15;
                 acc0 += fma_f32(dot, sc, xsum * bi);
             }
             // Token 1
@@ -3423,8 +3427,12 @@ void amd_qmm_affine6_s2(QmmAffine6Args p) {
                 dot = fma_f32(x4, q4, dot); dot = fma_f32(x5, q5, dot); dot = fma_f32(x6, q6, dot); dot = fma_f32(x7, q7, dot);
                 dot = fma_f32(x8, q8, dot); dot = fma_f32(x9, q9, dot); dot = fma_f32(x10, q10, dot); dot = fma_f32(x11, q11, dot);
                 dot = fma_f32(x12, q12, dot); dot = fma_f32(x13, q13, dot); dot = fma_f32(x14, q14, dot); dot = fma_f32(x15, q15, dot);
-                const float xsum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))
-                                 + ((x8 + x9) + (x10 + x11)) + ((x12 + x13) + (x14 + x15));
+                // Sequential xsum matching amd_qmm_affine6 (S=1) bit-for-bit under -ffp-contract=off
+                float xsum = 0.0f;
+                xsum += x0;  xsum += x1;  xsum += x2;  xsum += x3;
+                xsum += x4;  xsum += x5;  xsum += x6;  xsum += x7;
+                xsum += x8;  xsum += x9;  xsum += x10; xsum += x11;
+                xsum += x12; xsum += x13; xsum += x14; xsum += x15;
                 acc1 += fma_f32(dot, sc, xsum * bi);
             }
         }
@@ -3489,8 +3497,12 @@ void amd_sh_gate_up_s2(ShGateUpArgs p) {
                 const float x10 = u32_to_f32((xb_v.y & 0xffffu) << 16u), x11 = u32_to_f32(xb_v.y & 0xffff0000u);
                 const float x12 = u32_to_f32((xb_v.z & 0xffffu) << 16u), x13 = u32_to_f32(xb_v.z & 0xffff0000u);
                 const float x14 = u32_to_f32((xb_v.w & 0xffffu) << 16u), x15 = u32_to_f32(xb_v.w & 0xffff0000u);
-                const float xsum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))
-                                 + ((x8 + x9) + (x10 + x11)) + ((x12 + x13) + (x14 + x15));
+                // Sequential xsum matching amd_sh_gate_up (S=1) bit-for-bit under -ffp-contract=off
+                float xsum = 0.0f;
+                xsum += x0;  xsum += x1;  xsum += x2;  xsum += x3;
+                xsum += x4;  xsum += x5;  xsum += x6;  xsum += x7;
+                xsum += x8;  xsum += x9;  xsum += x10; xsum += x11;
+                xsum += x12; xsum += x13; xsum += x14; xsum += x15;
 
                 float gd = 0.0f;
                 gd = fma_f32(x0,  (float)((gw.x >> 0u)  & 0xffu), gd); gd = fma_f32(x1,  (float)((gw.x >> 8u)  & 0xffu), gd);

@@ -402,6 +402,166 @@ pub fn cmdAmdQwen4LayerTest(allocator: std.mem.Allocator, args: []const [:0]cons
     }
     std.debug.print("  [OK] AMD MTP PrefixSnapshot capture/restore: exact draft match ({d}=={d}, 8tok={d})\n", .{ snap_d, direct_d, init_d });
 
+    // 5d. Split-bucket edge guard + cached S=1 edge step + MTP resume + in-bucket bitwise S=2 == S=1:
+    //     Verifies (a) stepVerifyAndDraft refuses pos=255 with SplitBucketEdgeUnsupported (unpoisoned),
+    //     (b) one cached stepOne at pos=255 syncs mtp_prev_tail so mtpDraftInitial matches cold replay,
+    //     and (c) subsequent in-bucket stepVerifyAndDraft at pos=256 (bk=1) matches S=1 bit-for-bit on
+    //     all 248,320 logits for bank=0 accept, bank=0 reject (row 0), bank=1 accept, and post-rollback!
+    {
+        const V: usize = qwen4_amd.VOCAB;
+        const readLogitsSlot = struct {
+            fn f(m: *const qwen4_amd.Qwen4Amd, slot: usize, dst: []u16) !void {
+                const sc_base = m.scratch_buf.host_ptr orelse return error.HostMappingMissing;
+                const src: [*]const u16 = @ptrCast(@alignCast(sc_base + @as(usize, @intCast(m.sl.logits_bf16)) + slot * V * 2));
+                @memcpy(dst, src[0..V]);
+            }
+        }.f;
+        const countDiffs = struct {
+            fn f(a: []const u16, b: []const u16) usize {
+                var d: usize = 0;
+                for (a, b) |x, y| {
+                    if (x != y) d += 1;
+                }
+                return d;
+            }
+        }.f;
+
+        var prefix255: [255]u32 = undefined;
+        for (0..255) |i| prefix255[i] = test_toks[i % test_toks.len] + @as(u32, @intCast((i * 17) % 1024));
+        const tok_edge: u32 = 1234;
+        const tok_a: u32 = 5678;
+        const tok_b: u32 = 9012;
+        const tok_wrong: u32 = 3456;
+
+        const ref_r0 = try allocator.alloc(u16, V);
+        defer allocator.free(ref_r0);
+        const ref_r1 = try allocator.alloc(u16, V);
+        defer allocator.free(ref_r1);
+        const got_r0 = try allocator.alloc(u16, V);
+        defer allocator.free(got_r0);
+        const got_r1 = try allocator.alloc(u16, V);
+        defer allocator.free(got_r1);
+
+        try model.resetCache();
+        _ = try model.prefillForMtp(&prefix255);
+        var snap255 = try model.capturePrefixSnapshot(allocator, &prefix255, true);
+        defer snap255.deinit(allocator);
+
+        // Cold oracle: prefill 255 + tok_edge via prefillForMtp -> cold MTP draft at pos=256 + S=1 logits at 256, 257
+        try model.restorePrefixSnapshot(&snap255);
+        _ = try model.prefillForMtp(&[_]u32{tok_edge});
+        const cold_draft_256 = try model.mtpDraftInitial(tok_a);
+        try model.restorePrefixSnapshot(&snap255);
+        _ = try model.stepOne(tok_edge);
+        const r0_s1 = try model.stepOne(tok_a);
+        try readLogitsSlot(&model, 0, ref_r0);
+        const r1_s1 = try model.stepOne(tok_b);
+        try readLogitsSlot(&model, 0, ref_r1);
+
+        // Case A: Edge guard at pos=255 + one cached S=1 step + MTP resume + bank=0 ACCEPT at pos=256
+        try model.restorePrefixSnapshot(&snap255);
+        _ = try model.mtpDraftInitial(tok_edge);
+        if (model.gdn_state_buf_idx != 0 or model.pos != 255 or model.mtp_pos != 255) return error.AmdEdgeSetupMismatch;
+        if (model.stepVerifyAndDraft(tok_edge, tok_a)) |_| {
+            return error.AmdEdgeGuardMissing;
+        } else |err| {
+            if (err != error.SplitBucketEdgeUnsupported or model.poisoned) return error.AmdEdgeGuardUnexpectedError;
+        }
+        _ = try model.stepOne(tok_edge);
+        if (model.pos != 256 or model.mtp_pos != 255 or !model.mtp_ready) return error.AmdEdgeStepSyncMismatch;
+        const resumed_draft_256 = try model.mtpDraftInitial(tok_a);
+        if (resumed_draft_256 != cold_draft_256) return error.AmdEdgeResumedDraftMismatch;
+
+        const vr_b0 = try model.stepVerifyAndDraft(tok_a, tok_b);
+        try readLogitsSlot(&model, 0, got_r0);
+        try readLogitsSlot(&model, 1, got_r1);
+        if (countDiffs(got_r0, ref_r0) != 0 or countDiffs(got_r1, ref_r1) != 0 or vr_b0.tok0 != r0_s1.next_tok or vr_b0.tok1 != r1_s1.next_tok) {
+            return error.AmdInBucketBank0AcceptBitMismatch;
+        }
+        model.commitFastAccept(256);
+
+        // Case B: bank=0 REJECT at pos=256 (wrong draft -> row 0 logits must still be bit-exact!)
+        try model.restorePrefixSnapshot(&snap255);
+        _ = try model.mtpDraftInitial(tok_edge);
+        _ = try model.stepOne(tok_edge);
+        _ = try model.mtpDraftInitial(tok_a);
+        const vr_rej_256 = try model.stepVerifyAndDraft(tok_a, tok_wrong);
+        try readLogitsSlot(&model, 0, got_r0);
+        if (countDiffs(got_r0, ref_r0) != 0 or vr_rej_256.tok0 != r0_s1.next_tok) {
+            return error.AmdInBucketBank0RejectRow0BitMismatch;
+        }
+        _ = try model.mtpRollbackAndDraft(256, vr_rej_256.tok0, false);
+
+        // Case E: prompt ends directly on edge pos=255 (mtp_ready=true, mtp_pos=254) -> stepOneTrackedMtp -> resume!
+        try model.restorePrefixSnapshot(&snap255);
+        if (!model.mtp_ready or model.pos != 255 or model.mtp_pos != 254) return error.AmdEdgeDirectSetupMismatch;
+        _ = try model.stepOneTrackedMtp(tok_edge);
+        const direct_draft_256 = try model.mtpDraftInitial(tok_a);
+        if (direct_draft_256 != cold_draft_256) return error.AmdEdgeDirectDraftMismatch;
+
+        // Case C: bank=1 edge step at pos=255 -> MTP resume -> bank=1 ACCEPT at pos=256
+        // Compare against pure S=1 from the same 253-token prefix so WMMA prefill vs scalar decode does not confound!
+        try model.resetCache();
+        _ = try model.prefillForMtp(prefix255[0..253]);
+        var snap253 = try model.capturePrefixSnapshot(allocator, prefix255[0..253], true);
+        defer snap253.deinit(allocator);
+        try model.restorePrefixSnapshot(&snap253);
+        _ = try model.stepOne(prefix255[253]);
+        _ = try model.stepOne(prefix255[254]);
+        _ = try model.stepOne(tok_edge);
+        const r0_c = try model.stepOne(tok_a);
+        try readLogitsSlot(&model, 0, ref_r0);
+        const r1_c = try model.stepOne(tok_b);
+        try readLogitsSlot(&model, 0, ref_r1);
+
+        try model.restorePrefixSnapshot(&snap253);
+        _ = try model.mtpDraftInitial(prefix255[253]);
+        _ = try model.stepVerifyAndDraft(prefix255[253], prefix255[254]);
+        model.commitFastAccept(253);
+        // Update mtp_kv[254] to pair hyper[254] with tok_edge (same redraft path as sampled tok1 != vr.tok1).
+        _ = try model.mtpRedraftSlot1(254, tok_edge);
+        if (model.gdn_state_buf_idx != 1 or model.pos != 255) return error.AmdEdgeBank1SetupMismatch;
+        _ = try model.stepOneTrackedMtp(tok_edge);
+        _ = try model.mtpDraftInitial(tok_a);
+        const vr_b1 = try model.stepVerifyAndDraft(tok_a, tok_b);
+        try readLogitsSlot(&model, 0, got_r0);
+        try readLogitsSlot(&model, 1, got_r1);
+        if (countDiffs(got_r0, ref_r0) != 0 or countDiffs(got_r1, ref_r1) != 0 or vr_b1.tok0 != r0_c.next_tok or vr_b1.tok1 != r1_c.next_tok) {
+            return error.AmdInBucketBank1AcceptBitMismatch;
+        }
+        model.commitFastAccept(256);
+
+        // Case D: rollback at pos=254 -> edge S=1 at pos=255 -> MTP resume -> ACCEPT at pos=256
+        try model.resetCache();
+        _ = try model.prefillForMtp(prefix255[0..254]);
+        var snap254 = try model.capturePrefixSnapshot(allocator, prefix255[0..254], true);
+        defer snap254.deinit(allocator);
+        try model.restorePrefixSnapshot(&snap254);
+        _ = try model.stepOne(prefix255[254]);
+        _ = try model.stepOne(tok_edge);
+        const r0_d = try model.stepOne(tok_a);
+        try readLogitsSlot(&model, 0, ref_r0);
+        const r1_d = try model.stepOne(tok_b);
+        try readLogitsSlot(&model, 0, ref_r1);
+
+        try model.restorePrefixSnapshot(&snap254);
+        _ = try model.mtpDraftInitial(prefix255[254]);
+        _ = try model.stepVerifyAndDraft(prefix255[254], tok_wrong);
+        _ = try model.mtpRollbackAndDraft(254, tok_edge, true);
+        if (model.pos != 255) return error.AmdEdgeRollbackSetupMismatch;
+        _ = try model.stepOneTrackedMtp(tok_edge);
+        _ = try model.mtpDraftInitial(tok_a);
+        const vr_rb = try model.stepVerifyAndDraft(tok_a, tok_b);
+        try readLogitsSlot(&model, 0, got_r0);
+        try readLogitsSlot(&model, 1, got_r1);
+        if (countDiffs(got_r0, ref_r0) != 0 or countDiffs(got_r1, ref_r1) != 0 or vr_rb.tok0 != r0_d.next_tok or vr_rb.tok1 != r1_d.next_tok) {
+            return error.AmdInBucketPostRollbackBitMismatch;
+        }
+        model.commitFastAccept(256);
+
+        std.debug.print("  [OK] AMD edge guard + S=1 tracked resume + in-bucket S=2==S=1 bitwise parity (bank0/bank1/reject/rollback/direct-edge): 0/{d} diffs, draft={d}=={d}\n", .{ V, resumed_draft_256, cold_draft_256 });
+    }
+
     // Exercise AQL ring wrap (> 4096 packets) live on hardware to verify R1 lap-2+ INVALID header reset!
     var wraps: usize = 0;
     while (dev.queue.next_pkt_idx < amd_kfd.AqlQueue.RING_PACKETS + 128) : (wraps += 1) {

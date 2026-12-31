@@ -209,10 +209,12 @@ pub const ReflexController = struct {
 
 fn canAttemptS4Lookup(st: anytype, p: anytype, em: anytype, anchor: u32) bool {
     if (!st.engine.supportsMultiVerifyS4()) return false;
+    if (em.think_budget.shouldForceClose(em.parser.curState())) return false;
     // Skip S=4 when fewer than 3 output tokens remain or context cannot hold 4 slots.
     if (em.completion_tokens + 3 > p.max_tokens) return false;
     const pos0 = st.engine.curPos();
     if (pos0 + 4 > st.engine.maxCtx()) return false;
+    if (st.engine.crossesSplitBucket(4)) return false;
     // Skip the 3-token boundary window crossing DSA_TOPK (sparse attention transition).
     const bound = st.engine.s4BoundaryPos();
     if (bound > 0 and pos0 < bound and pos0 + 4 > bound) return false;
@@ -301,9 +303,17 @@ fn runSelfCommitMtpLoop(
         if (vr.accepted) {
             stats.mtp_accepted_drafts += 1;
             if (!em.stop_hit and em.completion_tokens < p.max_tokens) {
-                _ = em.emit(vr.tok1, false);
+                const force_tok1 = em.think_budget.shouldForceClose(em.parser.curState());
+                const tok1: u32 = if (force_tok1) blk_ft1: {
+                    em.think_budget.forced_closed = true;
+                    if (think_end_tok != vr.tok1) fallback_s1 = true;
+                    break :blk_ft1 think_end_tok;
+                } else vr.tok1;
+                _ = em.emit(tok1, false);
+                anchor = tok1;
+            } else {
+                anchor = vr.tok1;
             }
-            anchor = vr.tok1;
         } else {
             anchor = vr.tok0;
         }
@@ -327,14 +337,15 @@ fn runManagedSpecLoop(
     var have_s2_draft = false;
     var cur_draft: u32 = 0;
 
-    // Decide initial mode: if S=4 Prompt-Lookup already matches at turn start, skip initial MTP draft!
+    // Decide initial mode: if at a split-KV bucket edge, skip initial MTP draft so the loop
+    // takes one S=1 step across the edge first; if S=4 Prompt-Lookup already matches, prime S=4.
     const init_match: ?NgramLookup.Match = if (canAttemptS4Lookup(st, p, em, anchor)) NgramLookup.lookup3(em.all_tokens.items) else null;
     if (init_match != null and reflex.preferS4(init_match.?.match_len, p.s_cfg.isGreedy())) {
         st.engine.ensurePrimedForS4(anchor) catch {
             stats.decode_failed = true;
             return stats;
         };
-    } else {
+    } else if (!st.engine.crossesSplitBucket(2)) {
         cur_draft = st.engine.mtpDraftInitial(anchor) catch {
             stats.decode_failed = true;
             return stats;
@@ -444,12 +455,13 @@ fn runManagedSpecLoop(
                                 !em.think_budget.shouldForceClose(em.parser.curState()) and
                                 (em.completion_tokens + 3 <= p.max_tokens) and
                                 (next_pos + 4 <= st.engine.maxCtx()) and
+                                !st.engine.crossesSplitBucketAt(next_pos, 4) and
                                 (st.engine.s4BoundaryPos() == 0 or !(next_pos < st.engine.s4BoundaryPos() and next_pos + 4 > st.engine.s4BoundaryPos())) and
                                 (em.all_tokens.items.len == @as(usize, next_pos) + 1 and em.all_tokens.items[em.all_tokens.items.len - 1] == next_anchor);
                             const next_match = if (next_can_s4) NgramLookup.lookup3(em.all_tokens.items) else null;
                             if (next_match != null and reflex.preferS4(next_match.?.match_len, p.s_cfg.isGreedy())) {
                                 next_action = .observe;
-                            } else if (next_pos + 2 <= st.engine.maxCtx()) {
+                            } else if (next_pos + 2 <= st.engine.maxCtx() and !st.engine.crossesSplitBucketAt(next_pos, 2)) {
                                 next_action = .draft1;
                             } else {
                                 next_action = .finish;
@@ -473,8 +485,11 @@ fn runManagedSpecLoop(
             }
         }
 
-        // Context-edge S=1 tail step (fewer than 2 context slots left).
-        if (st.engine.curPos() + 2 > st.engine.maxCtx() or st.engine.curMtpPos() + 2 > st.engine.maxCtx()) {
+        // Context-edge S=1 tail step (fewer than 2 context slots left) or Qwen4 split-KV bucket edge
+        // (row 0 and row 1 would otherwise use different split counts than S=1).
+        const at_ctx_tail = (st.engine.curPos() + 2 > st.engine.maxCtx() or st.engine.curMtpPos() + 2 > st.engine.maxCtx());
+        const at_split_edge = !at_ctx_tail and st.engine.crossesSplitBucket(2);
+        if (at_ctx_tail or at_split_edge) {
             if (st.engine.curPos() >= st.engine.maxCtx()) break;
             st.engine.rewindMtpToTail();
             const r = st.engine.stepOneTrackedMtp(anchor) catch {
@@ -492,7 +507,10 @@ fn runManagedSpecLoop(
                 break :blk d.sample(rng);
             };
             _ = em.emit(next_t, false);
-            break;
+            if (at_ctx_tail) break;
+            anchor = next_t;
+            have_s2_draft = false;
+            continue;
         }
 
         // Ensure we have a valid S=2 MTP draft for `anchor`.
@@ -538,7 +556,11 @@ fn runManagedSpecLoop(
             _ = em.emit(cur_draft, false);
             var emitted_cnt: u32 = 1;
             if (!em.stop_hit and em.completion_tokens < p.max_tokens) {
-                const tok1: u32 = if (p.s_cfg.isGreedy()) vr.tok1 else blk_t1: {
+                const force_tok1 = em.think_budget.shouldForceClose(em.parser.curState());
+                const tok1: u32 = if (force_tok1) blk_ft1: {
+                    em.think_budget.forced_closed = true;
+                    break :blk_ft1 think_end_tok;
+                } else if (p.s_cfg.isGreedy()) vr.tok1 else blk_t1: {
                     const p1 = st.engine.buildDistForSlot(1, p.s_cfg, null) catch {
                         stats.decode_failed = true;
                         break;
@@ -687,4 +709,380 @@ test "ReflexController prefers S=4 on strong matches, backs off on double miss, 
     r.observeS4(8, 3);
     try std.testing.expectEqual(@as(u16, 16), r.backoff_step);
     try std.testing.expect(r.preferS4(8, true));
+}
+
+test "ThinkingBudget parity: S=2 MTP, S=4 lookup, and self-commit MTP match S=1 at hard & soft caps" {
+    const cache_mod = @import("cache.zig");
+    const chat_mod = @import("../chat_template.zig");
+    const q4c = @import("../models/qwen4_common.zig");
+    const alloc = std.testing.allocator;
+
+    const THINK_END: u32 = 999;
+    const SENT_END: u32 = 40; // decodes to "." (sentence boundary for soft limit)
+    const Mode = enum { plain_s1, managed_s2, managed_s4, self_commit };
+
+    const FakeEngine = struct {
+        mode: Mode,
+        pos: u32 = 0,
+        mtp_pos: u32 = 0,
+        max_ctx: u32 = 65536,
+        redraft_calls: u32 = 0,
+        s4_calls: u32 = 0,
+        s1_tracked_calls: u32 = 0,
+        in_answer: bool = false,
+        pending_pos0: u32 = 0,
+        pending_ans_after0: bool = false,
+        pending_ans_after1: bool = false,
+        sent_at_pos: u32 = 0, // if > 0, emit SENT_END at this pos to test soft-limit boundary
+        enforce_split_edges: bool = false,
+        use_8_buckets: bool = false,
+        rewind_to_pos_minus_1: bool = false,
+        force_bad_draft_at: u32 = 0, // if > 0, mtpDraftInitial returns a wrong draft at this pos
+        diverge_at_pos: u32 = 0, // if > 0, predict returns a non-pattern token at this pos (forces S=4 reject)
+        last_s4_k: u32 = 0,
+        last_s4_action: S4NextAction = .finish,
+
+        fn predict(self: *const @This(), p: u32, tok: u32, ans_state: bool) struct { next: u32, next_ans: bool } {
+            const now_ans = ans_state or (tok == THINK_END);
+            if (now_ans) return .{ .next = 500 + (p % 1000), .next_ans = true };
+            if (self.sent_at_pos != 0 and p == self.sent_at_pos) return .{ .next = SENT_END, .next_ans = false };
+            if (self.diverge_at_pos != 0) {
+                if (p == self.diverge_at_pos) return .{ .next = 777, .next_ans = false };
+                return .{ .next = 10 + ((p + 1) % 8), .next_ans = false };
+            }
+            // Repeating 8-token reasoning pattern so NgramLookup S=4 matches and fires!
+            return .{ .next = 10 + (p % 8), .next_ans = false };
+        }
+
+        pub fn hasSelfCommitMtp(self: *const @This()) bool {
+            return self.mode == .self_commit;
+        }
+        pub fn canSelfCommitMtpDraft(self: *const @This()) bool {
+            return self.mode == .self_commit;
+        }
+        pub fn supportsMultiVerifyS4(self: *const @This()) bool {
+            return self.mode == .managed_s4;
+        }
+        pub fn s4BoundaryPos(_: *const @This()) u32 {
+            return 0;
+        }
+        pub fn crossesSplitBucketAt(self: *const @This(), p: u32, S: u32) bool {
+            if (!self.enforce_split_edges or S <= 1) return false;
+            if (self.use_8_buckets) return q4c.splitBucket8(p) != q4c.splitBucket8(p +| (S - 1));
+            return q4c.splitBucket6(p) != q4c.splitBucket6(p +| (S - 1));
+        }
+        pub fn crossesSplitBucket(self: *const @This(), S: u32) bool {
+            return self.crossesSplitBucketAt(self.pos, S);
+        }
+        pub fn curPos(self: *const @This()) u32 {
+            return self.pos;
+        }
+        pub fn curMtpPos(self: *const @This()) u32 {
+            return self.mtp_pos;
+        }
+        pub fn maxCtx(self: *const @This()) u32 {
+            return self.max_ctx;
+        }
+        pub fn markPoisoned(_: *@This()) void {}
+        pub fn rewindMtpToTail(self: *@This()) void {
+            self.mtp_pos = if (self.rewind_to_pos_minus_1 and self.pos > 0) self.pos - 1 else self.pos;
+        }
+        pub fn ensurePrimedForS4(_: *@This(), _: u32) !void {}
+        pub fn buildDistForSlot(_: *@This(), _: usize, _: sampler.SampleConfig, _: anytype) !sampler.FilteredDist {
+            return error.UnexpectedNonGreedy;
+        }
+
+        pub fn stepOnePlain(self: *@This(), tok: u32) !struct { next_tok: u32 } {
+            const r = self.predict(self.pos, tok, self.in_answer);
+            self.pos += 1;
+            self.in_answer = r.next_ans;
+            return .{ .next_tok = r.next };
+        }
+        pub fn stepOneTrackedMtp(self: *@This(), tok: u32) !struct { next_tok: u32 } {
+            if (self.rewind_to_pos_minus_1 and self.pos > 0 and self.mtp_pos != self.pos - 1) return error.MtpStateDesync;
+            self.s1_tracked_calls += 1;
+            const r = try self.stepOnePlain(tok);
+            self.mtp_pos = if (self.rewind_to_pos_minus_1) self.pos - 1 else self.pos;
+            return .{ .next_tok = r.next_tok };
+        }
+        pub fn mtpDraftInitial(self: *@This(), anchor: u32) !u32 {
+            if (self.rewind_to_pos_minus_1 and self.pos > 0 and self.mtp_pos != self.pos - 1) return error.MtpStateDesync;
+            self.mtp_pos = self.pos;
+            if (self.force_bad_draft_at != 0 and self.pos == self.force_bad_draft_at) return 888;
+            return self.predict(self.pos, anchor, self.in_answer).next;
+        }
+        pub fn stepVerifyAndDraft(self: *@This(), anchor: u32, draft: u32) !struct { tok0: u32, tok1: u32, spec_next_draft: u32 } {
+            if (self.crossesSplitBucket(2)) return error.CrossesSplitBucket;
+            const r0 = self.predict(self.pos, anchor, self.in_answer);
+            const r1 = self.predict(self.pos + 1, draft, r0.next_ans);
+            const d_next = self.predict(self.pos + 2, r1.next, r1.next_ans).next;
+            self.pending_pos0 = self.pos;
+            self.pending_ans_after0 = r0.next_ans;
+            self.pending_ans_after1 = r1.next_ans;
+            return .{ .tok0 = r0.next, .tok1 = r1.next, .spec_next_draft = d_next };
+        }
+        pub fn commitFastAccept(self: *@This(), pos0: u32) void {
+            std.debug.assert(pos0 == self.pending_pos0);
+            self.pos = pos0 + 2;
+            self.mtp_pos = pos0 + 2;
+            self.in_answer = self.pending_ans_after1;
+        }
+        pub fn mtpRollbackAndDraft(self: *@This(), pos0: u32, bonus_tok: u32, _: bool) !u32 {
+            std.debug.assert(pos0 == self.pending_pos0);
+            self.pos = pos0 + 1;
+            self.mtp_pos = pos0 + 1;
+            self.in_answer = self.pending_ans_after0;
+            return self.predict(self.pos, bonus_tok, self.in_answer).next;
+        }
+        pub fn mtpRedraftSlot1(self: *@This(), target: u32, tok1: u32) !u32 {
+            std.debug.assert(target == self.pos - 1);
+            self.redraft_calls += 1;
+            return self.predict(self.pos, tok1, self.in_answer).next;
+        }
+        pub fn stepVerifyS4(self: *@This(), anchor: u32, drafts: [3]u32) error{ S4UmaUnavailable, Failed }!struct { toks: [4]u32 } {
+            if (self.crossesSplitBucket(4)) return error.Failed;
+            self.s4_calls += 1;
+            var toks: [4]u32 = undefined;
+            var ans = self.in_answer;
+            var cur = anchor;
+            for (0..4) |s| {
+                const r = self.predict(self.pos + @as(u32, @intCast(s)), cur, ans);
+                toks[s] = r.next;
+                ans = r.next_ans;
+                if (s < 3) cur = drafts[s];
+            }
+            return .{ .toks = toks };
+        }
+        pub fn commitS4(self: *@This(), pos0: u32, k: u32, obs: []const u32, bonus_tok: u32, next_action: S4NextAction) !u32 {
+            self.last_s4_k = k;
+            self.last_s4_action = next_action;
+            var ans = self.in_answer;
+            for (obs, 0..) |t, i| {
+                ans = self.predict(pos0 + 1 + @as(u32, @intCast(i)), t, ans).next_ans;
+            }
+            self.pos = pos0 + k;
+            self.mtp_pos = if (self.rewind_to_pos_minus_1 and next_action != .draft1) self.pos - 1 else self.pos;
+            self.in_answer = ans;
+            return if (next_action == .draft1) self.predict(self.pos, bonus_tok, self.in_answer).next else 0;
+        }
+        pub fn stepSelfCommitS1(self: *@This(), anchor: u32, _: anytype, _: anytype) !u32 {
+            const r = try self.stepOnePlain(anchor);
+            self.mtp_pos = self.pos;
+            return r.next_tok;
+        }
+        pub fn stepSelfCommitMtp(self: *@This(), anchor: u32, draft: u32, _: anytype, _: anytype, _: bool) !struct { accepted: bool, tok0: u32, tok1: u32, next_draft: u32 } {
+            const r0 = self.predict(self.pos, anchor, self.in_answer);
+            if (r0.next == draft) {
+                const r1 = self.predict(self.pos + 1, draft, r0.next_ans);
+                self.pos += 2;
+                self.mtp_pos = self.pos;
+                self.in_answer = r1.next_ans;
+                const dn = self.predict(self.pos, r1.next, self.in_answer).next;
+                return .{ .accepted = true, .tok0 = r0.next, .tok1 = r1.next, .next_draft = dn };
+            }
+            self.pos += 1;
+            self.mtp_pos = self.pos;
+            self.in_answer = r0.next_ans;
+            const dn = self.predict(self.pos, r0.next, self.in_answer).next;
+            return .{ .accepted = false, .tok0 = r0.next, .tok1 = 0, .next_draft = dn };
+        }
+    };
+
+    const FakeParser = struct {
+        state: chat_mod.StreamState = .reasoning,
+        pub fn curState(self: *const @This()) chat_mod.StreamState {
+            return self.state;
+        }
+    };
+    const FakeEmitter = struct {
+        alloc: std.mem.Allocator,
+        parser: FakeParser = .{},
+        think_budget: cache_mod.ThinkingBudget,
+        all_tokens: std.ArrayListUnmanaged(u32) = .empty,
+        emitted: std.ArrayListUnmanaged(u32) = .empty,
+        completion_tokens: u32 = 0,
+        stop_hit: bool = false,
+        client_disconnected: bool = false,
+        seen_counts: ?*const std.AutoHashMapUnmanaged(u32, u32) = null,
+
+        pub fn deinit(self: *@This()) void {
+            self.all_tokens.deinit(self.alloc);
+            self.emitted.deinit(self.alloc);
+        }
+        pub fn emit(self: *@This(), tok: u32, _: bool) bool {
+            self.all_tokens.append(self.alloc, tok) catch unreachable;
+            self.emitted.append(self.alloc, tok) catch unreachable;
+            self.completion_tokens += 1;
+            if (tok == THINK_END) self.parser.state = .normal;
+            const bytes: []const u8 = if (tok == SENT_END) "." else "a";
+            self.think_budget.observeEmitted(tok, self.parser.state, bytes);
+            return true;
+        }
+    };
+
+    const Case = struct { budget: u32, max_tokens: u32, sent_at: u32 };
+    const cases = [_]Case{
+        .{ .budget = 2, .max_tokens = 16, .sent_at = 0 },
+        .{ .budget = 3, .max_tokens = 16, .sent_at = 0 },
+        .{ .budget = 16, .max_tokens = 32, .sent_at = 0 },
+        .{ .budget = 17, .max_tokens = 32, .sent_at = 0 },
+        // Soft limit at sentence boundary on accepted draft (budget=16 -> soft_limit=12; prompt=16, first_tok at pos 16 is tok #1, pos 27 is tok #12)
+        .{ .budget = 16, .max_tokens = 32, .sent_at = 26 },
+    };
+
+    var total_redrafts: u32 = 0;
+    var total_s4: u32 = 0;
+
+    for (cases) |c| {
+        var ref_toks: ?[]u32 = null;
+        defer if (ref_toks) |rt| alloc.free(rt);
+
+        for ([_]Mode{ .plain_s1, .managed_s2, .managed_s4, .self_commit }) |mode| {
+            var eng: FakeEngine = .{ .mode = mode, .pos = 16, .mtp_pos = 16, .sent_at_pos = c.sent_at };
+            var tb = cache_mod.ThinkingBudget.init(true, .high, c.max_tokens, c.budget);
+            tb.think_end_tok = THINK_END;
+            var em: FakeEmitter = .{ .alloc = alloc, .think_budget = tb };
+            defer em.deinit();
+
+            // Seed 16-token prompt matching the repeating 8-token pattern so S=4 lookup fires immediately.
+            for (0..16) |i| try em.all_tokens.append(alloc, 10 + @as(u32, @intCast(i % 8)));
+            const first_tok: u32 = 10;
+            _ = em.emit(first_tok, false);
+
+            var st = .{ .engine = &eng };
+            const params = .{ .max_tokens = c.max_tokens, .s_cfg = sampler.SampleConfig{ .temperature = 0.0 } };
+            var rng = std.Random.Xoshiro256.init(0x12345678);
+            const ds = runDecodeLoop(&st, -1, params, first_tok, mode != .plain_s1, THINK_END, &em, &rng);
+            try std.testing.expect(!ds.decode_failed);
+            try std.testing.expectEqual(c.max_tokens, em.completion_tokens);
+            try std.testing.expect(em.think_budget.forced_closed);
+
+            if (mode == .plain_s1) {
+                ref_toks = try alloc.dupe(u32, em.emitted.items);
+            } else {
+                try std.testing.expectEqualSlices(u32, ref_toks.?, em.emitted.items);
+            }
+            total_redrafts += eng.redraft_calls;
+            total_s4 += eng.s4_calls;
+        }
+    }
+    try std.testing.expect(total_redrafts > 0);
+    try std.testing.expect(total_s4 > 0);
+
+    // Split-KV bucket-edge parity: every Qwen4 splitBucket6 edge (255, 767, 2047, 8191, 32767)
+    // must take a tracked S=1 step (never calling stepVerifyAndDraft or stepVerifyS4 across an edge),
+    // both when starting before the edge and when starting directly on the edge.
+    const edges = [_]u32{ 255, 767, 2047, 8191, 32767 };
+    for (edges) |edge| {
+        // `edge - 2` lands directly on `edge` after one S=2 accept; `edge` starts directly on it;
+        // `edge - 1` tests S=4 suppression across the edge (254..257) while S=2 (254..255) stays in bucket 0.
+        for ([_]u32{ edge - 2, edge - 1, edge }) |start_pos| {
+            var ref_toks: ?[]u32 = null;
+            defer if (ref_toks) |rt| alloc.free(rt);
+            for ([_]Mode{ .plain_s1, .managed_s2, .managed_s4 }) |mode| {
+                var eng: FakeEngine = .{
+                    .mode = mode,
+                    .pos = start_pos,
+                    .mtp_pos = start_pos,
+                    .max_ctx = edge + 64,
+                    .enforce_split_edges = true,
+                };
+                var em: FakeEmitter = .{ .alloc = alloc, .think_budget = .{} };
+                defer em.deinit();
+                // Populate history of length `start_pos` with repeating 8-grams so S=4 triggers around the edge.
+                try em.all_tokens.ensureTotalCapacity(alloc, start_pos + 16);
+                for (0..start_pos) |i| em.all_tokens.appendAssumeCapacity(10 + @as(u32, @intCast(i % 8)));
+                const first_tok: u32 = 10 + (start_pos % 8);
+                _ = em.emit(first_tok, false);
+
+                var st = .{ .engine = &eng };
+                const params = .{ .max_tokens = @as(u32, 12), .s_cfg = sampler.SampleConfig{ .temperature = 0.0 } };
+                var rng = std.Random.Xoshiro256.init(0x5eed0001);
+                const ds = runDecodeLoop(&st, -1, params, first_tok, mode != .plain_s1, THINK_END, &em, &rng);
+                try std.testing.expect(!ds.decode_failed);
+                try std.testing.expectEqual(@as(u32, 12), em.completion_tokens);
+                if (mode == .plain_s1) {
+                    ref_toks = try alloc.dupe(u32, em.emitted.items);
+                } else {
+                    const expect_s1: u32 = if (start_pos == edge - 1) 0 else 1;
+                    try std.testing.expectEqual(expect_s1, eng.s1_tracked_calls);
+                    try std.testing.expectEqualSlices(u32, ref_toks.?, em.emitted.items);
+                }
+            }
+        }
+    }
+
+    // AGX/Xe rewind-to-(pos-1) edge transitions:
+    // (a) Rejection at pos=254 advances to 255 with mtp_pos=255 -> must rewind to 254, run tracked S=1 at 255, then redraft.
+    // (b) S=4 at pos=252 with mismatch at 254 commits k=3 rows (pos=255, next_action=.finish) -> tracked S=1 at 255.
+    {
+        var ref_254: ?[]u32 = null;
+        defer if (ref_254) |rt| alloc.free(rt);
+        for ([_]Mode{ .plain_s1, .managed_s2 }) |mode| {
+            var eng: FakeEngine = .{
+                .mode = mode,
+                .pos = 254,
+                .mtp_pos = 253,
+                .max_ctx = 512,
+                .enforce_split_edges = true,
+                .use_8_buckets = true,
+                .rewind_to_pos_minus_1 = true,
+                .force_bad_draft_at = 254,
+            };
+            var em: FakeEmitter = .{ .alloc = alloc, .think_budget = .{} };
+            defer em.deinit();
+            try em.all_tokens.ensureTotalCapacity(alloc, 270);
+            for (0..254) |i| em.all_tokens.appendAssumeCapacity(10 + @as(u32, @intCast(i % 8)));
+            const first_tok: u32 = 10 + (254 % 8);
+            _ = em.emit(first_tok, false);
+            var st = .{ .engine = &eng };
+            const params = .{ .max_tokens = @as(u32, 10), .s_cfg = sampler.SampleConfig{ .temperature = 0.0 } };
+            var rng = std.Random.Xoshiro256.init(0x5eed0254);
+            const ds = runDecodeLoop(&st, -1, params, first_tok, mode != .plain_s1, THINK_END, &em, &rng);
+            try std.testing.expect(!ds.decode_failed);
+            try std.testing.expectEqual(@as(u32, 10), em.completion_tokens);
+            if (mode == .plain_s1) {
+                ref_254 = try alloc.dupe(u32, em.emitted.items);
+            } else {
+                try std.testing.expectEqual(@as(u32, 1), eng.s1_tracked_calls);
+                try std.testing.expectEqualSlices(u32, ref_254.?, em.emitted.items);
+            }
+        }
+
+        var ref_252: ?[]u32 = null;
+        defer if (ref_252) |rt| alloc.free(rt);
+        for ([_]Mode{ .plain_s1, .managed_s4 }) |mode| {
+            var eng: FakeEngine = .{
+                .mode = mode,
+                .pos = 252,
+                .mtp_pos = 251,
+                .max_ctx = 512,
+                .enforce_split_edges = true,
+                .use_8_buckets = true,
+                .rewind_to_pos_minus_1 = true,
+                .diverge_at_pos = 254,
+            };
+            var em: FakeEmitter = .{ .alloc = alloc, .think_budget = .{} };
+            defer em.deinit();
+            try em.all_tokens.ensureTotalCapacity(alloc, 270);
+            for (0..252) |i| em.all_tokens.appendAssumeCapacity(10 + @as(u32, @intCast(i % 8)));
+            const first_tok: u32 = 10 + (252 % 8);
+            _ = em.emit(first_tok, false);
+            var st = .{ .engine = &eng };
+            const params = .{ .max_tokens = @as(u32, 10), .s_cfg = sampler.SampleConfig{ .temperature = 0.0 } };
+            var rng = std.Random.Xoshiro256.init(0x5eed0252);
+            const ds = runDecodeLoop(&st, -1, params, first_tok, mode != .plain_s1, THINK_END, &em, &rng);
+            try std.testing.expect(!ds.decode_failed);
+            try std.testing.expectEqual(@as(u32, 10), em.completion_tokens);
+            if (mode == .plain_s1) {
+                ref_252 = try alloc.dupe(u32, em.emitted.items);
+            } else {
+                try std.testing.expect(eng.s4_calls >= 1);
+                try std.testing.expectEqual(@as(u32, 3), eng.last_s4_k);
+                try std.testing.expectEqual(S4NextAction.finish, eng.last_s4_action);
+                try std.testing.expectEqual(@as(u32, 1), eng.s1_tracked_calls);
+                try std.testing.expectEqualSlices(u32, ref_252.?, em.emitted.items);
+            }
+        }
+    }
 }

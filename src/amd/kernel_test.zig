@@ -85,7 +85,8 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
     var mod = try dev.loadHsaco(QWEN4_HSACO_GFX1200);
     errdefer dev.unloadHsaco(&mod);
 
-    // Total VRAM footprint < 32 MiB (safe alongside co-resident desktop/Vulkan workloads!)
+    // Total VRAM footprint < 44 MiB (safe alongside co-resident desktop/Vulkan workloads;
+    // buf_aux = 8 MiB accommodates 2 rows * 128 splits * 16 heads * 260 f32 = 4,259,840 B).
     var buf_x = try dev.allocVram(4 * 1024 * 1024, false, true);
     errdefer dev.freeMem(&buf_x);
     var buf_w = try dev.allocVram(16 * 1024 * 1024, false, true);
@@ -96,7 +97,7 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
     errdefer dev.freeMem(&buf_sb);
     var buf_y = try dev.allocVram(4 * 1024 * 1024, false, true);
     errdefer dev.freeMem(&buf_y);
-    var buf_aux = try dev.allocVram(4 * 1024 * 1024, false, true);
+    var buf_aux = try dev.allocVram(8 * 1024 * 1024, false, true);
     errdefer dev.freeMem(&buf_aux);
 
     try dev.initAqlQueue();
@@ -1038,6 +1039,365 @@ pub fn cmdAmdKernelTest(gpu_selector: ?[]const u8) !void {
         });
     }
 
+    // 12. Bitwise S=2 vs S=1 kernel parity regression suite (affine6, sh_gate_up, affine8, hc_fuse, gdn, sdpa)!
+    {
+        const k_q8_s2 = try dev.getKernel(&mod, QWEN4_HSACO_GFX1200, "amd_qmm_affine8_s2");
+        const k_q6_s2 = try dev.getKernel(&mod, QWEN4_HSACO_GFX1200, "amd_qmm_affine6_s2");
+        const k_sh = try dev.getKernel(&mod, QWEN4_HSACO_GFX1200, "amd_sh_gate_up");
+        const k_sh_s2 = try dev.getKernel(&mod, QWEN4_HSACO_GFX1200, "amd_sh_gate_up_s2");
+        const k_hc = try dev.getKernel(&mod, QWEN4_HSACO_GFX1200, "amd_hc_fuse");
+        const k_sdpa = try dev.getKernel(&mod, QWEN4_HSACO_GFX1200, "amd_attn_sdpa_q8");
+
+        // Adversarial BF16 inputs where sequential vs binary-tree 16-lane xsum provably differs,
+        // with DISTINCT sign/magnitude per row so any row-0/row-1 swap is immediately caught:
+        // Row 0: x[0]=+16384, x[1..14]=+2^-10, x[15]=-16384 (xsum_seq=0 vs xsum_tree=+13*2^-10)
+        // Row 1: x[0]=-16384, x[1..14]=-2^-10, x[15]=+16384 plus distinct non-cancelling chunk 0!
+        const K: u32 = 2048;
+        const M6: u32 = 256;
+        const x16 = buf_x.sliceAs(u16).?;
+        var rng = std.Random.DefaultPrng.init(0x51a2_b3c4_d5e6_f708);
+        const rnd = rng.random();
+        for (0..K) |i| {
+            const lane16 = i & 15;
+            const v0: f32 = switch (lane16) {
+                0 => 16384.0,
+                15 => -16384.0,
+                else => 1.0 / 1024.0,
+            };
+            const v1: f32 = if (i < 16)
+                @as(f32, @floatFromInt(@as(i32, @intCast(lane16)) - 7)) * 0.25
+            else switch (lane16) {
+                0 => -16384.0,
+                15 => 16384.0,
+                else => -1.0 / 1024.0,
+            };
+            x16[i] = f32ToBf16(v0);
+            x16[K + i] = f32ToBf16(v1);
+        }
+
+        // 12a. amd_qmm_affine6_s2 vs amd_qmm_affine6 (M=256, K=2048, g=64)
+        {
+            const w32 = buf_w.sliceAs(u32).?;
+            const sb16 = buf_sb.sliceAs(u16).?;
+            const gpr: usize = K / 64;
+            const w_row_words: usize = (K / 16) * 3;
+            for (0..M6 * w_row_words) |i| w32[i] = rnd.int(u32);
+            const bi_off: usize = M6 * gpr;
+            for (0..M6 * gpr) |i| {
+                sb16[i] = f32ToBf16(1.0 / 65536.0);
+                sb16[bi_off + i] = f32ToBf16(1.0);
+            }
+            capabilities.cpuStoreFence();
+
+            const y_s1_addr = buf_y.gpu_va;
+            const y_s2_addr = buf_y.gpu_va + 65536;
+            for (0..2) |s| {
+                const a1 = sabi.Qwen4QmmAffine6Args{
+                    .x_addr = buf_x.gpu_va + @as(u64, s) * K * 2,
+                    .w_addr = buf_w.gpu_va,
+                    .s_addr = buf_sb.gpu_va,
+                    .b_addr = buf_sb.gpu_va + @as(u64, bi_off) * 2,
+                    .y_addr = y_s1_addr + @as(u64, s) * M6 * 2,
+                    .M = M6,
+                    .K = K,
+                    .group_size = 64,
+                    .S = 1,
+                };
+                _ = try runSingleAmdKernel(&dev, k_q6, .{ M6 / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a1));
+            }
+            const a2 = sabi.Qwen4QmmAffine6Args{
+                .x_addr = buf_x.gpu_va,
+                .w_addr = buf_w.gpu_va,
+                .s_addr = buf_sb.gpu_va,
+                .b_addr = buf_sb.gpu_va + @as(u64, bi_off) * 2,
+                .y_addr = y_s2_addr,
+                .M = M6,
+                .K = K,
+                .group_size = 64,
+                .S = 2,
+            };
+            _ = try runSingleAmdKernel(&dev, k_q6_s2, .{ M6 / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a2));
+            capabilities.cpuLoadFence();
+
+            const y16 = buf_y.sliceAs(u16).?;
+            var diffs: usize = 0;
+            for (0..2 * M6) |i| {
+                if (y16[i] != y16[32768 + i]) diffs += 1;
+            }
+            std.debug.print("  [S2==S1] amd_qmm_affine6_s2: diffs={d}/{d}\n", .{ diffs, 2 * M6 });
+            if (diffs != 0) return error.AmdS2Affine6BitMismatch;
+        }
+
+        // 12b. amd_sh_gate_up_s2 vs amd_sh_gate_up (H=256, K=2048, g=128)
+        {
+            const H: u32 = 256;
+            const gpr: usize = K / 128;
+            const w8 = buf_w.slice().?;
+            const w8_u = buf_w2.slice().?;
+            const sb16 = buf_sb.sliceAs(u16).?;
+            for (0..H * K) |i| {
+                w8[i] = rnd.int(u8);
+                w8_u[i] = rnd.int(u8);
+            }
+            const gs_off: usize = 0;
+            const gb_off: usize = H * gpr;
+            const us_off: usize = 2 * H * gpr;
+            const ub_off: usize = 3 * H * gpr;
+            for (0..H * gpr) |i| {
+                sb16[gs_off + i] = f32ToBf16(1.0 / 65536.0);
+                sb16[gb_off + i] = f32ToBf16(1.0);
+                sb16[us_off + i] = f32ToBf16(1.0 / 65536.0);
+                sb16[ub_off + i] = f32ToBf16(1.0);
+            }
+            capabilities.cpuStoreFence();
+
+            const y_s1_addr = buf_y.gpu_va;
+            const y_s2_addr = buf_y.gpu_va + 65536;
+            for (0..2) |s| {
+                const a1 = sabi.Qwen4ShGateUpArgs{
+                    .x_addr = buf_x.gpu_va + @as(u64, s) * K * 2,
+                    .gw_addr = buf_w.gpu_va,
+                    .gs_addr = buf_sb.gpu_va + @as(u64, gs_off) * 2,
+                    .gb_addr = buf_sb.gpu_va + @as(u64, gb_off) * 2,
+                    .uw_addr = buf_w2.gpu_va,
+                    .us_addr = buf_sb.gpu_va + @as(u64, us_off) * 2,
+                    .ub_addr = buf_sb.gpu_va + @as(u64, ub_off) * 2,
+                    .out_addr = y_s1_addr + @as(u64, s) * H * 2,
+                    .H = H,
+                    .K = K,
+                };
+                _ = try runSingleAmdKernel(&dev, k_sh, .{ H / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a1));
+            }
+            const a2 = sabi.Qwen4ShGateUpArgs{
+                .x_addr = buf_x.gpu_va,
+                .gw_addr = buf_w.gpu_va,
+                .gs_addr = buf_sb.gpu_va + @as(u64, gs_off) * 2,
+                .gb_addr = buf_sb.gpu_va + @as(u64, gb_off) * 2,
+                .uw_addr = buf_w2.gpu_va,
+                .us_addr = buf_sb.gpu_va + @as(u64, us_off) * 2,
+                .ub_addr = buf_sb.gpu_va + @as(u64, ub_off) * 2,
+                .out_addr = y_s2_addr,
+                .H = H,
+                .K = K,
+            };
+            _ = try runSingleAmdKernel(&dev, k_sh_s2, .{ H / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a2));
+            capabilities.cpuLoadFence();
+
+            const y16 = buf_y.sliceAs(u16).?;
+            var diffs: usize = 0;
+            for (0..2 * H) |i| {
+                if (y16[i] != y16[32768 + i]) diffs += 1;
+            }
+            std.debug.print("  [S2==S1] amd_sh_gate_up_s2 : diffs={d}/{d}\n", .{ diffs, 2 * H });
+            if (diffs != 0) return error.AmdS2ShGateUpBitMismatch;
+        }
+
+        // 12c. amd_qmm_affine8_s2 vs amd_qmm_affine8 (out_mode=0,2,3)
+        {
+            const M8: u32 = 256;
+            const gpr: usize = K / 64;
+            const w8 = buf_w.slice().?;
+            const sb16 = buf_sb.sliceAs(u16).?;
+            for (0..M8 * K) |i| w8[i] = rnd.int(u8);
+            const bi_off: usize = M8 * gpr;
+            for (0..M8 * gpr) |i| {
+                sb16[i] = f32ToBf16(0.002);
+                sb16[bi_off + i] = f32ToBf16(-0.25);
+            }
+            capabilities.cpuStoreFence();
+
+            const y_s1_addr = buf_y.gpu_va;
+            const y_s2_addr = buf_y.gpu_va + 65536;
+            for ([_]u32{ 0, 2 }) |om| {
+                for (0..2) |s| {
+                    const a1 = sabi.Qwen4QmmAffine8Args{
+                        .x_addr = buf_x.gpu_va + @as(u64, s) * K * 2,
+                        .w_addr = buf_w.gpu_va,
+                        .s_addr = buf_sb.gpu_va,
+                        .b_addr = buf_sb.gpu_va + @as(u64, bi_off) * 2,
+                        .y_addr = y_s1_addr + @as(u64, s) * M8 * 2,
+                        .M = M8,
+                        .K = K,
+                        .group_size = 64,
+                        .S = 1,
+                        .out_mode = om,
+                    };
+                    _ = try runSingleAmdKernel(&dev, k_q8, .{ M8 / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a1));
+                }
+                const a2 = sabi.Qwen4QmmAffine8Args{
+                    .x_addr = buf_x.gpu_va,
+                    .w_addr = buf_w.gpu_va,
+                    .s_addr = buf_sb.gpu_va,
+                    .b_addr = buf_sb.gpu_va + @as(u64, bi_off) * 2,
+                    .y_addr = y_s2_addr,
+                    .M = M8,
+                    .K = K,
+                    .group_size = 64,
+                    .S = 2,
+                    .out_mode = om,
+                };
+                _ = try runSingleAmdKernel(&dev, k_q8_s2, .{ M8 / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&a2));
+                capabilities.cpuLoadFence();
+                const y16 = buf_y.sliceAs(u16).?;
+                var diffs: usize = 0;
+                for (0..2 * M8) |i| {
+                    if (y16[i] != y16[32768 + i]) diffs += 1;
+                }
+                if (diffs != 0) return error.AmdS2Affine8BitMismatch;
+            }
+            std.debug.print("  [S2==S1] amd_qmm_affine8_s2: diffs=0/{d} (modes 0,2)\n", .{2 * M8});
+        }
+
+        // 12d. amd_hc_fuse mode=3 vs mode=1
+        {
+            const D: u32 = 2048;
+            const LR: u32 = 256;
+            const w8 = buf_w.slice().?;
+            const sb16 = buf_sb.sliceAs(u16).?;
+            for (0..4 * D * LR) |i| w8[i] = rnd.int(u8);
+            const s_off: usize = 0;
+            const b_off: usize = 4 * D * 4;
+            const norm_off: usize = 8 * D * 4;
+            for (0..4 * D * 4) |i| {
+                sb16[s_off + i] = f32ToBf16(0.005);
+                sb16[b_off + i] = f32ToBf16(-0.5);
+            }
+            for (0..2 * 4 * D) |i| sb16[norm_off + i] = f32ToBf16(@as(f32, @floatFromInt(rnd.intRangeAtMost(i32, -20, 20))) * 0.1);
+            capabilities.cpuStoreFence();
+
+            const y_s1_addr = buf_y.gpu_va;
+            const y_s2_addr = buf_y.gpu_va + 65536;
+            for (0..2) |s| {
+                const hc1 = sabi.Qwen4HcFuseArgs{
+                    .a_addr = buf_x.gpu_va + @as(u64, s) * LR * 2,
+                    .b_addr = buf_w.gpu_va,
+                    .c_addr = buf_sb.gpu_va + @as(u64, s_off) * 2,
+                    .d_addr = buf_sb.gpu_va + @as(u64, b_off) * 2,
+                    .e_addr = buf_sb.gpu_va + @as(u64, norm_off + s * 4 * D) * 2,
+                    .f_addr = y_s1_addr + @as(u64, s) * D * 2,
+                    .dim = D,
+                    .lowrank = LR,
+                    .eps = 1e-6,
+                    .mode = 1,
+                };
+                _ = try runSingleAmdKernel(&dev, k_hc, .{ D / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&hc1));
+            }
+            const hc2 = sabi.Qwen4HcFuseArgs{
+                .a_addr = buf_x.gpu_va,
+                .b_addr = buf_w.gpu_va,
+                .c_addr = buf_sb.gpu_va + @as(u64, s_off) * 2,
+                .d_addr = buf_sb.gpu_va + @as(u64, b_off) * 2,
+                .e_addr = buf_sb.gpu_va + @as(u64, norm_off) * 2,
+                .f_addr = y_s2_addr,
+                .dim = D,
+                .lowrank = LR,
+                .eps = 1e-6,
+                .mode = 3,
+            };
+            _ = try runSingleAmdKernel(&dev, k_hc, .{ D / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&hc2));
+            capabilities.cpuLoadFence();
+
+            const y16 = buf_y.sliceAs(u16).?;
+            var diffs: usize = 0;
+            for (0..2 * D) |i| {
+                if (y16[i] != y16[32768 + i]) diffs += 1;
+            }
+            std.debug.print("  [S2==S1] amd_hc_fuse m3==m1: diffs={d}/{d}\n", .{ diffs, 2 * D });
+            if (diffs != 0) return error.AmdS2HcFuseBitMismatch;
+        }
+
+        // 12e. amd_attn_sdpa_q8 S=2 vs S=1: same-bucket parity (137, 263, 783, plus 128-split bk=5 exercise);
+        //      live split-bucket edge transitions (255->256 etc.) are covered in amd/qwen4_cli.zig.
+        {
+            const max_ctx_t: u32 = 1024;
+            const kv_bytes: usize = 2 * max_ctx_t * 256; // 512 KiB each for K and V (i8)
+            const k_off: u64 = 0;
+            const v_off: u64 = kv_bytes;
+            const ks_off: u64 = 2 * kv_bytes;
+            const vs_off: u64 = ks_off + 2 * max_ctx_t * 4;
+            const q_off: u64 = 0;
+            const qg_off: u64 = 2 * 4096 * 2;
+            const w8 = buf_w.slice().?;
+            for (0..2 * kv_bytes) |i| w8[i] = rnd.int(u8);
+            const wf32 = buf_w.sliceAs(f32).?;
+            for (0..2 * max_ctx_t) |i| {
+                wf32[ks_off / 4 + i] = 0.008 + @as(f32, @floatFromInt(i % 7)) * 0.001;
+                wf32[vs_off / 4 + i] = 0.006 + @as(f32, @floatFromInt(i % 5)) * 0.001;
+            }
+            for (0..2 * 4096) |i| x16[i] = f32ToBf16(@as(f32, @floatFromInt(rnd.intRangeAtMost(i32, -32, 32))) * 0.05);
+            for (0..2 * 8192) |i| x16[qg_off / 2 + i] = f32ToBf16(@as(f32, @floatFromInt(rnd.intRangeAtMost(i32, -16, 16))) * 0.1);
+            capabilities.cpuStoreFence();
+
+            const scale: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+            const out_s1_va = buf_y.gpu_va;
+            const out_s2_va = buf_y.gpu_va + 65536;
+            const split_va = buf_aux.gpu_va;
+
+            // Same-bucket positions including (pos+1)%num_splits==0 and 2-row x 128-split capacity check
+            for ([_]struct { pos0: u32, splits: u32 }{
+                .{ .pos0 = 137, .splits = 1 },
+                .{ .pos0 = 263, .splits = 8 },
+                .{ .pos0 = 783, .splits = 16 },
+                .{ .pos0 = 1022, .splits = 128 },
+            }) |tc| {
+                for (0..2) |s| {
+                    var a1 = sabi.Qwen4AttnSdpaQ8Args{
+                        .q_addr = buf_x.gpu_va + q_off + @as(u64, s) * 4096 * 2,
+                        .qg_addr = buf_x.gpu_va + qg_off + @as(u64, s) * 8192 * 2,
+                        .k_cache_addr = buf_w.gpu_va + k_off,
+                        .v_cache_addr = buf_w.gpu_va + v_off,
+                        .k_scale_addr = buf_w.gpu_va + ks_off,
+                        .v_scale_addr = buf_w.gpu_va + vs_off,
+                        .out_addr = out_s1_va + @as(u64, s) * 4096 * 2,
+                        .split_addr = split_va,
+                        .pos0 = tc.pos0 + @as(u32, @intCast(s)),
+                        .max_ctx = max_ctx_t,
+                        .scale = scale,
+                        .num_splits = tc.splits,
+                        .phase = if (tc.splits > 1) 1 else 0,
+                    };
+                    if (tc.splits > 1) {
+                        _ = try runSingleAmdKernel(&dev, k_sdpa, .{ 2, 1, tc.splits }, .{ 256, 1, 1 }, std.mem.asBytes(&a1));
+                        a1.phase = 2;
+                        _ = try runSingleAmdKernel(&dev, k_sdpa, .{ 16, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&a1));
+                    } else {
+                        _ = try runSingleAmdKernel(&dev, k_sdpa, .{ 16, 1, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&a1));
+                    }
+                }
+                var a2 = sabi.Qwen4AttnSdpaQ8Args{
+                    .q_addr = buf_x.gpu_va + q_off,
+                    .qg_addr = buf_x.gpu_va + qg_off,
+                    .k_cache_addr = buf_w.gpu_va + k_off,
+                    .v_cache_addr = buf_w.gpu_va + v_off,
+                    .k_scale_addr = buf_w.gpu_va + ks_off,
+                    .v_scale_addr = buf_w.gpu_va + vs_off,
+                    .out_addr = out_s2_va,
+                    .split_addr = split_va,
+                    .pos0 = tc.pos0,
+                    .max_ctx = max_ctx_t,
+                    .scale = scale,
+                    .num_splits = tc.splits,
+                    .phase = if (tc.splits > 1) 1 else 0,
+                };
+                if (tc.splits > 1) {
+                    _ = try runSingleAmdKernel(&dev, k_sdpa, .{ 2, 2, tc.splits }, .{ 256, 1, 1 }, std.mem.asBytes(&a2));
+                    a2.phase = 2;
+                    _ = try runSingleAmdKernel(&dev, k_sdpa, .{ 16, 2, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&a2));
+                } else {
+                    _ = try runSingleAmdKernel(&dev, k_sdpa, .{ 16, 2, 1 }, .{ 256, 1, 1 }, std.mem.asBytes(&a2));
+                }
+                capabilities.cpuLoadFence();
+                const y16 = buf_y.sliceAs(u16).?;
+                var diffs: usize = 0;
+                for (0..2 * 4096) |i| {
+                    if (y16[i] != y16[32768 + i]) diffs += 1;
+                }
+                if (diffs != 0) return error.AmdS2SdpaBitMismatch;
+            }
+            std.debug.print("  [S2==S1] amd_attn_sdpa_q8  : diffs=0 (pos=137, 263, 783, 1022@128sp)\n", .{});
+        }
+    }
+
     try dev.destroyQueueChecked();
     try dev.freeMemChecked(&buf_aux);
     try dev.freeMemChecked(&buf_y);
@@ -1066,8 +1426,10 @@ test "parse embedded qwen4_gfx1200.hsaco and verify 24 inference kernel ABIs + z
         .{ .name = "amd_rmsnorm", .sz = @sizeOf(sabi.RmsNormArgs) },
         .{ .name = "amd_embed_affine8", .sz = @sizeOf(sabi.Qwen4EmbedAffine8Args) },
         .{ .name = "amd_qmm_affine8", .sz = @sizeOf(sabi.Qwen4QmmAffine8Args) },
+        .{ .name = "amd_qmm_affine8_s2", .sz = @sizeOf(sabi.Qwen4QmmAffine8Args) },
         .{ .name = "amd_qmm_affine8_wmma", .sz = @sizeOf(sabi.Qwen4QmmAffine8Args) },
         .{ .name = "amd_qmm_affine6", .sz = @sizeOf(sabi.Qwen4QmmAffine6Args) },
+        .{ .name = "amd_qmm_affine6_s2", .sz = @sizeOf(sabi.Qwen4QmmAffine6Args) },
         .{ .name = "amd_moe_gate_up", .sz = @sizeOf(sabi.Qwen4MoeGateUpArgs) },
         .{ .name = "amd_moe_down_fused", .sz = @sizeOf(sabi.Qwen4MoeDownFusedArgs) },
         .{ .name = "amd_gdn_delta", .sz = @sizeOf(sabi.Qwen4GdnDeltaArgs) },
@@ -1081,6 +1443,7 @@ test "parse embedded qwen4_gfx1200.hsaco and verify 24 inference kernel ABIs + z
         .{ .name = "amd_attn_sdpa_q8", .sz = @sizeOf(sabi.Qwen4AttnSdpaQ8Args) },
         .{ .name = "amd_moe_router", .sz = @sizeOf(sabi.Qwen4MoeRouterArgs) },
         .{ .name = "amd_sh_gate_up", .sz = @sizeOf(sabi.Qwen4ShGateUpArgs) },
+        .{ .name = "amd_sh_gate_up_s2", .sz = @sizeOf(sabi.Qwen4ShGateUpArgs) },
         .{ .name = "amd_sh_gate_up_wmma", .sz = @sizeOf(kabi.AmdShGateUpWmmaArgs) },
         .{ .name = "amd_argmax_fast", .sz = @sizeOf(sabi.Qwen4ArgmaxFastArgs) },
         .{ .name = "amd_cand_compact", .sz = @sizeOf(sabi.Qwen4CandCompactArgs) },

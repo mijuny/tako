@@ -140,10 +140,10 @@ The table counts the lines of v0.8.0, tests included. They make one standalone s
 
 Every release of `tako` is checked for speed, accuracy and system safety before it is published:
 
-- **120 automated offline tests** pass without needing a GPU (checking hardware command formats, kernel register budgets, memory bounds, paged caching, vendor isolation, text parsing, and math accuracy).
+- **125 automated offline tests** pass without needing a GPU (checking hardware command formats, kernel register budgets, memory bounds, paged caching, vendor isolation, text parsing, and math accuracy).
 - **No external libraries:** Every `x86_64` and `aarch64` build is checked to link to zero external libraries, not even the system C library.
 - **Finding details in long texts:** We hide a secret code in a long document and ask for it. With v0.8.0 on the M1 Ultra, Mistral 5 found it in 6 of 6 runs (21,000 and 55,000 tokens). Qwen4 found it in 3 of 3 runs at 22,000 tokens and in 2 of 3 at both 35,000 and 58,000; in the two misses it was still thinking when it reached our 400-token limit for the reply.
-- **Same answer in fast mode:** The faster draft-ahead mode produced exactly the same text as normal one-token-at-a-time generation in our tests with the temperature set to 0 (with the default setting, replies vary by design). When only part of the model is in GPU memory, the GPU also produces exactly the same text as with the whole model there. In hybrid CPU+GPU mode a reply can use other words, because the CPU and the GPU round numbers slightly differently.
+- **Same answer in fast mode:** In our Qwen4 tests with the temperature set to 0, drafting ahead gave the same text as generating one token at a time on each tested device (with the default setting, replies vary by design). Version 0.8.1 fixes rounding differences that could change a word in v0.8.0 on all four hardware vendors ([details](docs/TECHNICAL_REFERENCE.md#2-quality-parity--hardware-safety-metrics)). When only part of the model is in GPU memory, the GPU also produces exactly the same text as with the whole model there. In hybrid CPU+GPU mode a reply can use other words, because the CPU and the GPU round numbers slightly differently.
 - **Real coding-agent and hardware-safety checks:** Tested on multi-file debugging and refactoring tasks, and on clean shutdown (no leaked memory, no kernel errors) across all four hardware vendors.
 
 Read the complete pass/fail matrix in [Verification Gates & Safety Metrics](docs/TECHNICAL_REFERENCE.md#2-quality-parity--hardware-safety-metrics).
@@ -157,7 +157,7 @@ Read the complete pass/fail matrix in [Verification Gates & Safety Metrics](docs
 Download a pre-built static Linux binary from [GitHub Releases](https://github.com/mijuny/tako/releases) (if you pass it on, include [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)), or build from source with **Zig 0.16.0**:
 
 ```bash
-# Run offline unit tests (120/120, no GPU required)
+# Run offline unit tests (125/125, no GPU required)
 zig build test -Doptimize=ReleaseSafe
 
 # Build a 100% static binary (choose your CPU architecture)
@@ -167,7 +167,7 @@ zig build -Doptimize=ReleaseFast -Dtarget=aarch64-linux-none  # ARM64 / Asahi Li
 
 ### 2. Get the Model Files
 
-<a id="model-files"></a>`tako` reads the model from a folder of `.safetensors` files. For Qwen4, use [Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) (35 GB), a compressed copy published by the MLX community and made with [oQ](https://github.com/jundot/omlx). We tested its versions from December 4 and 7, 2026 ([details](docs/TECHNICAL_REFERENCE.md#1-measurements)). **The original Qwen4 download from Alibaba has a different layout and does not work as it is**, and `tako pack` does not convert it. For Mistral 5 Nano, use the [files published by Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
+<a id="model-files"></a>`tako` reads the model from a folder of `.safetensors` files. For Qwen4, use [Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) (35 GB), a compressed copy published by the MLX community and made with [oQ](https://github.com/jundot/omlx). Its versions from December 4 and 7, 2026 both work and gave the same text in our comparisons at temperature 0. We recommend December 4 (revision `1818a053e7a7`), because it was slightly faster on some prompts ([details](docs/TECHNICAL_REFERENCE.md#1-measurements)). **The original Qwen4 download from Alibaba has a different layout and does not work as it is**, and `tako pack` does not convert it. For Mistral 5 Nano, use the [files published by Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
 
 ### 3. Check Your Hardware & Start Serving
 

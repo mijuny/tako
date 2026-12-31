@@ -302,6 +302,7 @@ pub const Qwen4Agx = struct {
     rollback_graphs: [2][SPLIT_BUCKETS][2]?replay.AgxReplayGraph = .{.{.{ null, null }} ** SPLIT_BUCKETS} ** 2,
     mtp_init_graphs: [SPLIT_BUCKETS]?replay.AgxReplayGraph = .{null} ** SPLIT_BUCKETS,
     mtp_redraft_graphs: [SPLIT_BUCKETS]?replay.AgxReplayGraph = .{null} ** SPLIT_BUCKETS,
+    mtp_obs1_graph: ?replay.AgxReplayGraph = null,
     scratch_graph: ?replay.AgxReplayGraph = null,
 
     ane_rig: ?*q4_ane.Qwen4AnePrefillRig = null,
@@ -310,6 +311,10 @@ pub const Qwen4Agx = struct {
 
     pub fn splitBucket(pos: u32) usize {
         return q4c.splitBucket8(pos);
+    }
+
+    pub fn crossesSplitBucket(pos: u32, S: u32) bool {
+        return S > 1 and splitBucket(pos) != splitBucket(pos + S - 1);
     }
 
     pub fn bucketNumSplits(bk: usize, S: u32) u32 {
@@ -506,6 +511,7 @@ pub const Qwen4Agx = struct {
         cc(self.dev, &self.rollback_graphs);
         cc(self.dev, &self.mtp_init_graphs);
         cc(self.dev, &self.mtp_redraft_graphs);
+        cc(self.dev, &self.mtp_obs1_graph);
         cc(self.dev, &self.scratch_graph);
         for (0..2) |b| {
             if (self.ane_chunk_graphs[b]) |cg| {
@@ -680,6 +686,20 @@ pub const Qwen4Agx = struct {
         return &self.s2_mtp_graphs[bank][bk].?;
     }
 
+    fn ensureMtpObs1Graph(self: *Qwen4Agx, mtp: MtpWeights) !*replay.AgxReplayGraph {
+        if (self.mtp_obs1_graph == null) {
+            const mtp_pos_qk_addr = self.ioAddr(self.io_layout.step_ctrl) + 64;
+            var g = replay.AgxReplayGraph.init(self.allocator);
+            errdefer g.deinit(self.dev);
+            try g.add(self.kernels.mtp_prep, .{ HC_DIM / 256, 1, 1 }, .{ .a_addr = self.dAddr(self.sl.mtp_prev_tail), .c_addr = self.dAddr(self.sl.mtp_hidden_in), .dim = HC_DIM, .eps = 0.0, .mode = 2 }, .g13x);
+            try g.add(self.kernels.mtp_prep, .{ HC_DIM / 256, 1, 1 }, .{ .a_addr = self.dAddr(self.sl.hyper), .c_addr = self.dAddr(self.sl.mtp_prev_tail), .dim = HC_DIM, .eps = 0.0, .mode = 2 }, .g13x);
+            try self.recordMtpStep(&g, mtp, self.ioAddr(self.io_layout.tok_ids), self.dAddr(self.sl.mtp_hidden_in), 1, 0, 0, 0, false, mtp_pos_qk_addr, 0);
+            try g.compile(self.dev, &self.kmod, false);
+            self.mtp_obs1_graph = g;
+        }
+        return &self.mtp_obs1_graph.?;
+    }
+
     fn ensureMtpSingleGraph(self: *Qwen4Agx, slot: *?replay.AgxReplayGraph, mtp: MtpWeights, hidden_addr: u64, bk: usize) !*replay.AgxReplayGraph {
         if (slot.* == null) {
             const pos_addr = self.ioAddr(self.io_layout.step_ctrl) + 192;
@@ -803,6 +823,19 @@ pub const Qwen4Agx = struct {
         for (tokens) |t| if (t >= VOCAB) return error.InvalidTokenId;
 
         if (!with_mtp and tokens.len == 1 and compute_head) return self.stepOne(tokens[0]);
+        if (with_mtp and tokens.len == 1 and compute_head and self.pos > 0 and self.mtp_ready and self.mtp != null) {
+            // Fast cached-graph S=1 tracked-MTP step (used at split-bucket edges and context-end
+            // tail steps): runs the cached S=1 graph plus a single cached 10-dispatch MTP observe
+            // graph (zero one-shot graph compilation, bit-exact with S=1).
+            const res = try self.stepOne(tokens[0]);
+            errdefer self.poisoned = true;
+            self.live_mtp_blocks.truncateTo(self.mtp_pos);
+            const obs_g = try self.ensureMtpObs1Graph(self.mtp.?);
+            _ = try obs_g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+            self.mtp_pos += 1;
+            self.mtp_ready = true;
+            return res;
+        }
 
         errdefer self.poisoned = true;
         var last_res: StepResult = .{ .next_tok = 0, .max_logit = 0.0, .dispatches = 0 };
@@ -897,6 +930,7 @@ pub const Qwen4Agx = struct {
         if (self.mtp_verify_pending) return error.MtpVerifyAlreadyPending;
         if (self.mtp_pos != self.pos) return error.MtpPositionDesync;
         if (self.pos + 2 > self.max_ctx or self.mtp_pos + 2 > self.max_ctx) return error.ContextFull;
+        if (crossesSplitBucket(self.pos, 2)) return error.SplitBucketEdgeUnsupported;
         if (anchor >= VOCAB or draft >= VOCAB) return error.InvalidTokenId;
 
         self.mtp_redraft_ready = false;
@@ -910,6 +944,7 @@ pub const Qwen4Agx = struct {
         self.live_mtp_blocks.truncateTo(self.mtp_pos);
         const g = try self.ensureS2MtpGraph(bank, bk);
         _ = try g.submitAndWait(self.dev, STEP_TIMEOUT_NS);
+        const dispatch_count: u32 = @intCast(g.ops.items.len);
 
         capabilities.cpuLoadFence();
         const io_base = self.io_buf.hostSlice().?.ptr;
@@ -931,7 +966,7 @@ pub const Qwen4Agx = struct {
             .logit0 = out_val[0],
             .logit1 = out_val[1],
             .spec_next_draft = spec_draft,
-            .dispatches = @intCast(g.ops.items.len),
+            .dispatches = dispatch_count,
         };
     }
 
@@ -1104,6 +1139,10 @@ pub const Qwen4Agx = struct {
             }
         }
         if (self.mtp) |mtp| {
+            _ = self.ensureMtpObs1Graph(mtp) catch |e| switch (e) {
+                error.UmaBudgetExceeded, error.OutOfMemory => return,
+                else => return e,
+            };
             for (0..max_bk) |bk| {
                 _ = self.ensureMtpSingleGraph(&self.mtp_init_graphs[bk], mtp, self.dAddr(self.sl.mtp_prev_tail), bk) catch |e| switch (e) {
                     error.UmaBudgetExceeded, error.OutOfMemory => return,
@@ -1129,7 +1168,345 @@ pub const Qwen4Agx = struct {
         }
     }
 
+    pub const BitwiseLogitParity = struct {
+        pos: u32,
+        slot0_diffs: usize,
+        slot1_diffs: usize,
+        acc_slot0_diffs: usize,
+        acc_slot1_diffs: usize,
+        rej_cur_slot0_diffs: usize,
+        rej_cur_slot1_diffs: usize,
+        rej_slot0_diffs: usize,
+        rej_slot1_diffs: usize,
+        prev_rej_slot0_diffs: usize,
+        prev_rej_slot1_diffs: usize,
+        bank1_slot0_diffs: usize,
+        bank1_slot1_diffs: usize,
+        s2_ms: f64,
+        s1_tok0: u32,
+        s2_tok0: u32,
+        s1_tok1: u32,
+        s2_tok1: u32,
+
+        pub fn totalDiffs(self: BitwiseLogitParity) usize {
+            return self.slot0_diffs + self.slot1_diffs +
+                self.acc_slot0_diffs + self.acc_slot1_diffs +
+                self.rej_cur_slot0_diffs + self.rej_cur_slot1_diffs +
+                self.rej_slot0_diffs + self.rej_slot1_diffs +
+                self.prev_rej_slot0_diffs + self.prev_rej_slot1_diffs +
+                self.bank1_slot0_diffs + self.bank1_slot1_diffs;
+        }
+    };
+
+    fn countLogitDiffs(ref_row: []const u16, live_row: [*]const u16) usize {
+        var diffs: usize = 0;
+        for (0..VOCAB) |i| {
+            if (ref_row[i] != live_row[i]) diffs += 1;
+        }
+        return diffs;
+    }
+
+    fn distinctTok(a: u32, b: u32) u32 {
+        var t = (b + 1) % VOCAB;
+        if (t == a) t = (t + 1) % VOCAB;
+        return t;
+    }
+
+    /// Compare all `VOCAB` raw BF16 logits produced by sequential `S=1` steps against production
+    /// `stepVerifyAndDraft` bitwise across:
+    /// 1. Direct from restored prefix (`bank = 0`) and post-accept (`bank = 1` at `pos + 2`).
+    /// 2. Rejected wrong draft (`wrong_draft != tok0 && wrong_draft != tok1`): compares BOTH row 0
+    ///    and row 1 of the rejected step itself, plus both rows after `mtpRollbackAndDraft`.
+    /// 3. Accepted edge at `pos` after rollback from `pos - 1`.
+    /// 4. Accepted edge at `pos` on `gdn_bank = 1` (reached via `commitFastAccept` from `pos - 2`).
+    pub fn verifyS2LogitBitwiseParity(self: *Qwen4Agx, allocator: std.mem.Allocator, prompt_ids: []const u32) !BitwiseLogitParity {
+        if (prompt_ids.len < 2 or prompt_ids.len + 4 > self.max_ctx) return error.ContextFull;
+        if (crossesSplitBucket(@intCast(prompt_ids.len), 4)) return error.SplitBucketEdgeUnsupported;
+        const sc_raw = self.scratch_buf.hostSlice().?;
+        const lm_live: [*]const u16 = @ptrCast(@alignCast(sc_raw.ptr + @as(usize, @intCast(self.sl.logits_bf16))));
+
+        self.resetCache();
+        const pf = try self.prefillForMtp(prompt_ids);
+        var snap = try self.captureAgxPrefixSnapshot(allocator, prompt_ids, true);
+        defer snap.deinit(allocator);
+
+        const logits_s1 = try allocator.alloc(u16, 4 * VOCAB);
+        defer allocator.free(logits_s1);
+        const ref_alt = try allocator.alloc(u16, 2 * VOCAB);
+        defer allocator.free(ref_alt);
+
+        // Reference: 4 sequential S=1 steps from restored snapshot -> positions pos0..pos0+3.
+        self.resetCache();
+        try self.restoreAgxPrefixSnapshot(&snap);
+        var seq_toks: [5]u32 = undefined;
+        seq_toks[0] = pf.next_tok;
+        for (0..4) |k| {
+            const rk = try self.stepOne(seq_toks[k]);
+            capabilities.cpuLoadFence();
+            @memcpy(logits_s1[k * VOCAB ..][0..VOCAB], lm_live[0..VOCAB]);
+            seq_toks[k + 1] = rk.next_tok;
+        }
+
+        // Case 1 & 2: Direct S=2 at pos0 (`bank = 0`), then `commitFastAccept` (`bank = 1`) at pos0+2.
+        self.resetCache();
+        try self.restoreAgxPrefixSnapshot(&snap);
+        _ = try self.mtpDraftInitial(seq_toks[0]);
+        const pos0 = self.pos;
+        const t0 = agx_dev.clockMonotonicNs();
+        const vr0 = try self.stepVerifyAndDraft(seq_toks[0], seq_toks[1]);
+        const s2_ms = @as(f64, @floatFromInt(agx_dev.clockMonotonicNs() - t0)) / 1e6;
+        capabilities.cpuLoadFence();
+        const d0 = countLogitDiffs(logits_s1[0 * VOCAB ..][0..VOCAB], lm_live);
+        const d1 = countLogitDiffs(logits_s1[1 * VOCAB ..][0..VOCAB], lm_live + VOCAB);
+        self.commitFastAccept(pos0);
+        std.debug.assert(self.gdn_state_buf_idx == 1);
+        _ = try self.stepVerifyAndDraft(seq_toks[2], seq_toks[3]);
+        capabilities.cpuLoadFence();
+        const ad0 = countLogitDiffs(logits_s1[2 * VOCAB ..][0..VOCAB], lm_live);
+        const ad1 = countLogitDiffs(logits_s1[3 * VOCAB ..][0..VOCAB], lm_live + VOCAB);
+
+        // Case 3: Distinct-row wrong draft (`wrong_draft != seq_toks[0] && wrong_draft != seq_toks[1]`):
+        // build S=1 reference for row 1 with `wrong_draft`, compare BOTH rows of the rejected step
+        // itself, then `mtpRollbackAndDraft` and compare both rows at pos0+1.
+        const wrong_draft = distinctTok(seq_toks[0], seq_toks[1]);
+        self.resetCache();
+        try self.restoreAgxPrefixSnapshot(&snap);
+        _ = try self.stepOne(seq_toks[0]);
+        _ = try self.stepOne(wrong_draft);
+        capabilities.cpuLoadFence();
+        @memcpy(ref_alt[0..VOCAB], lm_live[0..VOCAB]);
+
+        self.resetCache();
+        try self.restoreAgxPrefixSnapshot(&snap);
+        _ = try self.mtpDraftInitial(seq_toks[0]);
+        const rpos0 = self.pos;
+        _ = try self.stepVerifyAndDraft(seq_toks[0], wrong_draft);
+        capabilities.cpuLoadFence();
+        const rcd0 = countLogitDiffs(logits_s1[0 * VOCAB ..][0..VOCAB], lm_live);
+        const rcd1 = countLogitDiffs(ref_alt[0..VOCAB], lm_live + VOCAB);
+        _ = try self.mtpRollbackAndDraft(rpos0, seq_toks[1], true);
+        _ = try self.stepVerifyAndDraft(seq_toks[1], seq_toks[2]);
+        capabilities.cpuLoadFence();
+        const rd0 = countLogitDiffs(logits_s1[1 * VOCAB ..][0..VOCAB], lm_live);
+        const rd1 = countLogitDiffs(logits_s1[2 * VOCAB ..][0..VOCAB], lm_live + VOCAB);
+
+        // Case 4: Rollback from `pos0 - 1` -> lands on `pos0` -> verify `stepVerifyAndDraft`
+        // with distinct rows `(c0, c1)` directly at `pos0` (when pos0 - 1 is in-bucket).
+        var prd0: usize = 0;
+        var prd1: usize = 0;
+        if (!crossesSplitBucket(pos0 - 1, 2)) {
+            self.resetCache();
+            const pf_prev = try self.prefillForMtp(prompt_ids[0 .. prompt_ids.len - 1]);
+            var snap_prev = try self.captureAgxPrefixSnapshot(allocator, prompt_ids[0 .. prompt_ids.len - 1], true);
+            defer snap_prev.deinit(allocator);
+
+            self.resetCache();
+            try self.restoreAgxPrefixSnapshot(&snap_prev);
+            const c0 = (try self.stepOne(pf_prev.next_tok)).next_tok;
+            const c1_raw = (try self.stepOne(c0)).next_tok;
+            capabilities.cpuLoadFence();
+            @memcpy(ref_alt[0..VOCAB], lm_live[0..VOCAB]);
+            const c1 = if (c1_raw != c0) c1_raw else distinctTok(c0, c0);
+            _ = try self.stepOne(c1);
+            capabilities.cpuLoadFence();
+            @memcpy(ref_alt[VOCAB .. 2 * VOCAB], lm_live[0..VOCAB]);
+
+            self.resetCache();
+            try self.restoreAgxPrefixSnapshot(&snap_prev);
+            _ = try self.mtpDraftInitial(pf_prev.next_tok);
+            const p_pos = self.pos;
+            _ = try self.stepVerifyAndDraft(pf_prev.next_tok, distinctTok(pf_prev.next_tok, c0));
+            _ = try self.mtpRollbackAndDraft(p_pos, c0, true);
+            std.debug.assert(self.pos == pos0);
+            _ = try self.stepVerifyAndDraft(c0, c1);
+            capabilities.cpuLoadFence();
+            prd0 = countLogitDiffs(ref_alt[0..VOCAB], lm_live);
+            prd1 = countLogitDiffs(ref_alt[VOCAB .. 2 * VOCAB], lm_live + VOCAB);
+        }
+
+        // Case 5: Reach `pos0` with `gdn_state_buf_idx == 1` via `commitFastAccept` from `pos0 - 2`,
+        // then verify `stepVerifyAndDraft` with distinct rows `(b0, b1)` on bank 1.
+        var b1d0: usize = 0;
+        var b1d1: usize = 0;
+        if (prompt_ids.len >= 3 and !crossesSplitBucket(pos0 - 2, 2)) {
+            self.resetCache();
+            const pf_p2 = try self.prefillForMtp(prompt_ids[0 .. prompt_ids.len - 2]);
+            var snap_p2 = try self.captureAgxPrefixSnapshot(allocator, prompt_ids[0 .. prompt_ids.len - 2], true);
+            defer snap_p2.deinit(allocator);
+
+            self.resetCache();
+            try self.restoreAgxPrefixSnapshot(&snap_p2);
+            const p2_a = pf_p2.next_tok;
+            const p2_b = (try self.stepOne(p2_a)).next_tok;
+            const b0 = (try self.stepOne(p2_b)).next_tok;
+            const b1_raw = (try self.stepOne(b0)).next_tok;
+            capabilities.cpuLoadFence();
+            @memcpy(ref_alt[0..VOCAB], lm_live[0..VOCAB]);
+            const b1 = if (b1_raw != b0) b1_raw else distinctTok(b0, b0);
+            _ = try self.stepOne(b1);
+            capabilities.cpuLoadFence();
+            @memcpy(ref_alt[VOCAB .. 2 * VOCAB], lm_live[0..VOCAB]);
+
+            self.resetCache();
+            try self.restoreAgxPrefixSnapshot(&snap_p2);
+            _ = try self.mtpDraftInitial(p2_a);
+            const p2_pos = self.pos;
+            _ = try self.stepVerifyAndDraft(p2_a, p2_b);
+            self.commitFastAccept(p2_pos);
+            std.debug.assert(self.pos == pos0 and self.gdn_state_buf_idx == 1);
+            _ = try self.stepVerifyAndDraft(b0, b1);
+            capabilities.cpuLoadFence();
+            b1d0 = countLogitDiffs(ref_alt[0..VOCAB], lm_live);
+            b1d1 = countLogitDiffs(ref_alt[VOCAB .. 2 * VOCAB], lm_live + VOCAB);
+        }
+
+        return .{
+            .pos = @intCast(prompt_ids.len),
+            .slot0_diffs = d0,
+            .slot1_diffs = d1,
+            .acc_slot0_diffs = ad0,
+            .acc_slot1_diffs = ad1,
+            .rej_cur_slot0_diffs = rcd0,
+            .rej_cur_slot1_diffs = rcd1,
+            .rej_slot0_diffs = rd0,
+            .rej_slot1_diffs = rd1,
+            .prev_rej_slot0_diffs = prd0,
+            .prev_rej_slot1_diffs = prd1,
+            .bank1_slot0_diffs = b1d0,
+            .bank1_slot1_diffs = b1d1,
+            .s2_ms = s2_ms,
+            .s1_tok0 = seq_toks[1],
+            .s2_tok0 = vr0.tok0,
+            .s1_tok1 = seq_toks[2],
+            .s2_tok1 = vr0.tok1,
+        };
+    }
+
+    pub const SplitEdgeFallbackParity = struct {
+        pos: u32,
+        guard_rejected: bool,
+        edge_s1_diffs: usize,
+        post_edge_slot0_diffs: usize,
+        post_edge_slot1_diffs: usize,
+        edge_s1_ms: f64,
+
+        pub fn totalDiffs(self: SplitEdgeFallbackParity) usize {
+            return (if (self.guard_rejected) @as(usize, 0) else 1) +
+                self.edge_s1_diffs + self.post_edge_slot0_diffs + self.post_edge_slot1_diffs;
+        }
+    };
+
+    /// Verify that `stepVerifyAndDraft` rejects a split-bucket boundary with
+    /// `error.SplitBucketEdgeUnsupported`, and that taking one cached tracked `S=1` step
+    /// (`rewindToTail` + `prefillForMtpChunk(&.{tok}, true, null)`) followed by `mtpDraftInitial`
+    /// and `stepVerifyAndDraft` at `pos + 1` matches sequential `S=1` bitwise across all `VOCAB` logits.
+    pub fn verifySplitBucketEdgeFallback(self: *Qwen4Agx, allocator: std.mem.Allocator, prompt_ids: []const u32) !SplitEdgeFallbackParity {
+        if (prompt_ids.len < 2 or prompt_ids.len + 4 > self.max_ctx) return error.ContextFull;
+        const sc_raw = self.scratch_buf.hostSlice().?;
+        const lm_live: [*]const u16 = @ptrCast(@alignCast(sc_raw.ptr + @as(usize, @intCast(self.sl.logits_bf16))));
+
+        self.resetCache();
+        const pf = try self.prefillForMtp(prompt_ids);
+        var snap = try self.captureAgxPrefixSnapshot(allocator, prompt_ids, true);
+        defer snap.deinit(allocator);
+
+        const logits_s1 = try allocator.alloc(u16, 3 * VOCAB);
+        defer allocator.free(logits_s1);
+
+        self.resetCache();
+        try self.restoreAgxPrefixSnapshot(&snap);
+        var seq_toks: [4]u32 = undefined;
+        seq_toks[0] = pf.next_tok;
+        for (0..3) |k| {
+            const rk = try self.stepOne(seq_toks[k]);
+            capabilities.cpuLoadFence();
+            @memcpy(logits_s1[k * VOCAB ..][0..VOCAB], lm_live[0..VOCAB]);
+            seq_toks[k + 1] = rk.next_tok;
+        }
+
+        // 1. Guard check: calling stepVerifyAndDraft directly at a bucket edge MUST fail.
+        self.resetCache();
+        try self.restoreAgxPrefixSnapshot(&snap);
+        _ = try self.mtpDraftInitial(seq_toks[0]);
+        const guard_rejected = if (self.stepVerifyAndDraft(seq_toks[0], seq_toks[1])) |_| false else |err| (err == error.SplitBucketEdgeUnsupported);
+
+        // 2. Production one-step S=1 edge crossing + MTP resume at pos+1.
+        self.rewindToTail();
+        const t0 = agx_dev.clockMonotonicNs();
+        const r_edge = try self.prefillForMtpChunk(&.{seq_toks[0]}, true, null);
+        const edge_s1_ms = @as(f64, @floatFromInt(agx_dev.clockMonotonicNs() - t0)) / 1e6;
+        capabilities.cpuLoadFence();
+        const edge_s1_diffs = countLogitDiffs(logits_s1[0 * VOCAB ..][0..VOCAB], lm_live) +
+            @as(usize, if (r_edge.next_tok == seq_toks[1]) 0 else 1);
+
+        _ = try self.mtpDraftInitial(seq_toks[1]);
+        const d2 = if (seq_toks[2] != seq_toks[1]) seq_toks[2] else distinctTok(seq_toks[1], seq_toks[1]);
+        if (d2 != seq_toks[2]) {
+            self.resetCache();
+            try self.restoreAgxPrefixSnapshot(&snap);
+            _ = try self.stepOne(seq_toks[0]);
+            _ = try self.stepOne(seq_toks[1]);
+            _ = try self.stepOne(d2);
+            capabilities.cpuLoadFence();
+            @memcpy(logits_s1[2 * VOCAB ..][0..VOCAB], lm_live[0..VOCAB]);
+
+            self.resetCache();
+            try self.restoreAgxPrefixSnapshot(&snap);
+            _ = try self.prefillForMtpChunk(&.{seq_toks[0]}, true, null);
+            _ = try self.mtpDraftInitial(seq_toks[1]);
+        }
+        _ = try self.stepVerifyAndDraft(seq_toks[1], d2);
+        capabilities.cpuLoadFence();
+        const p0 = countLogitDiffs(logits_s1[1 * VOCAB ..][0..VOCAB], lm_live);
+        const p1 = countLogitDiffs(logits_s1[2 * VOCAB ..][0..VOCAB], lm_live + VOCAB);
+
+        return .{
+            .pos = @intCast(prompt_ids.len),
+            .guard_rejected = guard_rejected,
+            .edge_s1_diffs = edge_s1_diffs,
+            .post_edge_slot0_diffs = p0,
+            .post_edge_slot1_diffs = p1,
+            .edge_s1_ms = edge_s1_ms,
+        };
+    }
+
     pub fn profileBreakdown(self: *Qwen4Agx) !void {
         return q4_prof.run(self);
     }
 };
+
+test "qwen4_agx crossesSplitBucket detects all 7 bucket transitions and rejects interior positions" {
+    const edges = [_]u32{ 255, 1023, 4095, 8191, 16383, 32767, 65535 };
+    for (edges) |p| {
+        try std.testing.expect(Qwen4Agx.splitBucket(p) != Qwen4Agx.splitBucket(p + 1));
+        try std.testing.expect(Qwen4Agx.crossesSplitBucket(p, 2));
+        try std.testing.expect(!Qwen4Agx.crossesSplitBucket(p, 1));
+        // 4-token probe window crosses the edge at p-2, p-1, and p, but not at p-3 or p+1.
+        try std.testing.expect(!Qwen4Agx.crossesSplitBucket(p - 3, 4));
+        try std.testing.expect(Qwen4Agx.crossesSplitBucket(p - 2, 4));
+        try std.testing.expect(Qwen4Agx.crossesSplitBucket(p - 1, 4));
+        try std.testing.expect(Qwen4Agx.crossesSplitBucket(p, 4));
+        try std.testing.expect(!Qwen4Agx.crossesSplitBucket(p + 1, 4));
+    }
+    const interior = [_]u32{ 0, 40, 254, 256, 263, 300, 1022, 1024, 2047, 4094, 4096, 8190, 8192, 8223, 16384, 32768, 65536 };
+    for (interior) |p| {
+        try std.testing.expectEqual(Qwen4Agx.splitBucket(p), Qwen4Agx.splitBucket(p + 1));
+        try std.testing.expect(!Qwen4Agx.crossesSplitBucket(p, 2));
+    }
+
+    // Backend guard: stepVerifyAndDraft must refuse every split-KV bucket edge before touching GPU.
+    // Using anchor=VOCAB ensures removing the guard returns InvalidTokenId instead of crashing.
+    var dummy_dev: agx_dev.AgxDevice = undefined;
+    dummy_dev.quarantined = false;
+    var model: Qwen4Agx = undefined;
+    model.dev = &dummy_dev;
+    model.poisoned = false;
+    model.mtp = undefined;
+    model.mtp_verify_pending = false;
+    model.max_ctx = 131072;
+    for (edges) |p| {
+        model.pos = p;
+        model.mtp_pos = p;
+        try std.testing.expectError(error.SplitBucketEdgeUnsupported, model.stepVerifyAndDraft(VOCAB, VOCAB));
+    }
+}

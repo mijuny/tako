@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.8.1
+
+This version corrects a fault in v0.8.0: at temperature 0, drafting ahead (MTP, and prompt lookup on Intel) could sometimes give another text than writing one token at a time. It affected Qwen4 on all four hardware vendors. The documentation of v0.8.0 said the texts were the same; our tests had been too few to show the fault.
+
+### Fixed
+- **Same text with and without drafting (Qwen4):** Checking two or more tokens at once could add numbers in another order than checking one, and the last digits then differed. The order is now the same. Where the way of splitting the conversation memory changes (for example after 255 tokens), `tako` writes one token without drafting. In all our test prompts the texts are now identical ([results](docs/TECHNICAL_REFERENCE.md#2-quality-parity--hardware-safety-metrics)).
+- **Thinking limit:** With drafting on, the model could think a little longer than `thinking_budget` allowed. In one test Mistral 5 stopped at 79 tokens instead of 73. It now stops at the same token as without drafting. This concerns Qwen4 and Mistral 5.
+- **Intel:** One GPU work buffer was too small for prompt pieces of 8 to 15 tokens, so data was written past its end into the next buffer. Drafts also started from the wrong token when the temperature was above 0, which only made them less often useful.
+
+### Speed compared with v0.8.0
+Measured in turns with v0.8.0, Qwen4 with drafting on, 3 to 5 runs each:
+
+| Computer | Difference in writing speed |
+|---|---|
+| RTX 5090 | −0.1% to 0% |
+| RTX 3070 Ti | −0.5% to −0.3% |
+| RX 9060 XT | −0.2% to +1.5% |
+| M1 Ultra | −1.6% to +3.1% |
+| Intel Core Ultra X7 358H | +1.5% (one prompt) |
+
+On the M1 Ultra most of these texts were not the same as in v0.8.0, so drafts were accepted more or less often. With the same tokens forced in both versions, one step was about 0.5% faster than in v0.8.0 (at 10,000 to 30,000 tokens).
+
+### Notes
+- **Parity check commands:** `agx-qwen4-gen --parity` needs less memory (9.4 instead of 13.9 GiB in our test at a context of 65,552 tokens).
+- **Texts can differ from v0.8.0** where v0.8.0 drafted ahead. Without drafting, all test prompts gave the same text as v0.8.0, but we do not promise this for every prompt, because very short pieces of a prompt can now be rounded differently.
+- **Which Qwen4 files:** We recommend the version from December 4, 2026 (revision `1818a053e7a7`); see [why](docs/TECHNICAL_REFERENCE.md#1-measurements).
+
 ## Documentation update after v0.8.0
 
 No change to the program: only documentation, comments, licence notices and images.

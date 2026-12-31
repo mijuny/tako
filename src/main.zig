@@ -197,7 +197,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "agx-qwen4-gen")) {
-        try agx_cli.cmdAgxQwen4Gen(allocator, args[2..]);
+        try agx_cli.cmdAgxQwen4Gen(std.heap.smp_allocator, args[2..]);
         return;
     }
     if (std.mem.eql(u8, cmd, "amd-qwen4-layer-test")) {
@@ -209,7 +209,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "xe-qwen4-gen")) {
-        try intel_cli.cmdXeQwen4Gen(allocator, args[2..]);
+        try intel_cli.cmdXeQwen4Gen(std.heap.smp_allocator, args[2..]);
         return;
     }
     if (std.mem.eql(u8, cmd, "pack")) {
